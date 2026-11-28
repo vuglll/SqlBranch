@@ -253,9 +253,11 @@ above even with the engine stopped (exit 1, `operation_failed`). The engine stay
 
 0.2.x `image list` and `image export` do not read the credentials, so they still run on an upgraded pool, but only while
 the engine runs. They read the files at the top of each image directory, which are the first version while it is kept,
-and do not follow the format-2 catalog. When image refresh adds newer versions they can list or export an older version
-than the current one, and they do not see images that exist only in version folders. Use the updated tool for listing and
-exporting too.
+and do not follow the format-2 catalog. After a refresh they list and export that first, older version, not the current
+one. Once `image prune` removes the first version, 0.2.2 `image list` no longer shows the name and `image export` exits 1
+`image_not_found`. They do not see images that exist only in version folders. This is documented, not blocked (checked
+with 0.2.2 on 2026-11-28, see the [research note](research/2026-11-19-image-refresh-facts.md#older-clients-task-92-run-2026-11-28)).
+Use the updated tool for listing and exporting too.
 
 ## How later commands find the pool
 

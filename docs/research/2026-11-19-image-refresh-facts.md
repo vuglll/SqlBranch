@@ -372,3 +372,51 @@ marked "not verified". The launchd result also shows what a cron example must
 set explicitly: `PATH` (cron's default is just as small), the working
 directory, and a secret source that is not the crontab line or the job's
 argument list.
+
+## Older clients, task 9.2 (run 2026-11-28)
+
+Design D13 says a 0.2.2 `image list` and `image export` keep running on a
+refreshed pool and read the top-level files. Checked with a 0.2.2 tool built
+from the git tag `v0.2.2` (`dotnet publish -c Release` of a `git archive`; its
+`--help` has no `pool` command and `image` has no `prune`, and its `image list`
+header has no VERSION column) and this build (HEAD 9ed5077). Both print
+`0.2.2` for `--version`, since the version number is the same, so the commands
+were told apart by absolute path (`OLD` and `NEW` below). A first attempt the
+same day used the wrong binary (a 0.2.2-numbered build that already had `pool`
+and printed a VERSION column) and is discarded.
+
+Environment: macOS aarch64, Docker Desktop, engine under emulation, loop-xfs
+pool, clone mode thin, a fresh pool made by `NEW init` and `NEW pool upgrade
+--yes` (nothing to upgrade). The first image was built after the upgrade. The
+scripts folder `db` inserts 2 rows into `dbo.t`; `db2` inserts 5.
+
+Setup, NEW: `image build shop --from-scripts db` (exit 0, version
+`shop@20261128T224809070Z`), `branch create b1 --from shop` (exit 0).
+
+Pool files, read inside the engine container (`/pool/images/shop`):
+
+| Phase | `ls` | `versions/` | Top-level `manifest.json` | `catalog.json` |
+|---|---|---|---|---|
+| 1, first version | `catalog.json`, `data/`, `manifest.json` | none | name `shop`, builtAt `22:48:08` | current `...224809070Z` (`dir` ".") |
+| 2, after refresh | `catalog.json`, `data/`, `manifest.json`, `versions/` | `shop@20261128T224816063Z` | unchanged (first version) | current `...224816063Z`; entries "." and `versions/...224816063Z` |
+| 3, after prune | `catalog.json`, `versions/` | `shop@20261128T224816063Z` | file gone | only the new version |
+
+OLD results (all exit codes from the run):
+
+| Phase | `image list` | `image export shop --to f.sbimg`, text and `--format json` |
+|---|---|---|
+| 1 | exit 0, header `NAME SOURCE SOURCE DATABASE SIZE BUILT BRANCHES`, `shop` with BUILT 22:48, 1 branch | exit 0, both formats |
+| 2, `NEW image build shop --from-scripts db2 --replace`, b1 still on the first version | exit 0, same row; JSON `builtAt` `22:48:08Z` and the script hash of `db` (the first version) | exit 0, both formats |
+| 3, `NEW image prune --keep 1` printed "Nothing to prune." while b1 was pinned to the first version; after `NEW branch reset b1 --latest`, prune printed "Removed shop@20261128T224809070Z." (exit 0) | exit 0, "No images. Build one with 'sqlbranch image build <name> --from-bak <file>'."; JSON `images: []` | exit 1, "There is no image named 'shop'. 'sqlbranch image list' shows the images."; JSON `ok: false`, `error.code` `image_not_found` |
+
+What the phase 2 export holds: the archives of phases 1 and 2 hold the same
+log file name (`sqlbranch_build_5b2b205bffb0_log.ldf`). Importing them with NEW
+as `chk1` and `chk2` and counting rows in `dbo.t` of a branch of each gave 2
+rows for both. The first version has 2 rows, the refreshed one 5 (b1 after
+`reset --latest` read 5). So 0.2.2 exports the first, older version after a
+refresh while it is retained, as D13 says, and once prune removes it the name
+disappears from list and export fails with `image_not_found`.
+
+Cleanup: `NEW teardown --force` (exit 0) removed the engine container, the
+databases and the pool file. `docker ps -a` and `docker volume ls` were empty
+and `/var/lib/sqlbranch` was gone. No `sqlbranch-it-*` container was touched.
