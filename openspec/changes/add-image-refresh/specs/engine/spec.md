@@ -1,3 +1,16 @@
+## MODIFIED Requirements
+
+### Requirement: Adoption does not wait
+A command that must adopt an image written in the format-1 layout SHALL try the image's lock exclusively without waiting. When another operation holds it, except for `image prune`, the command MUST exit 1 with `error.code` "catalog_busy", name the image, and change nothing. Prune MUST instead skip that name without waiting with reason "image_busy" and `version` null, leave it unchanged, and exit 0 if nothing else failed.
+
+#### Scenario: Image busy during adoption
+- **WHEN** the clone mode is `thin` or `copy`, the pool uses format 2, image `crm` was written in the 0.2.2 layout after the upgrade, `sqlbranch image rm crm` holds crm's lock in another process (tested with a fake runtime), and the user runs `sqlbranch branch create dev7 --from crm`
+- **THEN** the command exits with code 1, `error.code` is "catalog_busy", the message names crm, and no branch `dev7` exists
+
+#### Scenario: Prune meets a busy legacy image
+- **WHEN** the clone mode is `thin` or `copy`, the pool uses format 2, crm is a legacy image needing adoption, another operation holds its image lock (tested with a fake runtime), and the user runs `sqlbranch image prune --keep 1 --format json`
+- **THEN** prune skips crm without waiting, leaves its files unchanged, continues with other names, and exits 0 if nothing else failed, with `skipped` containing {"image":"crm","version":null,"reason":"image_busy"}
+
 ## ADDED Requirements
 
 ### Requirement: Status reports interrupted version work

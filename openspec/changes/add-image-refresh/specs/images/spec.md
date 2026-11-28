@@ -108,7 +108,7 @@ On a pool that uses format 2, every `image build` source (backup file, backup UR
 - **THEN** each exits with code 0, and `sqlbranch image list --versions --format json` lists two versions of each name, with the newer one current and holding the new source's rows
 
 ### Requirement: Unreadable image catalog
-On a pool that uses format 2, an image whose `catalog.json` cannot be parsed SHALL still be listed, with `version` null and `catalogReadable` false, and `status` SHALL report it as a mismatch. `image rm` SHALL remove it and keep the name's high-water mark. `image prune` SHALL skip it (`catalog_unreadable`, exit 0) and `image list --versions` SHALL show it. Every other command that uses the name MUST exit 1 with `error.code` "operation_failed", name `sqlbranch image rm <name>`, and change nothing.
+On a pool that uses format 2, an image whose `catalog.json` cannot be parsed SHALL still be listed, with `version` null and `catalogReadable` false, and `status` SHALL report it as a mismatch. `image rm` SHALL remove it and keep the name's high-water mark. `image prune` SHALL skip it (`catalog_unreadable`, exit 0); `image list --versions` SHALL list it. Every other command that uses the name MUST exit 1 with `error.code` "operation_failed", name `sqlbranch image rm <name>`, and change nothing.
 
 #### Scenario: Catalog flag on readable catalogs
 - **WHEN** the pool uses format 2 with readable catalogs, or uses format 1, and the user runs `sqlbranch image list --format json`
@@ -359,14 +359,14 @@ A branch with an unknown base, or whose image was removed before the pool upgrad
 - **THEN** the command exits 0 with `removed` [], `sqlbranch image list --versions --format json` shows crm with `version` "crm@20261202T020000000Z", and `sqlbranch branch list --format json` shows `c1` with `imageVersion` "crm@20261202T020000000Z"
 
 ### Requirement: Prune deletes only the versions it unlisted
-`image prune` MUST delete only the files of versions it unlisted, in that run or in an earlier run that did not finish. For the version whose files are at the top of the image directory it SHALL delete only the files its manifest names, then that manifest. It MUST NOT delete or change any branch file, any file of another image name or of a kept version, the image catalog beyond removing the pruned entries, the version-ID records, or any build, import or reset workspace.
+`image prune` MUST delete only versions it unlisted in this or an earlier run; for the first version, only manifest-named files, then its manifest. It MUST preserve all other files, except for catalog entry removal, leftover `catalog.json.new` removal, and F4a D7 adoption: catalog creation, `.ids` high-water mark updates and legacy branch base fields. This protects branches, other names, kept versions, other version-ID records and build, import or reset workspaces.
 
 #### Scenario: Branch files survive a prune
 - **WHEN** the clone mode is `thin`, then `copy`, shop has versions `shop@20261201T020000000Z` (the first), `shop@20261202T020000000Z` and `shop@20261203T020000000Z`, `dev1` uses the newest with committed writes, crm has one version, a reset of `dev2`, a branch of crm, and a build of `sales` are in progress, and the user runs `sqlbranch image prune --keep 1 --format json`
 - **THEN** the command exits with code 0, `removed` is ["shop@20261201T020000000Z", "shop@20261202T020000000Z"], the SHA-256 of every file of `dev1`, of crm, of `shop@20261203T020000000Z`, of shop's version-ID record and of the workspaces of `dev2` and `sales` is unchanged, and `sqlbranch branch create dev3 --from shop` exits 0
 
 ### Requirement: Prune validates first-version files before deletion
-Before unlisting or deleting the first version, including a leftover, prune MUST check every manifest name is a plain file name directly under `<image>/data/` and names a regular file, not a link. On any violation it MUST delete nothing for that version, stop with exit 1 and `error.code` "operation_failed", and name the image and file.
+Before unlisting or deleting a first version, including leftovers, prune MUST check every manifest name is a plain file name under `<image>/data/` naming a regular file, not a link. A violation MUST delete nothing for that version, stop the whole run with exit 1 `error.code` "operation_failed", name the image and file, retain earlier names' removed IDs in `removed`, and remove nothing further. Only prune SHALL finish first-version leftovers; replacements MUST leave them alone.
 
 #### Scenario: Manifest names a file outside data/
 - **WHEN** the clone mode is `thin` or `copy`, the pool uses format 2, shop has first version `shop@20261201T020000000Z` and current `shop@20261202T020000000Z`, no branch uses shop, its first manifest names `shop.mdf` then `../../crm/data/crm.mdf`, and the user runs `sqlbranch image prune --keep 1 --format json` (tested with a fake runtime)
@@ -375,6 +375,15 @@ Before unlisting or deleting the first version, including a leftover, prune MUST
 #### Scenario: Manifest names a link or non-regular file
 - **WHEN** the clone mode is `thin` or `copy`, the pool uses format 2, shop has an unused first version and a newer current version, and its first manifest names `shop.mdf`, tested in turn as a symbolic link and a directory, during `sqlbranch image prune --keep 1 --format json`
 - **THEN** the command exits 1, `error.code` is "operation_failed", the message names shop and `shop.mdf`, `removed` is [], and no file of the first version is deleted
+
+#### Scenario: Manifest violation after an earlier name was pruned
+- **WHEN** the clone mode is `thin` or `copy`, prune has removed `crm@20261201T020000000Z`, shop's first manifest names `../../crm/data/crm.mdf`, and a later name also has an unused older version (tested with a fake runtime)
+- **THEN** prune stops the whole run with exit 1 and `error.code` "operation_failed", names shop and the offending file, keeps `removed` ["crm@20261201T020000000Z"], leaves shop's first version listed and intact, and removes nothing from later names
+
+#### Scenario: Replacement leaves first-version leftovers for prune
+- **WHEN** the clone mode is `thin` or `copy`, an interrupted prune left shop's top-level manifest and data files after unlisting its first version, and `sqlbranch image build shop --from-bak next.bak --replace` runs (tested with a fake runtime)
+- **THEN** the replacement leaves those first-version leftovers unchanged, and status may list them
+- **AND** the next prune validates their manifest names before finishing deletion
 
 ### Requirement: Prune skips versions being exported
 When an `image export` is reading a version that prune would remove, prune SHALL leave that version in place and list it in `skipped` with reason "export_in_progress", continue with other versions, and exit 0 if nothing else failed.
@@ -385,7 +394,7 @@ When an `image export` is reading a version that prune would remove, prune SHALL
 - **AND** the finished archive holds the rows of `shop@20261201T020000000Z`, and a later prune removes that version
 
 ### Requirement: Prune skips busy names
-`image prune` SHALL remove no version of a busy or unreadable name and list it once in `skipped` with `version` null and a reason: "image_busy" while a build, import, removal or another prune of it runs, "catalog_busy" while a create or reset of it runs, "catalog_unreadable" when its catalog cannot be read. Prune SHALL go on with other names without waiting and exit 0 if nothing else failed.
+`image prune` SHALL remove no version of a busy or unreadable name and list it once in `skipped` with `version` null and a reason: "image_busy" while a build, import, removal or another prune of it runs or a branch lock needed for adoption is busy, "catalog_busy" while a create or reset of it runs, "catalog_unreadable" when its catalog cannot be read. Prune SHALL go on with other names without waiting and exit 0 if nothing else failed.
 
 #### Scenario: Nightly build running during prune
 - **WHEN** the clone mode is `thin` or `copy`, the pool uses format 2, a replacement build of shop is restoring, crm has versions `crm@20261201T020000000Z` and `crm@20261202T020000000Z` with no branches, and the user runs `sqlbranch image prune --keep 1 --format json`
