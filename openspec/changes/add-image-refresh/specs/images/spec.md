@@ -89,7 +89,7 @@ When a build fails at any step, from a backup or from scripts, SqlBranch SHALL r
 - **THEN** one exits with code 0 and the other with code 1, and `sqlbranch status` exits with code 0
 
 ### Requirement: Builds and imports publish versions on a format-2 pool
-On a pool that uses format 2, every `image build` source (backup file, backup URL, scripts, BACPAC) and `image import` SHALL publish the new image as the first version of its name, with a version ID, and only after the image is sealed. A backup, backup URL or scripts build or an import with `--replace` SHALL publish it as the name's new current version. A failed build or import MUST NOT add a version.
+On a pool that uses format 2, every `image build` source (backup file, backup URL, scripts, BACPAC) and `image import` for a name that has no version SHALL publish the new image as the first version of its name, with a version ID, and only after the image is sealed. A backup, backup URL or scripts build or an import with `--replace` SHALL publish it as the name's new current version. A failed build or import MUST NOT add a version.
 
 #### Scenario: Script build on a format-2 pool
 - **WHEN** the clone mode is `thin` or `copy`, the pool uses format 2, and `sqlbranch image build shopdev --from-scripts db` publishes at 2026-12-02T02:00:00.000Z (tested with a fake clock)
@@ -106,6 +106,34 @@ On a pool that uses format 2, every `image build` source (backup file, backup UR
 #### Scenario: Replacement from each source
 - **WHEN** the clone mode is `thin` or `copy`, the pool uses format 2, images `a`, `b` and `c` each have one version, and the user runs `sqlbranch image build a --from-bak a2.bak --replace`, `sqlbranch image build b --from-scripts db2 --replace` and `sqlbranch image import c2.sbimg --as c --replace`
 - **THEN** each exits with code 0, and `sqlbranch image list --versions --format json` lists two versions of each name, with the newer one current and holding the new source's rows
+
+### Requirement: Unreadable image catalog
+On a pool that uses format 2, an image whose `catalog.json` cannot be parsed SHALL still be listed, with `version` null and `catalogReadable` false, and `status` SHALL report it as a mismatch. `image rm` SHALL remove it and keep the name's high-water mark. `image prune` SHALL skip it (`catalog_unreadable`, exit 0) and `image list --versions` SHALL show it. Every other command that uses the name MUST exit 1 with `error.code` "operation_failed", name `sqlbranch image rm <name>`, and change nothing.
+
+#### Scenario: Catalog flag on readable catalogs
+- **WHEN** the pool uses format 2 with readable catalogs, or uses format 1, and the user runs `sqlbranch image list --format json`
+- **THEN** every row has `catalogReadable` true on format 2 and null on format 1
+
+#### Scenario: List an image with an unreadable catalog
+- **WHEN** the clone mode is `thin` or `copy`, the pool uses format 2, and the `catalog.json` of image crm holds invalid JSON (tested by writing it directly)
+- **THEN** `sqlbranch image list --format json` exits with code 0 and shows crm with `version` null and `catalogReadable` false, the text output marks crm "catalog unreadable", and `sqlbranch status` exits with code 1 and names `sqlbranch image rm crm`
+
+#### Scenario: Remove an image with an unreadable catalog
+- **WHEN** the clone mode is `thin` or `copy`, the pool uses format 2, crm has an unreadable catalog and no branches, and the user runs `sqlbranch image rm crm --format json`
+- **THEN** the command exits with code 0, `image.versions` is [], `sqlbranch image list` no longer shows crm, and a later build of crm gets a version ID above crm's high-water mark
+
+#### Scenario: Use an image with an unreadable catalog
+- **WHEN** the pool uses format 2, crm has an unreadable catalog, and the user runs `sqlbranch branch create d1 --from crm` or `sqlbranch image export crm --to crm.sbimg`
+- **THEN** each command exits with code 1, `error.code` is "operation_failed", the message names `sqlbranch image rm crm`, and no file in the pool changes
+
+
+#### Scenario: Version list shows an unreadable catalog
+- **WHEN** the clone mode is `thin` or `copy`, the pool uses format 2, crm has an unreadable catalog, and the user runs `sqlbranch image list --versions --format json`
+- **THEN** the command exits 0 and `versions` contains one crm row with `version` null, `current` false and `catalogReadable` false
+
+#### Scenario: Prune skips an unreadable catalog
+- **WHEN** the clone mode is `thin` or `copy`, the pool uses format 2, crm is the only image and has an unreadable catalog, and the user runs `sqlbranch image prune --keep 1 --format json`
+- **THEN** the command exits 0, `removed` is [], `skipped` is [{"image":"crm","version":null,"reason":"catalog_unreadable"}], and crm's files are unchanged
 
 ## ADDED Requirements
 
@@ -164,9 +192,13 @@ When a replacement fails or is cancelled after sealing and before publication, i
 - **WHEN** the clone mode is `thin` or `copy`, the pool uses format 2, and writing the catalog that publishes a sealed second version of shop fails (tested with a fake runtime)
 - **THEN** the command exits with code 1, `error.code` is "operation_failed", `sqlbranch status` exits with code 0, and a new branch of shop reads the first version's rows
 
-#### Scenario: Crash before switch
-- **WHEN** the clone mode is `thin` or `copy`, the pool uses format 2, and the client is killed after sealing a second version of shop and before publication
-- **THEN** a new branch of shop reads the first version's rows, and `sqlbranch status` exits with code 1 and lists a build leftover or an unpublished version of shop
+#### Scenario: Crash leaves a sealed build
+- **WHEN** the clone mode is `thin` or `copy`, the pool uses format 2, shop's current version is `shop@20261201T020000000Z`, and the replacement client is killed after sealing in build `b42` but before moving the sealed files
+- **THEN** `sqlbranch branch create dev2 --from shop --format json` exits 0 with `branch.imageVersion` "shop@20261201T020000000Z", and `sqlbranch status` exits 1 and lists build leftover `/pool/build/b42`
+
+#### Scenario: Crash leaves an unpublished version
+- **WHEN** the clone mode is `thin` or `copy`, the pool uses format 2, shop's current version is `shop@20261201T020000000Z`, and the replacement client is killed after moving `shop@20261202T020000000Z` into its version folder but before the catalog rename
+- **THEN** `sqlbranch branch create dev2 --from shop --format json` exits 0 with `branch.imageVersion` "shop@20261201T020000000Z", and `sqlbranch status --format json` exits 1 and lists an `unpublished_version` mismatch naming shop and `/pool/images/shop/versions/shop@20261202T020000000Z`
 
 ### Requirement: A failure after publication keeps the new version
 When a replacement fails after the new version was published, for example while removing its build folder, it MUST exit 1 with `error.code` "operation_failed", name the published version ID and the leftover, and keep the new version current. `status` SHALL list the leftover.
@@ -311,7 +343,7 @@ On a pool that uses format 2, `sqlbranch image prune --keep <n>` SHALL, for ever
 - **AND** running the same command again exits with code 0 and `removed` is []
 
 ### Requirement: Branches without a known base keep no version
-A branch with an unknown base, or whose image was removed before the pool upgrade, SHALL count as referencing no version: `image prune` SHALL keep nothing extra for it. Such a branch keeps its data. A branch record an older client wrote after the upgrade SHALL count as referencing the image's first version while it is retained.
+A branch with an unknown base, or whose image was removed before the pool upgrade, SHALL count as referencing no version: `image prune` SHALL keep nothing extra for it. Such a branch keeps its data. Prune SHALL adopt a legacy image and branch records before pruning that name, using the upgrade's binding rule against the retained first version, never a newer one.
 
 #### Scenario: Legacy branch with an unknown base
 - **WHEN** the clone mode is `thin` or `copy`, `pool upgrade` created `shop@20261201T090000000Z`, later refreshes added `shop@20261202T020000000Z` and `shop@20261203T020000000Z`, branch `old1` of shop has an unknown base and local writes, no other branch exists, and the user runs `sqlbranch image prune --keep 1 --format json`
@@ -319,15 +351,30 @@ A branch with an unknown base, or whose image was removed before the pool upgrad
 - **AND** `sqlbranch image list --versions` lists only `shop@20261203T020000000Z`, `old1` keeps its writes, and `sqlbranch branch reset old1 --latest` exits 0 with the rows of `shop@20261203T020000000Z`
 
 #### Scenario: Branch record written by an older client
-- **WHEN** the clone mode is `thin` or `copy`, shop has the first version `shop@20261201T090000000Z` and the current `shop@20261202T020000000Z`, branch `dev8` of shop was written in the 0.2.2 layout after the upgrade (tested by writing its record directly), and the user runs `sqlbranch image prune --keep 1 --format json`
+- **WHEN** the clone mode is `thin` or `copy`, shop has the first version `shop@20261201T090000000Z` and the current `shop@20261202T020000000Z`, branch `dev8` of shop was written in the 0.2.2 layout after the upgrade with `createdAt` at or after the first manifest's `builtAt` (tested by writing its record directly), and the user runs `sqlbranch image prune --keep 1 --format json`
 - **THEN** the command exits with code 0, `removed` is [], and `sqlbranch image list --versions` still lists `shop@20261201T090000000Z`
+
+#### Scenario: Prune adopts a legacy name
+- **WHEN** the clone mode is `thin` or `copy`, the pool uses format 2, crm was written in the 0.2.2 layout after the upgrade, its high-water mark is absent, branch `c1` has no base fields and `createdAt` at or after crm's `builtAt`, and `sqlbranch image prune --keep 1 --format json` starts at 2026-12-02T02:00:00.000Z (tested with a fake runtime and clock)
+- **THEN** the command exits 0 with `removed` [], `sqlbranch image list --versions --format json` shows crm with `version` "crm@20261202T020000000Z", and `sqlbranch branch list --format json` shows `c1` with `imageVersion` "crm@20261202T020000000Z"
 
 ### Requirement: Prune deletes only the versions it unlisted
 `image prune` MUST delete only the files of versions it unlisted, in that run or in an earlier run that did not finish. For the version whose files are at the top of the image directory it SHALL delete only the files its manifest names, then that manifest. It MUST NOT delete or change any branch file, any file of another image name or of a kept version, the image catalog beyond removing the pruned entries, the version-ID records, or any build, import or reset workspace.
 
 #### Scenario: Branch files survive a prune
-- **WHEN** the clone mode is `thin`, then `copy`, shop has versions `shop@20261201T020000000Z` (the first), `shop@20261202T020000000Z` and `shop@20261203T020000000Z`, `dev1` uses the newest with committed writes, crm has one version, a reset of `dev2` and a build of `sales` are in progress, and the user runs `sqlbranch image prune --keep 1`
-- **THEN** the command exits with code 0, the SHA-256 of every file of `dev1`, of crm, of `shop@20261203T020000000Z`, of shop's version-ID record and of the workspaces of `dev2` and `sales` is unchanged, and `sqlbranch branch create dev3 --from shop` exits 0
+- **WHEN** the clone mode is `thin`, then `copy`, shop has versions `shop@20261201T020000000Z` (the first), `shop@20261202T020000000Z` and `shop@20261203T020000000Z`, `dev1` uses the newest with committed writes, crm has one version, a reset of `dev2`, a branch of crm, and a build of `sales` are in progress, and the user runs `sqlbranch image prune --keep 1 --format json`
+- **THEN** the command exits with code 0, `removed` is ["shop@20261201T020000000Z", "shop@20261202T020000000Z"], the SHA-256 of every file of `dev1`, of crm, of `shop@20261203T020000000Z`, of shop's version-ID record and of the workspaces of `dev2` and `sales` is unchanged, and `sqlbranch branch create dev3 --from shop` exits 0
+
+### Requirement: Prune validates first-version files before deletion
+Before unlisting or deleting the first version, including a leftover, prune MUST check every manifest name is a plain file name directly under `<image>/data/` and names a regular file, not a link. On any violation it MUST delete nothing for that version, stop with exit 1 and `error.code` "operation_failed", and name the image and file.
+
+#### Scenario: Manifest names a file outside data/
+- **WHEN** the clone mode is `thin` or `copy`, the pool uses format 2, shop has first version `shop@20261201T020000000Z` and current `shop@20261202T020000000Z`, no branch uses shop, its first manifest names `shop.mdf` then `../../crm/data/crm.mdf`, and the user runs `sqlbranch image prune --keep 1 --format json` (tested with a fake runtime)
+- **THEN** the command exits 1, `error.code` is "operation_failed", the message names shop and `../../crm/data/crm.mdf`, `removed` is [], both versions remain listed, and no file of either image is deleted
+
+#### Scenario: Manifest names a link or non-regular file
+- **WHEN** the clone mode is `thin` or `copy`, the pool uses format 2, shop has an unused first version and a newer current version, and its first manifest names `shop.mdf`, tested in turn as a symbolic link and a directory, during `sqlbranch image prune --keep 1 --format json`
+- **THEN** the command exits 1, `error.code` is "operation_failed", the message names shop and `shop.mdf`, `removed` is [], and no file of the first version is deleted
 
 ### Requirement: Prune skips versions being exported
 When an `image export` is reading a version that prune would remove, prune SHALL leave that version in place and list it in `skipped` with reason "export_in_progress", continue with other versions, and exit 0 if nothing else failed.
@@ -354,12 +401,17 @@ When an `image export` is reading a version that prune would remove, prune SHALL
 - **THEN** the command exits with code 0, `skipped` contains {"image":"crm","version":null,"reason":"catalog_unreadable"}, and crm's files are unchanged
 
 ### Requirement: Prune fails closed on unreadable branch records
-On a pool that uses format 2, if any branch record cannot be read when prune checks references, prune MUST remove no version of any image, exit 1 with `error.code` "operation_failed", name the unreadable record and `sqlbranch branch rm`, and report `removed` [].
+On format 2, prune MUST read every branch record once before the first name and recheck all records under each catalog hold. An unreadable record MUST stop prune with exit 1, `error.code` "operation_failed", naming the record and `sqlbranch branch rm`. An initial failure MUST delete nothing for any name and report `removed` []; a later failure MUST keep IDs already removed in `removed` and remove nothing further.
 
 #### Scenario: Unknown reference
 - **WHEN** the clone mode is `thin` or `copy`, the pool uses format 2, the record of branch `x1` is not valid JSON, shop and crm each have an unused older version, and the user runs `sqlbranch image prune --keep 1 --format json`
 - **THEN** the command exits with code 1, `error.code` is "operation_failed", the message names the record of `x1` and `sqlbranch branch rm x1`, and `removed` is []
 - **AND** both older versions are still listed by `sqlbranch image list --versions`
+
+#### Scenario: Branch record becomes unreadable during prune
+- **WHEN** the clone mode is `thin` or `copy`, the pool uses format 2, crm and shop each have unused versions dated December 1 and current versions dated December 2, all records pass the initial scan, and `x1` becomes unreadable after prune removes `crm@20261201T020000000Z` but before its reference recheck under shop's catalog hold (tested with a fake runtime)
+- **THEN** `sqlbranch image prune --keep 1 --format json` exits 1, `error.code` is "operation_failed", the message names the record of `x1` and `sqlbranch branch rm x1`, and `removed` is ["crm@20261201T020000000Z"]
+- **AND** shop still lists `shop@20261201T020000000Z` and `shop@20261202T020000000Z` with their files unchanged
 
 ### Requirement: Prune needs a running engine
 `image prune` MUST exit with code 3 and change nothing when the engine is stopped (`error.code` "engine_stopped") or SqlBranch was never initialized (`error.code` "not_initialized").

@@ -39,6 +39,7 @@ None.
 
 - `images`: replacement for each source, publication and its failure rules, waits, version listing, prune, removal across versions, import `--replace`, export version selection, nightly docs.
 - `branches`: reset to latest and its recovery, the behind marker, legacy binding after a refresh, the catalog-hold retry, the `--latest` hint on a refused reset.
+- `configuration`: `publishWait` is one limit per wait phase.
 - `engine`: the format-2 gate for the new surface, and status of interrupted version work.
 - `test-fixtures`: reset stays on the pinned base across a refresh, and the `--latest` hint.
 - `agent-skill`: a guardrail for `image prune`, and reference entries for `image prune` and `branch reset --latest`.
@@ -59,4 +60,4 @@ Built-in scheduling, automatic branch resets, arbitrary version selection (`--ve
 
 ## Decisions for the maintainer
 
-Three questions remain, each with the default the implementer will take: see "Questions for the maintainer" in `design.md`.
+Four questions remain, each with the default the implementer will take: see "Questions for the maintainer" in `design.md`.

@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Status reports interrupted version work
-On a pool that uses format 2, `sqlbranch status` SHALL also list as mismatches, with their kind and image name, the files of an unpublished image version and of a pruned version whose deletion did not finish, once no command working on that image name is running, and SHALL exit with code 1 when it lists any. While such a command runs, it SHALL show them as part of that command in progress.
+On a pool that uses format 2, `sqlbranch status` SHALL also list as mismatches, with their kind and image name, a leftover catalog temporary file, the files of an unpublished image version and of a pruned version whose deletion did not finish, once no command working on that image name is running, and SHALL exit with code 1 when it lists any. While such a command runs, it SHALL show them as part of that command in progress.
 
 #### Scenario: Interrupted version operations
 - **WHEN** the clone mode is `thin` or `copy`, the pool uses format 2, and an unpublished version of shop and the files of a pruned crm version remain after the commands that made them were killed
@@ -14,6 +14,15 @@ On a pool that uses format 2, `sqlbranch status` SHALL also list as mismatches, 
 #### Scenario: Leftovers are cleaned by the next writer
 - **WHEN** the clone mode is `thin` or `copy`, the pool uses format 2, an unpublished version of shop was left by a killed replacement, and `sqlbranch image build shop --from-bak next.bak --replace` then exits 0
 - **THEN** `sqlbranch status` exits with code 0
+
+#### Scenario: Catalog temporary file left by a publication
+- **WHEN** the clone mode is `thin` or `copy`, the pool uses format 2, and a killed replacement of shop leaves `/pool/images/shop/catalog.json.new` before the catalog rename
+- **THEN** `sqlbranch status` exits 1 and lists that temporary file by path without its contents
+- **AND** the next `sqlbranch image build shop --from-bak next.bak --replace` removes that leftover before writing a catalog, exits 0, and `sqlbranch status` exits 0
+
+#### Scenario: Leftover kind after a later publication
+- **WHEN** the clone mode is `thin` or `copy`, the pool uses format 2, a failed publication left unlisted folder `shop@20261202T020000000Z`, and current is now `shop@20261203T020000000Z` (tested with a fake runtime)
+- **THEN** `sqlbranch status --format json` exits 1 and lists the leftover as `pruned_version`, a best guess from its ID relative to current
 
 ### Requirement: Commands that need pool format 2
 On a pool that uses format 1, `image build --replace`, `image import --replace`, `image list --versions`, `image prune` and `branch reset --latest` MUST exit 3 with `error.code` "pool_upgrade_required", change nothing, and name `sqlbranch pool upgrade --yes` and that SqlBranch 0.2.x tools cannot use an upgraded pool. Input and configuration errors and the earlier environment errors SHALL come first, in the existing order.
@@ -34,6 +43,10 @@ On a pool that uses format 1, `image build --replace`, `image import --replace`,
 - **WHEN** the clone mode is `thin` or `copy`, the pool uses format 1 with image shop, and the user runs `sqlbranch image build shop --from-bak next.bak --replace`
 - **THEN** the command exits with code 3, `error.code` is "pool_upgrade_required", no restore runs, and `sqlbranch status --format json` still reports `poolFormat` 1
 
+#### Scenario: Import replacement on a format-1 pool
+- **WHEN** the clone mode is `thin` or `copy`, the pool uses format 1 with image shop, and the user runs `sqlbranch image import shop.sbimg --replace`
+- **THEN** the command exits 3 with `error.code` "pool_upgrade_required", names `sqlbranch pool upgrade --yes`, and changes no pool file
+
 #### Scenario: Versions on a format-1 pool
 - **WHEN** the pool uses format 1 and the user runs `sqlbranch image list --versions`
 - **THEN** the command exits with code 3 and `error.code` is "pool_upgrade_required"
@@ -45,3 +58,11 @@ While a pool upgrade has not finished, `image build --replace`, `image import --
 - **WHEN** `sqlbranch pool upgrade --yes` was killed after it recorded `crm@20261201T090000000Z` and before it recorded shop, and the user runs `sqlbranch image list --versions --format json` and then `sqlbranch image prune --keep 1`
 - **THEN** the list exits with code 0 and shows crm with `crm@20261201T090000000Z` and shop with `version` null
 - **AND** the prune exits with code 3, `error.code` is "pool_upgrade_required", and the message names `sqlbranch pool upgrade --yes`
+
+#### Scenario: Replacement and latest during an unfinished upgrade
+- **WHEN** the clone mode is `thin` or `copy`, the upgrade is unfinished at the initial check or post-lock recheck, and the user runs, in turn, `sqlbranch image build shop --from-bak next.bak --replace`, `sqlbranch image import shop.sbimg --replace` and `sqlbranch branch reset dev1 --latest` (tested with a fake runtime)
+- **THEN** each exits 3 with `error.code` "pool_upgrade_required", names `sqlbranch pool upgrade --yes`, and changes no image or branch file
+
+#### Scenario: Export during an unfinished upgrade
+- **WHEN** the clone mode is `thin` or `copy`, the upgrade was killed before cataloguing shop, shop's top-level image is complete, and the user runs `sqlbranch image export shop --to shop.sbimg` (tested with a fake runtime)
+- **THEN** the export exits 0, the archive contains shop's rows, and no catalog or export lock is requested
