@@ -36,6 +36,7 @@ public sealed class NightlyRoundTripIntegrationTests(CloudSourceFixture fixture,
         HttpMessageHandler HandlerFor(BackupUrl url) => url.Kind == BackupUrlKind.S3 ? minio : azurite;
 
         var consumerFixture = new ImageEngineFixture();
+        Exception? bodyFailure = null;
         try
         {
             await consumerFixture.InitializeAsync();
@@ -154,14 +155,27 @@ public sealed class NightlyRoundTripIntegrationTests(CloudSourceFixture fixture,
             await AssertLogsAsync(producer);
             await AssertLogsAsync(consumer);
         }
+        catch (Exception ex)
+        {
+            bodyFailure = ex;
+            throw;
+        }
         finally
         {
             try
             {
                 var removed = producer.RunCli("image", "rm", image, "--format", "json");
                 CheckOutput("producer image cleanup", removed.Out, removed.Err);
-                Assert.True(removed.Exit == 0 || (removed.Exit == 1 && BranchKit.ErrorCode(removed.Out) == "image_not_found"),
-                    removed.Out + removed.Err);
+                var cleaned = removed.Exit == 0 || (removed.Exit == 1 && BranchKit.ErrorCode(removed.Out) == "image_not_found");
+                if (!cleaned)
+                {
+                    // A failed cleanup never hides the failure of the body.
+                    output.WriteLine("image cleanup failed: " + removed.Out + removed.Err);
+                    if (bodyFailure is null)
+                    {
+                        Assert.Fail(removed.Out + removed.Err);
+                    }
+                }
             }
             finally
             {
