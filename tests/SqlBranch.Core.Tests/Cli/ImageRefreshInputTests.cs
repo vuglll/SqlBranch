@@ -97,7 +97,6 @@ public sealed class ImageRefreshInputTests
     [InlineData("image list --versions")]
     [InlineData("image prune --keep 007")]
     [InlineData("image prune --keep 2147483647")]
-    [InlineData("branch reset dev1 --latest")]
     [InlineData("image import shop.sbimg --replace")]
     public async Task Valid_new_options_stop_at_the_explicit_placeholder(string args)
     {

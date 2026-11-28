@@ -360,7 +360,14 @@ public sealed class ImageCatalog
     /// (a manifest and no catalog, D3a) is the current version with a null <see cref="ImageVersionData.Id"/>. The folder and the
     /// manifest come from the same catalog entry.
     /// </summary>
-    public static async Task<ImageVersionData?> ReadVersionAsync(IContainerRuntime runtime, string engineName, string name, string? versionId, CancellationToken cancellationToken)
+    public static Task<ImageVersionData?> ReadVersionAsync(IContainerRuntime runtime, string engineName, string name, string? versionId, CancellationToken cancellationToken) =>
+        ReadVersionAsync(runtime, engineName, name, versionId, firstVersion: false, cancellationToken);
+
+    /// <summary>
+    /// As above, and with <paramref name="firstVersion"/> the catalog entry whose <c>dir</c> is "." (the version whose files are at the
+    /// top of the image folder), null when no entry has it. Without a catalog that entry is the image an older client wrote.
+    /// </summary>
+    internal static async Task<ImageVersionData?> ReadVersionAsync(IContainerRuntime runtime, string engineName, string name, string? versionId, bool firstVersion, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(runtime);
         var catalogPath = Quoting.Shell(ImageCatalogFile.Path(name));
@@ -384,12 +391,15 @@ public sealed class ImageCatalog
         {
             var catalog = TryParseCatalog(value)
                 ?? throw InvalidCatalog(name);
-            id = versionId ?? catalog.Current;
-            var entry = id is null ? null : catalog.Versions.FirstOrDefault(v => v.Id == id);
+            var entry = firstVersion
+                ? catalog.Versions.FirstOrDefault(v => v.Dir == ".")
+                : (versionId ?? catalog.Current) is { } wanted ? catalog.Versions.FirstOrDefault(v => v.Id == wanted) : null;
             if (entry is null)
             {
                 return null;
             }
+
+            id = entry.Id;
 
             directory = entry.Dir;
         }

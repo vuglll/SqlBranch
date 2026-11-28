@@ -517,7 +517,7 @@ internal sealed class BranchKit(ImageEngineFixture fixture, ITestOutputHelper ou
                     Assert.Equal("pr-old", Assert.Single(prune.GetProperty("skipped").EnumerateArray()).GetString());
                     return Guid.NewGuid().ToString("N")[..12];
                 });
-            await resetter.ResetAsync(await World.FindPoolAsync(), World.Port, "pr-old", CancellationToken.None);
+            await resetter.ResetAsync(await World.FindPoolAsync(), World.Port, "pr-old", requireThin: false, latest: false, CancellationToken.None);
             await fixture.SqlAsync("DROP DATABASE [pr-old]");
             Assert.Equal("pr-old", Assert.Single(Prune().GetProperty("removed").EnumerateArray()).GetString());
             Assert.Equal("gone", await InPoolAsync("test ! -e /pool/branches/pr-old && echo gone"));
