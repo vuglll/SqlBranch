@@ -228,8 +228,9 @@ No new codes. `pool_upgrade_required` (exit 3) for the new options on format 1 a
 
 ## Questions for the maintainer
 
+Answered 2026-11-28: the maintainer approved the specs and took the default for all four questions below.
+
 1. **Acceptance limit for branch slowdown during a refresh.** The note found no established limit. Default I would take: no limit in the specs; spike 1.2 records the numbers and the docs publish them as measured on one machine; a p95 latency above twice the baseline is reported to you before task group 4 starts.
 2. **Retry of an interrupted `image rm`.** The reviewed 2026-11-24 design had a journal so that a second `image rm` cleaned the leftovers and stopped at a successor. F4a shipped unlist-then-delete with a named `.removing-<name>` leftover that `status` lists and that the user deletes. Default I would take: keep F4a's behavior (D9) and drop the journal from F4.
 3. **`outdated` on a format-1 pool.** The reviewed draft said false when the image exists and null when it was removed. Default I would take: null on format 1 (D11), because a format-1 pool has no versions and false would read as "up to date".
-
 4. **0.2.2 export after a refresh.** A 0.2.2 `image export` on the build pool silently exports the first, older version after a refresh while it is retained. Default I would take: a docs and release-notes warning only, no new fencing.
