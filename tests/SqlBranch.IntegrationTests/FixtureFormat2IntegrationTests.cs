@@ -119,6 +119,7 @@ public sealed class FixtureFormat2IntegrationTests(ImageEngineFixture fixture, I
         Assert.Contains(branch, message, StringComparison.Ordinal);
         Assert.Contains($"'{image}'", message, StringComparison.Ordinal);
         Assert.Contains("no longer exists", message, StringComparison.Ordinal);
+        Assert.Contains($"sqlbranch branch reset {branch} --latest", message, StringComparison.Ordinal);
         Assert.Contains("sqlbranch branch create", message, StringComparison.Ordinal);
         Assert.DoesNotContain("sqlbranch image build", message, StringComparison.Ordinal);
         Assert.DoesNotContain(World.Password, message, StringComparison.Ordinal);
