@@ -46,7 +46,17 @@ internal static class ImageWriterLocks
     internal static Task TakeForReplacementAsync(
         IEngineSession session, string name, TimeSpan publishWait, Action<string>? progress, TimeProvider clock,
         Func<CancellationToken, Task> recheck, Func<SqlBranchException> exists, CancellationToken cancellationToken) =>
-        new CatalogLocks(clock).WaitAsync(name, publishWait,
+        TakeForReplacementCoreAsync(session, name, publishWait, progress, clock, recheck, exists, cancellationToken);
+
+    private static async Task TakeForReplacementCoreAsync(
+        IEngineSession session, string name, TimeSpan publishWait, Action<string>? progress, TimeProvider clock,
+        Func<CancellationToken, Task> recheck, Func<SqlBranchException> exists, CancellationToken cancellationToken)
+    {
+        var started = clock.GetTimestamp();
+        var nextRecheck = TimeSpan.Zero;
+        try
+        {
+            await new CatalogLocks(clock).WaitAsync(name, publishWait,
             async token =>
             {
                 if (await EngineLocks.TryTakeAsync(session, EngineLocks.Image(name), token).ConfigureAwait(false))
@@ -54,7 +64,13 @@ internal static class ImageWriterLocks
                     return true;
                 }
 
-                await recheck(token).ConfigureAwait(false);
+                if (clock.GetElapsedTime(started) >= nextRecheck)
+                {
+                    // Not on every 250 ms poll: at the progress interval, so an upgrade that began meanwhile is still reported.
+                    await recheck(token).ConfigureAwait(false);
+                    nextRecheck = clock.GetElapsedTime(started) + TimeSpan.FromSeconds(30);
+                }
+
                 var holder = await FindHolderAsync(session, name, token).ConfigureAwait(false);
                 return holder switch
                 {
@@ -64,7 +80,14 @@ internal static class ImageWriterLocks
                 };
             },
             progress is null ? null : () => progress($"Waiting for a prune of image '{name}' to finish."),
-            Busy(name, ImageWriterKind.Prune), cancellationToken);
+            Busy(name, ImageWriterKind.Prune), cancellationToken).ConfigureAwait(false);
+        }
+        catch (SqlBranchException ex) when (ex.Code == ErrorCodes.CatalogBusy && clock.GetElapsedTime(started) >= publishWait)
+        {
+            await recheck(cancellationToken).ConfigureAwait(false);
+            throw;
+        }
+    }
 
     internal static SqlBranchException Busy(string name, ImageWriterKind? kind)
     {

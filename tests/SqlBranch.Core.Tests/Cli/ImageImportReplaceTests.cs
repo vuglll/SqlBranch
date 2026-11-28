@@ -20,6 +20,7 @@ public sealed class ImageImportReplaceTests : IDisposable
     private readonly Format2Pool.ImageFiles _files = new();
     private readonly List<string> _scripts = [];
     private bool _format2 = true;
+    private Func<string, bool>? _failScript;
     private readonly string? _format1Credentials;
 
     private sealed class SetClock(DateTimeOffset now) : TimeProvider
@@ -45,6 +46,11 @@ public sealed class ImageImportReplaceTests : IDisposable
             }
 
             _scripts.Add(script);
+            if (_failScript?.Invoke(script) == true)
+            {
+                return FakeContainerRuntime.Fail(1, "boom");
+            }
+
             if (script.Contains("SQLBRANCH_FREE=", StringComparison.Ordinal))
             {
                 return FakeContainerRuntime.Ok("SQLBRANCH_FREE=" + (100L << 30));
@@ -67,6 +73,7 @@ public sealed class ImageImportReplaceTests : IDisposable
 
             return _files.Apply(script) ?? FakeContainerRuntime.Ok();
         };
+        _world.Connector.OnReleaseLock = name => _scripts.Add("release: " + name);
         _world.Runtime.StreamHandler = (_, _, _, token) => new FakeStreamingProcess(new CountingSink(), cancellationToken: token);
     }
 
@@ -258,5 +265,67 @@ public sealed class ImageImportReplaceTests : IDisposable
         Assert.Contains("a removal of 'shop' is running", Message(run.Json), StringComparison.Ordinal);
         Assert.Empty(clock.Delays);
         Assert.DoesNotContain(_scripts, s => s.Contains("/pool/build", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task The_catalog_lock_is_released_before_cleanup_and_the_reservation_is_kept()
+    {
+        await WriteArchiveAsync();
+        _files.AddVersion(Old("shop"), First);
+
+        var run = Run("nightly.sbimg", "--as", "shop", "--replace");
+
+        Assert.Equal(0, run.Exit);
+        var released = _scripts.FindIndex(s => s == "release: sqlbranch:catalog:shop");
+        Assert.True(released >= 0);
+        Assert.True(released < _scripts.FindIndex(s => s.StartsWith("rm -rf '/pool/build/", StringComparison.Ordinal)));
+        Assert.DoesNotContain("sqlbranch:image:shop", _world.Connector.ReleasedLocks);
+    }
+
+    [Fact]
+    public async Task Cleanup_fails_after_the_commit()
+    {
+        await WriteArchiveAsync();
+        _files.AddVersion(Old("shop"), First);
+        _failScript = s => s.StartsWith("rm -rf '/pool/build/", StringComparison.Ordinal);
+
+        var run = Run("nightly.sbimg", "--as", "shop", "--replace");
+
+        Assert.Equal(1, run.Exit);
+        Assert.Equal("operation_failed", Code(run.Json));
+        Assert.Contains("shop@20261202T070000000Z", Message(run.Json), StringComparison.Ordinal);
+        Assert.Contains("/pool/build/", Message(run.Json), StringComparison.Ordinal);
+        Assert.Equal("shop@20261202T070000000Z", Catalog().Current);
+    }
+
+    [Fact]
+    public async Task A_cancel_after_the_commit_is_operation_failed_naming_the_published_version()
+    {
+        await WriteArchiveAsync();
+        _files.AddVersion(Old("shop"), First);
+        using var cancel = new CancellationTokenSource();
+        var importer = new ImageImporter(_world.Runtime, _world.Connector, _world.Redactor, time: _world.Clock)
+        {
+            AfterStep = (step, _) =>
+            {
+                if (step == "catalog")
+                {
+                    cancel.Cancel();
+                    cancel.Token.ThrowIfCancellationRequested();
+                }
+
+                return Task.CompletedTask;
+            },
+        };
+        var pool = await new PoolFinder(_world.Runtime, SqlBranch.Core.Pools.ManagedPaths.Default, _ => true).RequireAsync(
+            _world.Services().LoadSettings(null), "/home/u/.sqlbranch/pool", CancellationToken.None);
+        await using var reader = await ImageArchiveReader.OpenAsync(File.OpenRead(Path.Combine(_folder, "nightly.sbimg")), CancellationToken.None);
+
+        var error = await Assert.ThrowsAsync<SqlBranch.Core.SqlBranchException>(() =>
+            importer.ImportAsync(pool, 14330, reader, "shop", replace: true, cancel.Token));
+
+        Assert.Equal(SqlBranch.Core.Output.ErrorCodes.OperationFailed, error.Code);
+        Assert.Contains("shop@20261202T070000000Z", error.Message, StringComparison.Ordinal);
+        Assert.Equal("shop@20261202T070000000Z", Catalog().Current);
     }
 }

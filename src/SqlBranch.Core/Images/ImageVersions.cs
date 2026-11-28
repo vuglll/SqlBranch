@@ -129,6 +129,19 @@ internal static class ImageVersions
 
         var id = await AllocateAsync(runtime, engineName, name, clock, cancellationToken).ConfigureAwait(false);
         publication.Id = id;
+        if (catalog is not null)
+        {
+            // The ID record can be behind the catalog; never publish over, or later delete, a version that is already listed.
+            var idTime = TimeOf(name, id);
+            var newest = catalog.Versions.Select(v => TimeOf(name, v.Id)).Where(t => t is not null).Max();
+            if (catalog.Versions.Any(v => v.Id == id) || (newest is { } n && idTime <= n))
+            {
+                throw new SqlBranchException(ErrorCodes.OperationFailed,
+                    $"The version ID {id} of the image '{name}' is not newer than the versions the catalog lists, so nothing was published. " +
+                    "The ID record in /pool/images/.ids is behind the catalog.");
+            }
+        }
+
         await RequireSealedNameAsync(runtime, engineName, name, sealedDirectory, cancellationToken).ConfigureAwait(false);
         var image = Quoting.Shell(ImagePaths.Image(name));
         var sealedFolder = Quoting.Shell(sealedDirectory);
@@ -247,6 +260,28 @@ internal static class ImageVersions
                 System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(original).Throw();
                 break;
         }
+    }
+
+    /// <summary>Removes the unpublished version folder of a failed publication, unless the catalog lists the ID (second guard).</summary>
+    internal static async Task<IReadOnlyList<string>> RemoveUnpublishedAsync(
+        IContainerRuntime runtime, string engineName, string name, string? id, string path)
+    {
+        try
+        {
+            var (catalog, _) = await ImageCatalog.ReadNameAsync(runtime, engineName, name, CancellationToken.None).ConfigureAwait(false);
+            if (id is null || catalog is null || catalog.Versions.Any(v => v.Id == id))
+            {
+                return [$"{path} (not removed: the catalog lists it or could not be checked)"];
+            }
+        }
+#pragma warning disable CA1031 // Reported with the result of the command.
+        catch (Exception ex)
+#pragma warning restore CA1031
+        {
+            return [$"{path} ({ex.Message})"];
+        }
+
+        return [.. await EngineShell.TryRemoveAsync(runtime, engineName, path).ConfigureAwait(false)];
     }
 
     /// <summary>

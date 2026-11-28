@@ -214,8 +214,8 @@ Once no command works on an image name, `status` also lists what a replacement o
 
 | `kind` | Meaning |
 |---|---|
-| `unpublished_version` | A `versions/<id>` folder that the catalog does not list, with an ID above the current one: a publication that failed or was killed after the move. The next replacement or prune of the name deletes it. |
-| `pruned_version` | An unlisted `versions/<id>` folder with an ID below the current one, or the top-level files of a first version a prune unlisted but did not finish deleting. The kind is a best guess from the ID: a failed publication's folder reads as `pruned_version` once a later publication succeeds. A replacement deletes unlisted version folders, never the first-version files; the next prune deletes those. |
+| `unpublished_version` | A `versions/<id>` folder that the catalog does not list, with an ID above the current one: a publication that failed or was killed after the move. The next replacement of the name deletes it. |
+| `pruned_version` | An unlisted `versions/<id>` folder with an ID below the current one, or the top-level files of a first version a prune unlisted but did not finish deleting. The kind is a best guess from the ID: a failed publication's folder reads as `pruned_version` once a later publication succeeds. A replacement deletes unlisted version folders, never the first-version files; the prune that ships later deletes those. |
 | `catalog_temporary` | `/pool/images/<name>/catalog.json.new`, left by a publication killed before the catalog rename. The message gives the path, never the contents. The next replacement of the name removes it. |
 
 ## Image list and image rm on both formats

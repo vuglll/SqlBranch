@@ -260,7 +260,7 @@ public sealed class ImageImporter
 
         if (failure is not null)
         {
-            if (cancellationToken.IsCancellationRequested && failure is not OperationCanceledException)
+            if (cancellationToken.IsCancellationRequested && failure is not OperationCanceledException && !state.Publication.Published)
             {
                 // Killing the docker client ends its streams in ways that look like failures; the cause was the cancel.
                 failure = new OperationCanceledException(cancellationToken);
@@ -689,7 +689,7 @@ public sealed class ImageImporter
         // After the exclusive catalog lock is released, and while the writer reservation is still held (design D5).
         if (state.Publication is { Published: false, Unknown: false, UnpublishedPath: { } unpublished })
         {
-            problems.AddRange(await EngineShell.TryRemoveAsync(_runtime, _engineName, unpublished).ConfigureAwait(false));
+            problems.AddRange(await ImageVersions.RemoveUnpublishedAsync(_runtime, _engineName, state.Target, state.Publication.Id, unpublished).ConfigureAwait(false));
         }
         else if (state.Publication.Published)
         {

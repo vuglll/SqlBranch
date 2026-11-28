@@ -343,9 +343,10 @@ folder and any leftover are removed after the lock is released, while the name's
 `sqlbranch status` (pool format 2) lists what a killed writer left, once no command works on the name; see
 [status kinds](cli-output.md#interrupted-version-work-pool-format-2):
 `build_folder` (a build folder after sealing), `unpublished_version` (the moved folder before the catalog rename),
-`pruned_version` and `catalog_temporary`. Nothing needs manual repair. The next replacement or prune of the name removes
-`catalog.json.new` before it writes a catalog and deletes unlisted `versions/<name>@<stamp>` folders after it releases the catalog
-lock. A replacement never deletes the top-level files of a first version that an interrupted prune left; the next prune does.
+`pruned_version` and `catalog_temporary`. Nothing needs manual repair. The next replacement of the name removes
+`catalog.json.new` before it writes a catalog and, after it releases the catalog lock, deletes unlisted
+`versions/<name>@<stamp>` folders. A replacement never deletes the top-level files of a first version that an interrupted prune
+left. (`image prune` is not available yet; it will clear the same leftovers and those first-version files when it ships.)
 `sqlbranch image rm` stays the fix for an unreadable catalog.
 
 ### Waits

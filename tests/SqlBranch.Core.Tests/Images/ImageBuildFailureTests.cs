@@ -2,6 +2,7 @@ using System.Text.RegularExpressions;
 using SqlBranch.Core.Containers;
 using SqlBranch.Core.Engine;
 using SqlBranch.Core.Images;
+using SqlBranch.Core.Pools;
 using SqlBranch.Core.Tests.Configuration;
 using SqlBranch.Core.Tests.Fakes;
 
@@ -553,6 +554,7 @@ public sealed partial class ImageBuildTests
 
         Assert.Equal(0, run.Exit);
         Assert.Contains("Waiting for a prune of image 'shop'", run.Err, StringComparison.Ordinal);
+        AssertNoQueuedRequests();
         Assert.Single(_world.Runtime.Copies);
         Assert.StartsWith("shop@20261203T", ReadCatalog(files, "shop").Current, StringComparison.Ordinal);
     }
@@ -572,6 +574,7 @@ public sealed partial class ImageBuildTests
         Assert.InRange(clock.Elapsed, TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(10) + TimeSpan.FromSeconds(1));
         Assert.Empty(_world.Runtime.Copies);
         Assert.False(Ran("/pool/build/"));
+        AssertNoQueuedRequests();
         AssertFirstVersionStillCurrent(files);
     }
 
@@ -625,5 +628,54 @@ public sealed partial class ImageBuildTests
         Assert.Equal("catalog_busy", ErrorCode(run.Json));
         Assert.Contains("another operation", ErrorMessage(run.Json), StringComparison.Ordinal);
         Assert.Empty(clock.Delays);
+    }
+
+    [Fact]
+    public async Task A_cancel_after_the_commit_is_operation_failed_naming_the_published_version()
+    {
+        var files = ReplacementWithOneVersion();
+        using var cancel = new CancellationTokenSource();
+        var builder = new ImageBuilder(_world.Runtime, _world.Connector, _world.Redactor, time: _world.Clock)
+        {
+            AfterStep = (step, _) =>
+            {
+                if (step == "catalog")
+                {
+                    cancel.Cancel();
+                    cancel.Token.ThrowIfCancellationRequested();
+                }
+
+                return Task.CompletedTask;
+            },
+        };
+        var pool = await new PoolFinder(_world.Runtime, ManagedPaths.Default, _ => true).RequireAsync(
+            _world.Services().LoadSettings(null), "/home/u/.sqlbranch/pool", CancellationToken.None);
+
+        var error = await Assert.ThrowsAsync<SqlBranch.Core.SqlBranchException>(() =>
+            builder.BuildAsync(pool, 14330, new ImageBuildRequest("shop", "/work/shop.bak", 1_000_000), replace: true, cancel.Token));
+
+        Assert.Equal(SqlBranch.Core.Output.ErrorCodes.OperationFailed, error.Code);
+        Assert.Contains(NextShop, error.Message, StringComparison.Ordinal);
+        Assert.Equal(NextShop, ReadCatalog(files, "shop").Current);
+    }
+
+    [Fact]
+    public void An_allocated_ID_that_the_catalog_already_lists_is_refused_and_nothing_is_deleted()
+    {
+        var files = ReplacementPool(Noon.AddDays(1));
+        files.AddVersion(OldManifest("shop"), FirstShop);
+        files.AddVersion(OldManifest("shop"), NextShop);
+        // The ID record is behind the catalog, so the clock allocates the listed ID again.
+        files.Text[ImageVersions.IdFile("shop")] = FirstShop;
+        var before = files.Text.Where(p => !p.Key.StartsWith("/pool/images/.ids/", StringComparison.Ordinal)).ToDictionary(p => p.Key, p => p.Value);
+
+        var run = Build("--replace");
+
+        Assert.Equal(1, run.Exit);
+        Assert.Equal("operation_failed", ErrorCode(run.Json));
+        Assert.Contains(NextShop, ErrorMessage(run.Json), StringComparison.Ordinal);
+        Assert.False(Ran("mv -T '/pool/build/"));
+        Assert.DoesNotContain(_timeline, l => l.Contains($"rm -rf '{VersionFolderOf(NextShop)}'", StringComparison.Ordinal));
+        Assert.All(before, pair => Assert.Equal(pair.Value, files.Text[pair.Key]));
     }
 }

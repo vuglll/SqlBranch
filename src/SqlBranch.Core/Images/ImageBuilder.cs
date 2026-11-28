@@ -824,7 +824,7 @@ public sealed partial class ImageBuilder
         // that the catalog never listed goes; a published replacement also clears older unlisted folders of the name.
         if (state.Publication is { Published: false, Unknown: false, UnpublishedPath: { } unpublished })
         {
-            problems.AddRange(await TryRemoveAsync(unpublished).ConfigureAwait(false));
+            problems.AddRange(await ImageVersions.RemoveUnpublishedAsync(_runtime, _engineName, state.Request.Name, state.Publication.Id, unpublished).ConfigureAwait(false));
         }
         else if (state.Publication.Published)
         {
