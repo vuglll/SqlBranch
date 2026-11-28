@@ -44,14 +44,18 @@ public sealed class BranchResetter
         _newId = newId ?? (() => Guid.NewGuid().ToString("N")[..12]);
     }
 
-    public async Task<BranchCreateResult> ResetAsync(
-        FoundPool pool, int fallbackPort, string name, CancellationToken cancellationToken, bool requireThin = false)
+    public Task<BranchCreateResult> ResetAsync(
+        FoundPool pool, int fallbackPort, string name, CancellationToken cancellationToken, bool requireThin = false) =>
+        ResetAsync(pool, fallbackPort, name, requireThin, latest: false, cancellationToken);
+
+    internal async Task<BranchCreateResult> ResetAsync(
+        FoundPool pool, int fallbackPort, string name, bool requireThin, bool latest, CancellationToken cancellationToken)
     {
         // Before any SQL runs and before any file is touched.
         NameRules.ValidateBranch(name);
 
         var commandStart = _time.GetUtcNow();
-        await using var engine = await BranchEngine.OpenAsync(_runtime, _connector, _redactor, _engineName, pool, fallbackPort, cancellationToken).ConfigureAwait(false);
+        await using var engine = await BranchEngine.OpenAsync(_runtime, _connector, _redactor, _engineName, pool, fallbackPort, cancellationToken, requireFormat2: latest).ConfigureAwait(false);
         await engine.RequireWritableAsync(cancellationToken).ConfigureAwait(false);
         await engine.TakeBranchLockAsync(name, cancellationToken).ConfigureAwait(false);
 
@@ -87,6 +91,12 @@ public sealed class BranchResetter
 
         // The format may have changed since the first read (design D8); nothing has been changed yet.
         await engine.RecheckFormatAsync(cancellationToken).ConfigureAwait(false);
+
+        if (latest)
+        {
+            engine.RequireFormat2();
+            throw PoolUpgradeGuard.RefreshNotImplemented("branch reset --latest");
+        }
 
         // On format 2 the base is the version recorded at create (design D5); a removed or unknown base is refused here, before
         // any connection is closed. On format 1 the base is the image.

@@ -256,8 +256,13 @@ A name that is not a branch exits 1 `branch_not_found`; a bad name exits 2.
 ## branch reset
 
 ```
-sqlbranch branch reset <name>
+sqlbranch branch reset <name> [--latest]
 ```
+
+`--latest` moves the branch to the current image version and discards its
+local edits. It requires a finished format-2 pool. On a format-1 pool,
+`sqlbranch pool upgrade --yes` enables it. SqlBranch 0.2.x tools cannot
+use the upgraded pool.
 
 Closes the connections to the branch and returns it to the exact state of its
 image. The name and the connection string stay the same, so a client only has

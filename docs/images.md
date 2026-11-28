@@ -36,7 +36,8 @@ before any file is touched.
 ## Building an image
 
 ```
-sqlbranch image build <name> --from-bak <file> [--backup-set <n>] [--keep-recovery-model]
+sqlbranch image build <name> --from-bak <file> [--backup-set <n>] [--keep-recovery-model] [--replace]
+sqlbranch image build <name> --from-scripts <dir> [--replace]
 ```
 
 `<name>` is 1 to 63 characters: lowercase letters, digits, hyphen and
@@ -153,7 +154,7 @@ records both.
 
 
 ```
-sqlbranch image build <name> --from-bak <url> [--s3-region <region>]
+sqlbranch image build <name> --from-bak <url> [--s3-region <region>] [--replace]
 ```
 
 `--from-bak` takes a file path, or a URL when the value starts with `https://`
@@ -287,7 +288,7 @@ same facts, plus the number of branches.
 ## Listing images
 
 ```
-sqlbranch image list
+sqlbranch image list [--versions]
 ```
 
 Shows each image's name, source database, total size, build time and the number
@@ -299,6 +300,21 @@ upgrade and no command has adopted yet). The count is the number of
 has the fields above and `branches` (the count) and `branchNames`. A pool with
 no images lists none and exits 0. A manifest that cannot be read is reported as
 a warning and that image is not listed.
+
+## Pruning older image versions
+
+```sh
+sqlbranch image prune --keep <n>
+```
+
+`--keep` is the number of newest versions to keep per image name. Older
+versions that branches use are kept too.
+
+`--replace`, `--versions` and `image prune` require pool format 2. Run
+`sqlbranch pool upgrade --yes` to upgrade a format-1 pool. The upgrade
+cannot be undone and SqlBranch 0.2.x tools cannot use the upgraded pool.
+During an unfinished upgrade, `image list --versions` can still read the
+pool. Images that have yet to be catalogued show a null version in JSON.
 
 ## The image catalog (pool format 2)
 
@@ -597,7 +613,7 @@ sqlbranch image export shop --to s3://s3.amazonaws.com/images/ --s3-region eu-we
 ## Importing an image
 
 ```
-sqlbranch image import <file|url> [--as <name>] [--s3-region <region>]
+sqlbranch image import <file|url> [--as <name>] [--s3-region <region>] [--replace]
 ```
 
 `image import` adds the image inside an archive written by `image export` to the
@@ -643,7 +659,7 @@ import and a build or another import of one name cannot both succeed, and the
 lock of its own build folder, so `status` sees a running import as a running
 build.
 
-1. `check-name`: an existing image is never replaced. A name that is taken exits
+1. `check-name`: without `--replace`, a name that is taken exits
    1 `image_exists` and names `--as`.
 2. `check-version`: the manifest's engine version is compared with the engine's.
    SQL Server cannot attach files from a newer version, so a newer *major*

@@ -209,7 +209,11 @@ public sealed partial class ImageBuilder
     }
 
     /// <summary>Builds the image, or throws the first failure after undoing what the build did.</summary>
-    public async Task<ImageBuildResult> BuildAsync(FoundPool pool, int fallbackPort, ImageBuildRequest request, CancellationToken cancellationToken)
+    public Task<ImageBuildResult> BuildAsync(FoundPool pool, int fallbackPort, ImageBuildRequest request, CancellationToken cancellationToken) =>
+        BuildAsync(pool, fallbackPort, request, replace: false, cancellationToken);
+
+    internal async Task<ImageBuildResult> BuildAsync(
+        FoundPool pool, int fallbackPort, ImageBuildRequest request, bool replace, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(pool);
         ArgumentNullException.ThrowIfNull(request);
@@ -225,6 +229,11 @@ public sealed partial class ImageBuilder
         var credentials = await EngineCredentials.ReadFileAsync(_runtime, engine.Image, pool.Location, cancellationToken).ConfigureAwait(false)
             ?? throw new SqlBranchException(ErrorCodes.OperationFailed,
                 $"The engine credentials are missing from {pool.Location}. Run 'sqlbranch teardown --force' and 'sqlbranch init' to start again.");
+        if (replace)
+        {
+            PoolUpgradeGuard.RequireFormat2(credentials);
+        }
+
         var password = credentials.Password;
         _redactor.Register(password);
 
@@ -234,12 +243,24 @@ public sealed partial class ImageBuilder
         // Two builds of one name cannot both go on. The lock lasts as long as the session.
         if (!await EngineLocks.TryTakeAsync(session, EngineLocks.Image(request.Name), cancellationToken).ConfigureAwait(false))
         {
+            if (replace)
+            {
+                var fresh = await PoolUpgradeGuard.RecheckAsync(_runtime, _engineName, engine.Image, pool.Location, session, cancellationToken).ConfigureAwait(false);
+                PoolUpgradeGuard.RequireFormat2(fresh);
+            }
+
             throw new SqlBranchException(ErrorCodes.ImageExists,
                 $"Another build of the image '{request.Name}' is running. Wait for it to finish, or choose another name.");
         }
 
         // The format may have changed since the first read (design D8); act on what it is now.
         credentials = await PoolUpgradeGuard.RecheckAsync(_runtime, _engineName, engine.Image, pool.Location, session, cancellationToken).ConfigureAwait(false);
+
+        if (replace)
+        {
+            PoolUpgradeGuard.RequireFormat2(credentials);
+            throw PoolUpgradeGuard.RefreshNotImplemented("image build --replace");
+        }
 
         var state = new State(request, _newId()) { PoolFormat = credentials.Format, Pool = pool.Location, EngineImage = engine.Image, Endpoint = EngineEndpoint.Loopback(EngineStarter.PortOf(engine, fallbackPort)) };
         // The build lock is what lets status tell a running build from a dead one.

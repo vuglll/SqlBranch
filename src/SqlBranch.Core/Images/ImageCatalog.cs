@@ -25,6 +25,8 @@ public sealed record ImageEntry(string Name, ImageManifest? Manifest, IReadOnlyL
 
     /// <summary>Every version ID the catalog lists; empty on format 1 and for an image not adopted yet.</summary>
     public IReadOnlyList<string> Versions { get; init; } = [];
+
+    internal int VersionBranchCount { get; init; }
 }
 
 /// <summary>A version read from the pool: its ID (null for an image no command adopted yet), its folder relative to the image folder, and its manifest.</summary>
@@ -104,7 +106,7 @@ public sealed class ImageCatalog
 
         var warnings = new List<string>();
         var manifests = new SortedDictionary<string, ImageManifest>(StringComparer.Ordinal);
-        var branchImages = new List<(string Branch, string? Image)>();
+        var branchImages = new List<(string Branch, string? Image, string? Version)>();
         var catalogs = new Dictionary<string, string>(StringComparer.Ordinal);
         var versionManifests = new Dictionary<(string Name, string Dir), string>();
         var formatHint = "1";
@@ -146,7 +148,8 @@ public sealed class ImageCatalog
 
                     break;
                 case BranchTag when parts.Length >= 3:
-                    branchImages.Add((parts[1], ImageOfBranch(parts[2])));
+                    var (image, version) = BaseOfBranch(parts[2]);
+                    branchImages.Add((parts[1], image, version));
                     break;
                 default:
                     break;
@@ -223,14 +226,15 @@ public sealed class ImageCatalog
                     continue;
                 }
 
-                entries.Add(new ImageEntry(name, manifest, BranchesOf(branchImages, name)) { CatalogReadable = true, Version = catalog.Current, Directory = directory!, Versions = [.. catalog.Versions.Select(v => v.Id)] });
+                entries.Add(new ImageEntry(name, manifest, BranchesOf(branchImages, name)) { CatalogReadable = true, Version = catalog.Current, Directory = directory!,
+                    Versions = [.. catalog.Versions.Select(v => v.Id)], VersionBranchCount = branchImages.Count(b => b.Image == name && b.Version == catalog.Current) });
             }
         }
 
         return new ImageListing(entries, warnings) { PoolFormat = format };
     }
 
-    private static string[] BranchesOf(List<(string Branch, string? Image)> branchImages, string image) =>
+    private static string[] BranchesOf(List<(string Branch, string? Image, string? Version)> branchImages, string image) =>
         [.. branchImages.Where(b => b.Image == image).Select(b => b.Branch).Order(StringComparer.Ordinal)];
 
     private static ImageCatalogFile? TryParseCatalog(string base64)
@@ -376,20 +380,21 @@ public sealed class ImageCatalog
     }
 
     /// <summary>The image a <c>branch.json</c> names, or null when the file is not readable JSON or has no <c>image</c>.</summary>
-    private static string? ImageOfBranch(string base64)
+    private static (string? Image, string? Version) BaseOfBranch(string base64)
     {
         try
         {
             using var document = JsonDocument.Parse(Convert.FromBase64String(base64));
-            return document.RootElement.ValueKind == JsonValueKind.Object &&
-                document.RootElement.TryGetProperty("image", out var image) &&
-                image.ValueKind == JsonValueKind.String
-                ? image.GetString()
-                : null;
+            string? ReadString(string field) =>
+                document.RootElement.ValueKind == JsonValueKind.Object &&
+                document.RootElement.TryGetProperty(field, out var value) &&
+                value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+
+            return (ReadString("image"), ReadString("imageVersion"));
         }
         catch (Exception ex) when (ex is JsonException or FormatException)
         {
-            return null;
+            return (null, null);
         }
     }
 }

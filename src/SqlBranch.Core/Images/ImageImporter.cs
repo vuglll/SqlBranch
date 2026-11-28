@@ -155,7 +155,11 @@ public sealed class ImageImporter
     /// Imports the archive as <paramref name="targetName"/>, or throws the first failure after undoing what the import did.
     /// <paramref name="archive"/> must be open, its head read and its manifest checked by <see cref="ArchiveManifestChecks"/>.
     /// </summary>
-    public async Task<ImageImportResult> ImportAsync(FoundPool pool, int fallbackPort, ImageArchiveReader archive, string targetName, CancellationToken cancellationToken)
+    public Task<ImageImportResult> ImportAsync(FoundPool pool, int fallbackPort, ImageArchiveReader archive, string targetName, CancellationToken cancellationToken) =>
+        ImportAsync(pool, fallbackPort, archive, targetName, replace: false, cancellationToken);
+
+    internal async Task<ImageImportResult> ImportAsync(
+        FoundPool pool, int fallbackPort, ImageArchiveReader archive, string targetName, bool replace, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(pool);
         ArgumentNullException.ThrowIfNull(archive);
@@ -171,6 +175,11 @@ public sealed class ImageImporter
         var credentials = await EngineCredentials.ReadFileAsync(_runtime, engine.Image, pool.Location, cancellationToken).ConfigureAwait(false)
             ?? throw new SqlBranchException(ErrorCodes.OperationFailed,
                 $"The engine credentials are missing from {pool.Location}. Run 'sqlbranch teardown --force' and 'sqlbranch init' to start again.");
+        if (replace)
+        {
+            PoolUpgradeGuard.RequireFormat2(credentials);
+        }
+
         var password = credentials.Password;
         _redactor.Register(password);
 
@@ -180,12 +189,24 @@ public sealed class ImageImporter
         // An import and a build or another import of one name cannot both go on. The lock lasts as long as the session.
         if (!await EngineLocks.TryTakeAsync(session, EngineLocks.Image(targetName), cancellationToken).ConfigureAwait(false))
         {
+            if (replace)
+            {
+                var fresh = await PoolUpgradeGuard.RecheckAsync(_runtime, _engineName, engine.Image, pool.Location, session, cancellationToken).ConfigureAwait(false);
+                PoolUpgradeGuard.RequireFormat2(fresh);
+            }
+
             throw new SqlBranchException(ErrorCodes.ImageExists,
                 $"Another build or import of the image '{targetName}' is running. Wait for it to finish, or choose another name with --as.");
         }
 
         // The format may have changed since the first read (design D8); act on what it is now.
         credentials = await PoolUpgradeGuard.RecheckAsync(_runtime, _engineName, engine.Image, pool.Location, session, cancellationToken).ConfigureAwait(false);
+
+        if (replace)
+        {
+            PoolUpgradeGuard.RequireFormat2(credentials);
+            throw PoolUpgradeGuard.RefreshNotImplemented("image import --replace");
+        }
 
         var state = new State(_newId(), targetName, archive) { PoolFormat = credentials.Format, Pool = pool.Location, EngineImage = engine.Image };
         // The build lock is what lets status tell a running import from a dead one: an import uses the build folder.
