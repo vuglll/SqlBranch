@@ -148,6 +148,15 @@ internal sealed partial class PruneWorld
 
     private ContainerResult? Handle(string script)
     {
+        if (script == StatusReporter.ListingScript)
+        {
+            // What status lists of the pool comes from the same state prune changes.
+            World.Host.TopManifests.Clear();
+            World.Host.TopManifests.AddRange(Pool.Images.Values.Where(i => i.HasManifest && i.CatalogBase64 is not null && !CatalogOf(i.Name).Versions.Any(v => v.Dir == ".")).Select(i => i.Name));
+            World.Host.VersionFolders.Clear();
+            World.Host.VersionFolders.AddRange(VersionFolders.Select(v => (v.Name, v.Id)));
+        }
+
         if (script == ImageCatalog.BranchBatchScript)
         {
             BeforeBranchRead?.Invoke(BranchReads);

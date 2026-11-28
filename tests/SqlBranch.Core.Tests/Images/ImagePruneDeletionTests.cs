@@ -94,6 +94,10 @@ public sealed class ImagePruneDeletionTests
         Assert.Equal([Shop(PruneWorld.Second)], world.ListedVersions("shop"));
         Assert.Equal(Shop(PruneWorld.Second), world.CatalogOf("shop").Current);
         Assert.Equal(2, world.DataOf("shop").Count);
+        var status = world.Run("status", "--format", "json");
+        Assert.Equal(1, status.Exit);
+        Assert.Contains("pruned_version", status.Out, StringComparison.Ordinal);
+        Assert.Contains("/pool/images/shop", status.Out, StringComparison.Ordinal);
 
         world.FailDelete = null;
         var retry = world.Prune();
@@ -103,6 +107,8 @@ public sealed class ImagePruneDeletionTests
         Assert.Empty(world.DataOf("shop"));
         Assert.False(world.Pool.Images["shop"].HasManifest);
         Assert.Equal(record, world.Pool.Records["dev1"]);
+        var clean = world.Run("status", "--format", "json");
+        Assert.True(clean.Exit == 0, clean.Out + clean.Err);
     }
 
     [Fact]

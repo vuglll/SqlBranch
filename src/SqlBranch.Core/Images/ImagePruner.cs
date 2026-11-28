@@ -185,7 +185,7 @@ public sealed class ImagePruner(
         var topManifest = catalog.Versions.Any(v => v.Dir == ".") ? null : await ReadTopManifestAsync(name, cancellationToken).ConfigureAwait(false);
 
         // The catalog lock is held only for the reference check, the file check and the catalog rewrite. A name with nothing to
-        // unlist and no leftover never takes it.
+        // unlist and no leftover only tests it.
         ImageManifest? firstToDelete = null;
         if (versions.Count > run.Keep || topManifest is not null)
         {
@@ -203,6 +203,18 @@ public sealed class ImagePruner(
             {
                 await EngineLocks.ReleaseAsync(session, CatalogLocks.Catalog(name), CancellationToken.None).ConfigureAwait(false);
             }
+        }
+
+        else
+        {
+            // Nothing to unlist, so no hold and no record read; a create or reset that is running still shows as a skip.
+            if (!await EngineLocks.TryTakeAsync(session, CatalogLocks.Catalog(name), cancellationToken).ConfigureAwait(false))
+            {
+                run.Skipped.Add(new ImagePruneSkip(name, null, CatalogBusy));
+                return;
+            }
+
+            await EngineLocks.ReleaseAsync(session, CatalogLocks.Catalog(name), CancellationToken.None).ConfigureAwait(false);
         }
 
         // The catalog lock is back, the reservation is still held: only now do files go.

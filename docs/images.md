@@ -365,7 +365,8 @@ directly under `data/` (no empty name, `.`, `..`, absolute path, `/` or `\`),
 that `data/` is not a link, and that each named file is a regular file and not a
 link, before it unlists or deletes anything of that version. On a violation prune
 exits 1 `operation_failed`, naming the image and the file, deletes nothing for
-that version and stops the whole run. It then deletes only the files the manifest
+that version and stops the whole run. A named file that is already gone is not a
+violation, so a retry after a partly failed deletion finishes. It then deletes only the files the manifest
 names, `data/` if that leaves it empty, and the manifest last. It never touches
 `catalog.json`, `versions/`, `/pool/images/.ids` or any file the manifest does not
 name.
@@ -373,8 +374,9 @@ name.
 **Space.** Retained versions count as used space. On a thin pool deleting a
 version may free less than its logical size, because blocks shared with other
 versions or with branches stay. On a copy-mode pool every version is a full copy,
-so budget for `--keep` copies of each image plus every pinned version; prune
-reports no freed bytes.
+so budget for the current version, every retained version (the newest `--keep`
+plus every pinned one), one staging copy for the next replacement and one full
+copy for each branch; prune reports no freed bytes.
 
 `--replace`, `--versions` and `image prune` require pool format 2. Run
 `sqlbranch pool upgrade --yes` to upgrade a format-1 pool. The upgrade

@@ -268,8 +268,8 @@ public sealed class ImagePruneIntegrationTests(ImageEngineFixture fixture, ITest
         RequireFormat2();
         const string shop = "prunesurvive";
         const string crm = "prunesurvivecrm";
-        await BuildAsync(shop, "PruneSurviveOne", 3, replace: false);
-        await BuildAsync(shop, "PruneSurviveTwo", 5, replace: true);
+        var oldest = await BuildAsync(shop, "PruneSurviveOne", 3, replace: false);
+        var middle = await BuildAsync(shop, "PruneSurviveTwo", 5, replace: true);
         var newest = await BuildAsync(shop, "PruneSurviveThree", 9, replace: true);
         await BuildAsync(crm, "PruneSurviveCrm", 4, replace: false);
         await Kit.CreateAsync("prune-dev1", shop);
@@ -286,7 +286,7 @@ public sealed class ImagePruneIntegrationTests(ImageEngineFixture fixture, ITest
 
             var prune = Prune();
 
-            Assert.Equal(2, Removed(prune, shop).Length);
+            Assert.Equal([oldest, middle], Removed(prune, shop));
             Assert.Empty(Removed(prune, crm));
             Assert.Equal(before, await Kit.InPoolAsync($"find {tracked} -type f -exec sha256sum {{}} + | sort -k2"));
             await fixture.SqlAsync("ALTER DATABASE [prune-dev1] SET ONLINE");

@@ -307,7 +307,69 @@ public sealed class ImagePruneTests
         Assert.Empty(run.Skipped);
         Assert.Empty(world.Deletes);
         Assert.Equal(0, world.BranchReads);
-        Assert.DoesNotContain(CatalogLocks.Catalog("shop"), world.World.Connector.TakenLocks);
+    }
+
+    [Fact]
+    public void A_name_with_nothing_to_prune_is_still_skipped_while_a_reset_runs()
+    {
+        var world = new PruneWorld();
+        world.AddImage("shop", Shop(PruneWorld.First), [Shop(PruneWorld.First)]);
+        world.World.Connector.HeldSharedLocks.Add(CatalogLocks.Catalog("shop"));
+
+        var run = world.Prune();
+
+        Assert.True(run.Exit == 0, run.Out + run.Err);
+        Assert.Equal([("shop", (string?)null, "catalog_busy")], run.Skipped);
+        Assert.Equal(0, world.BranchReads);
+    }
+
+    [Theory]
+    [InlineData("\"imageVersion\": 5")]
+    [InlineData("\"imageVersion\": {}")]
+    [InlineData("\"baseKnown\": \"yes\"")]
+    public void A_record_that_create_would_reject_stops_the_run(string field)
+    {
+        var world = new PruneWorld();
+        world.AddImage("shop", Shop(PruneWorld.Second), [Shop(PruneWorld.First), Shop(PruneWorld.Second)]);
+        world.Pool.Records["x1"] = "{\"image\":\"shop\",\"cloneMode\":\"thin\",\"createdAt\":\"2026-11-20T00:00:00+00:00\",\"labels\":{}," + field + "}";
+
+        var run = world.Prune();
+
+        Assert.Equal(1, run.Exit);
+        Assert.Equal("operation_failed", run.ErrorCode);
+        Assert.Contains("sqlbranch branch rm x1", run.ErrorMessage, StringComparison.Ordinal);
+        Assert.Empty(run.Removed);
+        Assert.Empty(world.Deletes);
+    }
+
+    [Fact]
+    public void A_legacy_record_with_a_bad_date_arriving_after_the_first_scan_stops_the_run()
+    {
+        var world = new PruneWorld();
+        world.AddImage("shop", Shop(PruneWorld.Second), [Shop(PruneWorld.First), Shop(PruneWorld.Second)]);
+        world.BeforeBranchRead = _ => world.Pool.Records["late"] = "{\"image\":\"shop\",\"cloneMode\":\"thin\",\"createdAt\":\"not a date\",\"labels\":{}}";
+
+        var run = world.Prune();
+
+        Assert.Equal(1, run.Exit);
+        Assert.Equal("operation_failed", run.ErrorCode);
+        Assert.Contains("sqlbranch branch rm late", run.ErrorMessage, StringComparison.Ordinal);
+        Assert.Empty(run.Removed);
+        Assert.Empty(world.Deletes);
+        Assert.Equal([Shop(PruneWorld.First), Shop(PruneWorld.Second)], world.ListedVersions("shop"));
+    }
+
+    [Theory]
+    [InlineData("2147483647")]
+    public void The_largest_count_is_accepted(string keep)
+    {
+        var world = new PruneWorld();
+        world.AddImage("shop", Shop(PruneWorld.Second), [Shop(PruneWorld.First), Shop(PruneWorld.Second)]);
+
+        var run = world.Prune(keep);
+
+        Assert.True(run.Exit == 0, run.Out + run.Err);
+        Assert.Empty(run.Removed);
     }
 
     [Fact]

@@ -2,6 +2,7 @@ using System.Formats.Tar;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using SqlBranch.Core.Branches;
 using SqlBranch.Core.Containers;
 using SqlBranch.Core.Engine;
 using SqlBranch.Core.Output;
@@ -605,6 +606,20 @@ public sealed class ImageCatalog
             legacyCreatedAt = date;
         }
 
-        return new BranchBase(name, ReadString("image"), ReadString("imageVersion"), legacyCreatedAt, legacy, root.ValueKind != JsonValueKind.Object);
+        // Readable means what create and reset accept: a record BranchRecord cannot parse is unreadable here too.
+        var unreadable = root.ValueKind != JsonValueKind.Object;
+        if (!unreadable)
+        {
+            try
+            {
+                _ = BranchRecord.FromJson(root.GetRawText());
+            }
+            catch (JsonException)
+            {
+                unreadable = true;
+            }
+        }
+
+        return new BranchBase(name, ReadString("image"), ReadString("imageVersion"), legacyCreatedAt, legacy, unreadable);
     }
 }
