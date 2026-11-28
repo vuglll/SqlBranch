@@ -154,6 +154,13 @@ public sealed class NightlyRoundTripIntegrationTests(CloudSourceFixture fixture,
             await AssertRowsAsync(branches, masked: 10, hasEdit: false);
             await AssertLogsAsync(producer);
             await AssertLogsAsync(consumer);
+
+            // No sentinel secret anywhere in either pool or in the exported archive bytes.
+            var localArchive = Path.Combine(consumerFixture.ClientFolder, "scan.sbimg");
+            Json(producer, "image", "export", image, "--to", localArchive, "--force");
+            AssertArchiveHasNoSecrets(localArchive);
+            await AssertPoolHasNoSecretsAsync(producer, "producer pool");
+            await AssertPoolHasNoSecretsAsync(consumer, "consumer pool");
         }
         catch (Exception ex)
         {
@@ -162,6 +169,8 @@ public sealed class NightlyRoundTripIntegrationTests(CloudSourceFixture fixture,
         }
         finally
         {
+            // Cleanup problems are logged. They only fail the test when the body succeeded.
+            Exception? cleanupFailure = null;
             try
             {
                 var removed = producer.RunCli("image", "rm", image, "--format", "json");
@@ -169,17 +178,34 @@ public sealed class NightlyRoundTripIntegrationTests(CloudSourceFixture fixture,
                 var cleaned = removed.Exit == 0 || (removed.Exit == 1 && BranchKit.ErrorCode(removed.Out) == "image_not_found");
                 if (!cleaned)
                 {
-                    // A failed cleanup never hides the failure of the body.
-                    output.WriteLine("image cleanup failed: " + removed.Out + removed.Err);
-                    if (bodyFailure is null)
-                    {
-                        Assert.Fail(removed.Out + removed.Err);
-                    }
+                    cleanupFailure = new Xunit.Sdk.XunitException("The image cleanup failed: " + removed.Out + removed.Err);
                 }
             }
-            finally
+#pragma warning disable CA1031 // A failed cleanup is recorded and never replaces the failure of the body.
+            catch (Exception ex)
+#pragma warning restore CA1031
+            {
+                cleanupFailure = ex;
+            }
+
+            try
             {
                 await consumerFixture.DisposeAsync();
+            }
+#pragma warning disable CA1031
+            catch (Exception ex)
+#pragma warning restore CA1031
+            {
+                cleanupFailure ??= ex;
+            }
+
+            if (cleanupFailure is not null)
+            {
+                output.WriteLine("cleanup failed: " + cleanupFailure.GetType().Name + ": " + cleanupFailure.Message);
+                if (bodyFailure is null)
+                {
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(cleanupFailure).Throw();
+                }
             }
         }
     }
@@ -227,6 +253,68 @@ public sealed class NightlyRoundTripIntegrationTests(CloudSourceFixture fixture,
         // SQL Server may write its error log as UTF-16. Drop NUL bytes before searching for the ASCII credentials.
         var errorLog = await PoolTextAsync(world, "SQL Server error log", "cat /var/opt/mssql/log/errorlog");
         AssertNoSecrets("SQL Server error log", errorLog.Replace("\0", "", StringComparison.Ordinal));
+    }
+
+    private string[] Sentinels()
+    {
+        var wrongSignature = fixture.WrongSasToken.Split("&sig=", StringSplitOptions.None)[^1];
+        return [.. new[] { fixture.S3KeyId, fixture.S3Secret, fixture.WrongS3Secret, fixture.SasToken,
+            fixture.SasSignature, Uri.EscapeDataString(fixture.SasSignature), fixture.WrongSasToken,
+            wrongSignature, Uri.UnescapeDataString(wrongSignature) }.Distinct(StringComparer.Ordinal)];
+    }
+
+    private void AssertArchiveHasNoSecrets(string path)
+    {
+        var raw = File.ReadAllBytes(path);
+        var texts = new List<byte[]> { raw };
+        try
+        {
+            using var gzip = new System.IO.Compression.GZipStream(new MemoryStream(raw), System.IO.Compression.CompressionMode.Decompress);
+            using var plain = new MemoryStream();
+            gzip.CopyTo(plain);
+            texts.Add(plain.ToArray());
+        }
+        catch (InvalidDataException)
+        {
+            // Not compressed: the raw bytes were scanned.
+        }
+
+        foreach (var secret in Sentinels())
+        {
+            var needle = System.Text.Encoding.UTF8.GetBytes(secret);
+            foreach (var bytes in texts)
+            {
+                Assert.False(bytes.AsSpan().IndexOf(needle) >= 0, "A storage secret leaked into the exported archive.");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Greps the whole pool of one engine for every secret. The patterns go in on stdin, never in the child's argv.
+    /// As root, so no file hides behind a permission error. Exit 1 is no hit; 0 is a hit; anything else is an error.
+    /// </summary>
+    private async Task AssertPoolHasNoSecretsAsync(EngineWorld world, string label)
+    {
+        var start = new System.Diagnostics.ProcessStartInfo("docker")
+        {
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        foreach (var arg in new[] { "exec", "-i", "-u", "0", world.EngineName, "sh", "-c", "grep -rlF -f - /pool" })
+        {
+            start.ArgumentList.Add(arg);
+        }
+
+        using var process = System.Diagnostics.Process.Start(start)!;
+        await process.StandardInput.WriteAsync(string.Join('\n', Sentinels()) + "\n");
+        process.StandardInput.Close();
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        var files = await stdout;
+        var errors = await stderr;
+        Assert.True(process.ExitCode == 1, $"{label}: grep exit {process.ExitCode}; files with a secret: {files}; errors: {errors}");
     }
 
     private void CheckOutput(string label, string stdout, string stderr)
