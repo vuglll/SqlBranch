@@ -263,6 +263,11 @@ public sealed partial class ImageBuilder
             throw PoolUpgradeGuard.RefreshNotImplemented("image build --replace");
         }
 
+        if (credentials.Format >= 2)
+        {
+            await ImageWriterLocks.MarkAsync(session, request.Name, ImageWriterKind.Build, cancellationToken).ConfigureAwait(false);
+        }
+
         var state = new State(request, _newId()) { PoolFormat = credentials.Format, Pool = pool.Location, EngineImage = engine.Image, Endpoint = EngineEndpoint.Loopback(EngineStarter.PortOf(engine, fallbackPort)) };
         // The build lock is what lets status tell a running build from a dead one.
         if (!await EngineLocks.TryTakeAsync(session, EngineLocks.Build(state.Id), cancellationToken).ConfigureAwait(false))

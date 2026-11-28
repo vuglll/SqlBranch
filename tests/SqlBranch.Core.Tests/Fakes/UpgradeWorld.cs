@@ -44,7 +44,7 @@ internal sealed partial class UpgradeWorld
                 return FakeContainerRuntime.Ok(string.Join('\n', lines) + "\n");
             }
 
-            if (script == ImageCatalog.ListingScript)
+            if (script is ImageCatalog.ListingScript or ImageCatalog.ListingWithBranchBatchScript)
             {
                 var lines = Images.Values.SelectMany(i =>
                     new[] { $"SQLBRANCH_IMAGE|{i.Name}|{Manifest(i)}", i.CatalogBase64 is null ? "" : $"SQLBRANCH_CATALOG|{i.Name}|{i.CatalogBase64}" })

@@ -464,8 +464,19 @@ production data.
 
 The image's files are read from the engine container with `tar` (through
 `docker exec`), and pass through the client once, hashed and compressed, without
-a second copy of the image on the client. An export takes no lock and changes
-nothing in the pool.
+a second copy of the image on the client. An export changes nothing in the
+pool.
+
+On a finished format-2 pool, export selects the current version under a
+shared catalog lock. While it still holds that lock, it takes a shared export
+lock for the selected version and keeps it through the last byte. Prune skips
+a version with an export in progress. A concurrent publication can proceed
+once export has selected its version. If the catalog is held exclusively,
+export tries every 250 ms for up to 30 seconds, then exits 1 with
+`catalog_busy` naming the image. Format-1 export and export during an
+unfinished upgrade stream without either lock. An older client's unadopted
+image has no version ID, so export reads its top-level files without adopting
+it.
 
 1. The name, `--to` and the destination are checked (exit 2, below). The image
    must exist (`image_not_found`).

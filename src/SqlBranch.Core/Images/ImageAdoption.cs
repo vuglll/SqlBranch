@@ -52,24 +52,23 @@ internal static class ImageAdoption
         a.Directory == b.Directory && JsonSerializer.Serialize(a.Manifest) == JsonSerializer.Serialize(b.Manifest);
 
     /// <summary>
-    /// Adopts <paramref name="legacy"/> (an image read with a null ID). The command holds the image's shared lock, which is given
-    /// back before the exclusive lock is tried without waiting; when another operation holds the image, nothing is changed and
-    /// the command exits 1 <c>catalog_busy</c>. The ID is max(command start time, last allocated + 1 ms) (D4, D7). Once the
-    /// catalog is written the exclusive lock is given back and the shared lock taken again, so parallel creates from the image
-    /// are not held up for the rest of the command. The image is read again under each lock: when it is no longer the one the
-    /// command read (a different <c>builtAt</c> or directory), the command exits 1 <c>catalog_busy</c> and nothing is used.
+    /// Adopts an image under the writer reservation, then reselects it under the shared catalog lock.
+    /// Release the shared catalog lock before trying the reservation to preserve the lock order.
     /// </summary>
     public static async Task<ImageVersionData> AdoptAsync(
-        IContainerRuntime runtime, string engineName, IEngineSession session, string name, ImageVersionData legacy, DateTimeOffset commandStart, CancellationToken cancellationToken)
+        IContainerRuntime runtime, string engineName, IEngineSession session, string name, ImageVersionData legacy,
+        DateTimeOffset commandStart, CatalogLocks locks, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(legacy);
-        await EngineLocks.ReleaseAsync(session, EngineLocks.Image(name), cancellationToken).ConfigureAwait(false);
-        if (!await EngineLocks.TryTakeAsync(session, EngineLocks.Image(name), cancellationToken).ConfigureAwait(false))
+        var catalog = CatalogLocks.Catalog(name);
+        var reservation = EngineLocks.Image(name);
+        await EngineLocks.ReleaseAsync(session, catalog, cancellationToken).ConfigureAwait(false);
+        if (!await EngineLocks.TryTakeAsync(session, reservation, cancellationToken).ConfigureAwait(false))
         {
             throw Busy(name);
         }
 
-        // Read again under the exclusive lock: another command may have adopted, replaced or removed the image since the first read.
+        // Nobody can replace or remove this image under the reservation. The first catalog points to the same files.
         var current = await ImageCatalog.ReadVersionAsync(runtime, engineName, name, null, cancellationToken).ConfigureAwait(false)
             ?? throw new SqlBranchException(ErrorCodes.ImageNotFound, $"There is no image named '{name}'. 'sqlbranch image list' shows the images.");
         if (!Same(current, legacy))
@@ -83,9 +82,12 @@ internal static class ImageAdoption
             id = await ImageVersions.PublishAsync(runtime, engineName, name, new FixedClock(commandStart), cancellationToken).ConfigureAwait(false);
         }
 
-        // Back to the shared lock. The gap lets 'image rm' in, so the image is checked once more before the command uses it.
-        await EngineLocks.ReleaseAsync(session, EngineLocks.Image(name), cancellationToken).ConfigureAwait(false);
-        if (!await EngineLocks.TryTakeSharedAsync(session, EngineLocks.Image(name), cancellationToken).ConfigureAwait(false))
+        await EngineLocks.ReleaseAsync(session, reservation, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await locks.TakeSharedAsync(session, name, cancellationToken).ConfigureAwait(false);
+        }
+        catch (SqlBranchException ex) when (ex.Code == ErrorCodes.CatalogBusy)
         {
             throw AdoptedButLost(name, id);
         }

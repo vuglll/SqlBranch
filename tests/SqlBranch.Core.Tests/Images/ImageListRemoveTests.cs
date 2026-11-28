@@ -1,3 +1,4 @@
+using System.Formats.Tar;
 using System.Text;
 using System.Text.Json;
 using SqlBranch.Core.Engine;
@@ -65,9 +66,19 @@ public sealed class ImageListRemoveTests
             }
 
             _scripts.Add(script);
-            if (script == ImageCatalog.ListingScript)
+            if (script is ImageCatalog.ListingScript or ImageCatalog.ListingWithBranchBatchScript)
             {
-                return FakeContainerRuntime.Ok(Listing());
+                return FakeContainerRuntime.Ok(Listing(batchBranches: script == ImageCatalog.ListingWithBranchBatchScript));
+            }
+
+            if (script.Contains("SQLBRANCH_CATALOGFILE=", StringComparison.Ordinal))
+            {
+                const string prefix = "/pool/images/";
+                var from = script.IndexOf(prefix, StringComparison.Ordinal) + prefix.Length;
+                var name = script[from..script.IndexOf('/', from)];
+                var catalog = _catalogs.GetValueOrDefault(name);
+                return FakeContainerRuntime.Ok("SQLBRANCH_CATALOGFILE=" +
+                    (catalog is null ? "none" : Convert.ToBase64String(Encoding.UTF8.GetBytes(catalog))));
             }
 
             if (script.Contains("mv -T", StringComparison.Ordinal))
@@ -126,7 +137,7 @@ public sealed class ImageListRemoveTests
         }
     }
 
-    private string Listing()
+    private string Listing(bool batchBranches = false)
     {
         var lines = new List<string>();
         if (_hasIds)
@@ -149,9 +160,25 @@ public sealed class ImageListRemoveTests
             lines.Add($"SQLBRANCH_IMAGE|{name}|{Convert.ToBase64String(Encoding.UTF8.GetBytes(json))}");
         }
 
-        foreach (var (name, json) in _branches)
+        if (batchBranches)
         {
-            lines.Add($"SQLBRANCH_BRANCHJSON|{name}|{Convert.ToBase64String(Encoding.UTF8.GetBytes(json))}");
+            using var batch = new MemoryStream();
+            using (var writer = new TarWriter(batch, TarEntryFormat.Gnu, leaveOpen: true))
+            {
+                foreach (var (name, json) in _branches)
+                {
+                    using var record = new MemoryStream(Encoding.UTF8.GetBytes(json));
+                    writer.WriteEntry(new GnuTarEntry(TarEntryType.RegularFile, $"./{name}/branch.json") { DataStream = record });
+                }
+            }
+            lines.Add("SQLBRANCH_BRANCHTAR|" + Convert.ToBase64String(batch.ToArray()));
+        }
+        else
+        {
+            foreach (var (name, json) in _branches)
+            {
+                lines.Add($"SQLBRANCH_BRANCHJSON|{name}|{Convert.ToBase64String(Encoding.UTF8.GetBytes(json))}");
+            }
         }
 
         return string.Join('\n', lines);
@@ -546,6 +573,25 @@ public sealed class ImageListRemoveTests
     }
 
     [Fact]
+    public void Format_2_removal_checks_branch_references_in_one_batched_read()
+    {
+        UseFormat2();
+        AddVersion("crm", "Crm");
+        AddBranch("unrelated", "shop");
+        AddBranch("dev9", "crm");
+
+        var rm = Json("image", "rm", "crm");
+
+        Assert.Equal(1, rm.Exit);
+        Assert.Equal("image_in_use", Code(rm.Json));
+        Assert.Contains("dev9", Message(rm.Json), StringComparison.Ordinal);
+        Assert.DoesNotContain("unrelated", Message(rm.Json), StringComparison.Ordinal);
+        Assert.Single(_scripts, s => s == ImageCatalog.ListingWithBranchBatchScript);
+        Assert.DoesNotContain(ImageCatalog.ListingScript, _scripts);
+        Assert.False(Ran("mv -T"));
+    }
+
+    [Fact]
     public void Remove_on_a_format_1_pool_reports_no_versions()
     {
         AddImage("crm", "Crm");
@@ -622,7 +668,7 @@ public sealed class ImageListRemoveTests
         Assert.Equal(0, removed.Exit);
         Assert.Empty(removed.Json.GetProperty("image").GetProperty("versions").EnumerateArray());
         Assert.Empty(Json("image", "list").Json.GetProperty("images").EnumerateArray());
-        Assert.DoesNotContain(_scripts.Where(s => s != ImageCatalog.ListingScript), s => s.Contains("/pool/images/.ids", StringComparison.Ordinal));
+        Assert.DoesNotContain(_scripts.Where(s => s is not (ImageCatalog.ListingScript or ImageCatalog.ListingWithBranchBatchScript)), s => s.Contains("/pool/images/.ids", StringComparison.Ordinal));
     }
 
     [Theory]
