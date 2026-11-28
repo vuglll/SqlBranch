@@ -52,7 +52,7 @@ Core image and branch operations, lock scheme, CLI metadata, status, JSON fields
 
 **Older clients.** 0.2.2 `image list` and `image export` keep running on an upgraded pool while the engine runs. They see the first version while it is kept: after a refresh they list or export an older version than the current one, and after prune removes the first version they no longer list the name. F4a's proposal says they do not list images first built after the upgrade; the code puts first versions at the top of the image directory, so they do (task 9.2 rechecks it and the docs are corrected). Documented, not blocked. F3 archives keep carrying one manifest and its files.
 
-**Not verified yet**: peak space per phase, branch workload impact, how SQL Server queues application-lock requests, and crash safety of the version move, catalog rename and prune unlink. F4a's checks covered only the credentials rename and lock release after a process kill (2026-11-24 note). Spikes 1.1-1.3 settle the rest as the first task group after approval. Real scheduler runs are spike 1.4; launchd and Task Scheduler examples may ship marked "not verified". The real Azure Blob and S3 release gates in `docs/roadmap.md` stay open. See [the dated research note](../../../docs/research/2026-11-19-image-refresh-facts.md).
+The 2026-11-28 spikes measured space, branch workload and lock timing, exercised simulated publication and prune across process kills and engine restarts, and verified the launchd example. D15 records which schedulers still need verification. The real Azure Blob and S3 release gates in `docs/roadmap.md` stay open. [Research note, platform spikes](../../../docs/research/2026-11-19-image-refresh-facts.md#platform-spikes-task-group-1-run-2026-11-28).
 
 ## Out of scope
 
@@ -60,4 +60,4 @@ Built-in scheduling, automatic branch resets, arbitrary version selection (`--ve
 
 ## Decisions for the maintainer
 
-Four questions remain, each with the default the implementer will take: see "Questions for the maintainer" in `design.md`.
+The maintainer approved the defaults for all four questions on 2026-11-28; see "Questions for the maintainer" in `design.md`.

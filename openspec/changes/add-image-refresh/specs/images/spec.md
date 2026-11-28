@@ -239,12 +239,17 @@ When the `publishWait` time runs out before running creates and resets of the na
 - **AND** `sqlbranch image list --versions` lists only the previous version, and `sqlbranch status` exits 0 once the reset ends
 
 ### Requirement: Space checks on refresh
-A replacement SHALL check free space with the same rules as a first build of its source, counting retained versions as used space. When space runs out it MUST exit 1 with `error.code` "pool_full", name the available bytes and, when known, the required bytes, remove its staged files and leave the previous version current. No command SHALL remove a retained version to make room.
+A replacement SHALL use first-build space checks, counting retained versions as used. A failed pool-space check MUST exit 1 `pool_full` with available and known required bytes. Outer-disk exhaustion during loop-xfs restore MUST exit 1 `operation_failed` with the engine write error. Post-script growth that fills the pool MUST exit 1 `script_failed`. Each failure MUST remove staged files and preserve retained versions and the current ID. No command SHALL prune to make room.
 
 #### Scenario: Too little space for the restore
 - **WHEN** the clone mode is `thin` or `copy`, the pool uses format 2, shop exists, the pool has 40 GiB free, and `sqlbranch image build shop --from-bak shop.bak --replace` stages a 20 GiB local backup whose database needs 50 GiB
 - **THEN** the command exits with code 1, `error.code` is "pool_full", and the message names 50 GiB needed and 20 GiB available
 - **AND** the staged backup is removed and `sqlbranch image list --versions` lists only the previous version
+
+#### Scenario: Outer disk fills during restore
+- **WHEN** shop has two retained versions on a format-2 loop-xfs pool, the pool-space check passes, and the backing disk fills during restore by `sqlbranch image build shop --from-bak next.bak --replace --format json`
+- **THEN** the build exits 1 with `error.code` "operation_failed" and the engine's write error
+- **AND** after backing space is freed, both versions have their original checksums, the same version is current, a branch of shop reads its rows and `sqlbranch status` exits 0
 
 ### Requirement: Replace and versions flags take no value
 `--replace` on `image build` and `image import`, and `--versions` on `image list`, MUST be given without a value and at most once. A value such as `--replace=yes` or `--replace true`, or a repeated flag, MUST exit 2 with `error.code` "usage_error" before any Docker command.
@@ -410,7 +415,7 @@ When an `image export` is reading a version that prune would remove, prune SHALL
 - **THEN** the command exits with code 0, `skipped` contains {"image":"crm","version":null,"reason":"catalog_unreadable"}, and crm's files are unchanged
 
 ### Requirement: Prune fails closed on unreadable branch records
-On format 2, prune MUST read every branch record once before the first name and recheck all records under each catalog hold. An unreadable record MUST stop prune with exit 1, `error.code` "operation_failed", naming the record and `sqlbranch branch rm`. An initial failure MUST delete nothing for any name and report `removed` []; a later failure MUST keep IDs already removed in `removed` and remove nothing further.
+On format 2, prune MUST read all branch records in one batch before the first name and again in one batch under each catalog hold. An unreadable record MUST stop prune with exit 1, `error.code` "operation_failed", naming the record and `sqlbranch branch rm`. An initial failure MUST delete nothing for any name and report `removed` []; a later failure MUST keep IDs already removed in `removed` and remove nothing further.
 
 #### Scenario: Unknown reference
 - **WHEN** the clone mode is `thin` or `copy`, the pool uses format 2, the record of branch `x1` is not valid JSON, shop and crm each have an unused older version, and the user runs `sqlbranch image prune --keep 1 --format json`
