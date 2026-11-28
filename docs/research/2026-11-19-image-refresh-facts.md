@@ -66,11 +66,9 @@ main specs, `src/SqlBranch.Core`, and the
   lock fairness, branch workload during a refresh, or peak space. The
   "not verified" rows of the 2026-11-24 note that its later runs superseded
   are not carried forward.
-- New open item: whether 0.2.2 `image list` and `image export` show an image
-  first built after the upgrade. F4a's proposal says they do not; the code
-  seals first versions at the top of the image directory (`ImageSealer.cs`,
-  catalog `dir` "."), so they probably do (inferred). Settled by task 9.2 of
-  `add-image-refresh`.
+- Settled by task 9.2 of `add-image-refresh` (phase 1 of the run below): 0.2.2
+  `image list` and `image export` do show an image first built after the
+  upgrade, contrary to F4a's proposal.
 
 ## Platform spikes, task group 1 (run 2026-11-28)
 
@@ -401,7 +399,7 @@ Pool files, read inside the engine container (`/pool/images/shop`):
 | 2, after refresh | `catalog.json`, `data/`, `manifest.json`, `versions/` | `shop@20261128T224816063Z` | unchanged (first version) | current `...224816063Z`; entries "." and `versions/...224816063Z` |
 | 3, after prune | `catalog.json`, `versions/` | `shop@20261128T224816063Z` | file gone | only the new version |
 
-OLD results (all exit codes from the run):
+OLD results (exit codes as recorded in the run; the NEW build and branch reset commands exited 0, the `chk1` and `chk2` imports have no recorded exit code, which is "not recorded"):
 
 | Phase | `image list` | `image export shop --to f.sbimg`, text and `--format json` |
 |---|---|---|

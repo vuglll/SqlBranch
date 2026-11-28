@@ -22,11 +22,11 @@ Pool format upgrade and image refresh ship together in this release.
   It gives no hint to upgrade. With the engine stopped, 0.2.x `branch list`
   exits 3 `engine_stopped` as before.
 
-With the engine running, 0.2.2 `image list` and `image export` still run on an
-upgraded pool but read only the first version of an image. After
-`image build --replace` they list and export that first, older version, not the
-current one. Once `image prune` removes it, the name no longer shows in
-`image list` and `image export` exits 1 `image_not_found`.
+- **With the engine running, 0.2.2 `image list` and `image export` still run on
+  an upgraded pool but read only the first version of an image.** After
+  `image build --replace` they list and export that first, older version, not
+  the current one. Once `image prune` removes it, the name no longer shows in
+  `image list` and `image export` exits 1 `image_not_found`.
 
 - **Tests that skip on the SqlBranch.Testing 0.2.x availability check
   silently stop running after the upgrade.** The check returns false and
@@ -53,7 +53,8 @@ See [docs/engine.md](docs/engine.md#sqlbranch-pool-upgrade---yes) and
   or the name is removed and reused. Branches record their base version;
   plain `branch reset` and fixture reset restore it. A removed or unknown base
   makes reset fail without changing the branch. After the upgrade, a branch
-  older than its image's last build has an unknown base.
+  older than its image's last build has an unknown base; use
+  `branch reset <name> --latest`, or remove and create it again.
 - Error codes `catalog_busy` (exit 1: a second upgrade, an upgrade that runs
   out of time, or an image in use during adoption) and
   `pool_upgrade_required` (exit 3: image and branch writes during an
