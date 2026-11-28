@@ -58,7 +58,7 @@ Gate B integration classes: `ResetLatestIntegrationTests`.
 
 ## 7. Removal on format 2
 
-- [ ] 7.1 Keep F4a's whole-name removal (D9) and add the writer-reservation table, the polled catalog wait with the branch check and rename in one hold, and `image.versions` newest first. Format 1 keeps the 0.2.2 path and messages. Verify: fake-runtime and fake-clock tests "Unused image with two versions", "Branch on an older version blocks removal", "Removal during a nightly build", "Two removals at once", "Reset holds the image during removal" and "Create finishes during the wait of a protected removal"; F4a's "Remove an image" and "A removed image stops being listed first" scenarios still pass. Update `docs/images.md`, including that `--force` leaves branches resettable only with `--latest`.
+- [x] 7.1 Keep F4a's whole-name removal (D9) and add the writer-reservation table, the polled catalog wait with the branch check and rename in one hold, and `image.versions` newest first. Format 1 keeps the 0.2.2 path and messages. Verify: fake-runtime and fake-clock tests "Unused image with two versions", "Branch on an older version blocks removal", "Removal during a nightly build", "Two removals at once", "Reset holds the image during removal" and "Create finishes during the wait of a protected removal"; F4a's "Remove an image" and "A removed image stops being listed first" scenarios still pass. Update `docs/images.md`, including that `--force` leaves branches resettable only with `--latest`.
 
 Gate B integration classes: none new; rerun `ImageListRemoveIntegrationTests` on format 2.
 
