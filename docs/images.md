@@ -864,6 +864,8 @@ Use a dedicated build pool with a running engine and one scheduled writer per
 image name. Before the first run, upgrade an existing format-1 pool once with
 `sqlbranch pool upgrade --yes`. Run the upgrade outside the job. If two
 replacements for `shop` overlap, the second exits 1 with `image_exists`.
+`image build --replace` also works on the first night, when the image name does
+not exist yet.
 
 Put a trusted `mask.sql` beside `nightly-refresh.sh` in the job directory.
 Replace the example URLs with your backup and archive locations. Supply
