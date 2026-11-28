@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using SqlBranch.Core.Containers;
 using SqlBranch.Core.Engine;
@@ -33,12 +34,15 @@ public sealed partial class ImageBuildTests
     /// <summary>Every deletion is of the build folder, a catalog temporary file, or a version folder named by the test.</summary>
     private void AssertDeletionsAreOwn(params string[] allowedImagePaths)
     {
+        var build = Assert.Single(_timeline, line => line.StartsWith("sh: mkdir -p '/pool/build' && mkdir ", StringComparison.Ordinal));
+        var buildPath = Regex.Match(build, @"'(/pool/build/[^']+)'").Groups[1].Value;
+        Assert.NotEmpty(buildPath);
         foreach (var removal in _timeline.Where(l => l.StartsWith("sh: rm ", StringComparison.Ordinal)))
         {
             var paths = Regex.Matches(removal, "'(/pool/[^']+)'").Select(m => m.Groups[1].Value).ToArray();
             Assert.NotEmpty(paths);
             Assert.All(paths, path => Assert.True(
-                path.StartsWith("/pool/build/", StringComparison.Ordinal) ||
+                path == buildPath || path.StartsWith(buildPath + "/", StringComparison.Ordinal) ||
                 path == "/pool/images/shop/catalog.json.new" ||
                 allowedImagePaths.Contains(path),
                 $"Unexpected deletion of {path}."));
@@ -137,6 +141,7 @@ public sealed partial class ImageBuildTests
         Seal,
         Move,
         CatalogWrite,
+        StagedBackupCleanup,
     }
 
     private void Inject(Fault fault, Func<Exception> exception)
@@ -174,6 +179,10 @@ public sealed partial class ImageBuildTests
                 _failScript = script => script.Contains("catalog.json.new", StringComparison.Ordinal) && script.Contains("base64 -d", StringComparison.Ordinal)
                     ? throw exception() : false;
                 break;
+            case Fault.StagedBackupCleanup:
+                _failScript = script => script.StartsWith("rm -f '/pool/build/", StringComparison.Ordinal) &&
+                    script.EndsWith("/backup.bak'", StringComparison.Ordinal) ? throw exception() : false;
+                break;
             default:
                 throw new ArgumentOutOfRangeException(nameof(fault));
         }
@@ -185,11 +194,13 @@ public sealed partial class ImageBuildTests
     [InlineData(Fault.Seal, false)]
     [InlineData(Fault.Move, false)]
     [InlineData(Fault.CatalogWrite, false)]
+    [InlineData(Fault.StagedBackupCleanup, false)]
     [InlineData(Fault.Restore, true)]
     [InlineData(Fault.Script, true)]
     [InlineData(Fault.Seal, true)]
     [InlineData(Fault.Move, true)]
     [InlineData(Fault.CatalogWrite, true)]
+    [InlineData(Fault.StagedBackupCleanup, true)]
     public void A_failure_or_cancel_before_the_commit_point_keeps_the_first_version_and_removes_only_its_own_files(Fault fault, bool cancelled)
     {
         var files = ReplacementWithOneVersion();
@@ -205,6 +216,7 @@ public sealed partial class ImageBuildTests
         Assert.All(before.Where(p => !p.Key.StartsWith("/pool/images/.ids/", StringComparison.Ordinal)), pair => Assert.Equal(pair.Value, files.Text[pair.Key]));
         Assert.DoesNotContain(files.Text.Keys, key => key.Contains("/versions/", StringComparison.Ordinal));
         Assert.DoesNotContain(files.Text.Keys, key => key.StartsWith("/pool/build/", StringComparison.Ordinal));
+        AssertDeletionsAreOwn(fault is Fault.Move or Fault.CatalogWrite ? [VersionFolderOf(NextShop)] : []);
     }
 
     [Fact]
@@ -274,6 +286,19 @@ public sealed partial class ImageBuildTests
         Assert.Matches("/pool/build/[0-9a-f]{12}", ErrorMessage(run.Json));
         Assert.Equal(NextShop, ReadCatalog(files, "shop").Current);
         Assert.Contains($"{VersionFolderOf(NextShop)}/manifest.json", files.Text.Keys);
+
+        var listing = _world.Run("image", "list", "--format", "json");
+        Assert.True(listing.Exit == 0, listing.Out + listing.Err);
+        using var images = JsonDocument.Parse(listing.Out);
+        var image = Assert.Single(images.RootElement.GetProperty("images").EnumerateArray());
+        Assert.Equal(NextShop, image.GetProperty("version").GetString());
+
+        var status = _world.Run("status", "--format", "json");
+        Assert.Equal(1, status.Exit);
+        using var report = JsonDocument.Parse(status.Out);
+        var leftover = Assert.Single(report.RootElement.GetProperty("mismatches").EnumerateArray());
+        Assert.Equal("build_folder", leftover.GetProperty("kind").GetString());
+        Assert.Equal(Regex.Match(ErrorMessage(run.Json), "/pool/build/[0-9a-f]{12}").Value, leftover.GetProperty("name").GetString());
     }
 
     [Fact]
@@ -407,6 +432,7 @@ public sealed partial class ImageBuildTests
         Assert.Contains($"{VersionFolderOf(NextShop)}/manifest.json", files.Text.Keys);
         Assert.Equal("old data", files.Text["/pool/images/shop/data/old.mdf"]);
         AssertDeletionsAreOwn(VersionFolderOf(UnlistedShop));
+        AssertStatusIsClean();
     }
 
     [Fact]
@@ -422,6 +448,7 @@ public sealed partial class ImageBuildTests
         Assert.True(removed >= 0 && removed < IndexOf("RESTORE DATABASE"));
         Assert.DoesNotContain("/pool/images/shop/catalog.json.new", files.Text.Keys);
         Assert.Equal(NextShop, ReadCatalog(files, "shop").Current);
+        AssertStatusIsClean();
     }
 
     [Fact]
@@ -499,6 +526,23 @@ public sealed partial class ImageBuildTests
         Assert.All(before.Where(p => !p.Key.StartsWith("/pool/images/.ids/", StringComparison.Ordinal)), pair => Assert.Equal(pair.Value, files.Text[pair.Key]));
         Assert.Contains(RemovedFolders(), l => l.Contains("/pool/build/", StringComparison.Ordinal));
         AssertNoQueuedRequests();
+
+        var listing = _world.Run("image", "list", "--versions", "--format", "json");
+        Assert.True(listing.Exit == 0, listing.Out + listing.Err);
+        using var doc = JsonDocument.Parse(listing.Out);
+        var version = Assert.Single(doc.RootElement.GetProperty("versions").EnumerateArray());
+        Assert.Equal(FirstShop, version.GetProperty("version").GetString());
+        Assert.True(version.GetProperty("current").GetBoolean());
+        _world.Connector.HeldSharedLocks.Remove(CatalogLocks.Catalog("shop"));
+        AssertStatusIsClean();
+    }
+
+    private void AssertStatusIsClean()
+    {
+        var status = _world.Run("status", "--format", "json");
+        Assert.True(status.Exit == 0, status.Out + status.Err);
+        using var report = JsonDocument.Parse(status.Out);
+        Assert.Empty(report.RootElement.GetProperty("mismatches").EnumerateArray());
     }
 
     [Fact]
@@ -659,13 +703,15 @@ public sealed partial class ImageBuildTests
         Assert.Equal(NextShop, ReadCatalog(files, "shop").Current);
     }
 
-    [Fact]
-    public void An_allocated_ID_that_the_catalog_already_lists_is_refused_and_nothing_is_deleted()
+    [Theory]
+    [InlineData(false, NextShop)]
+    [InlineData(true, "shop@20261201T020000001Z")]
+    public void An_allocated_ID_that_is_not_newer_than_the_catalog_is_refused_and_nothing_is_deleted(bool older, string allocated)
     {
-        var files = ReplacementPool(Noon.AddDays(1));
+        var files = ReplacementPool(older ? Noon : Noon.AddDays(1));
         files.AddVersion(OldManifest("shop"), FirstShop);
         files.AddVersion(OldManifest("shop"), NextShop);
-        // The ID record is behind the catalog, so the clock allocates the listed ID again.
+        // The ID record is behind the catalog, so the allocator can produce an equal or older ID.
         files.Text[ImageVersions.IdFile("shop")] = FirstShop;
         var before = files.Text.Where(p => !p.Key.StartsWith("/pool/images/.ids/", StringComparison.Ordinal)).ToDictionary(p => p.Key, p => p.Value);
 
@@ -673,9 +719,37 @@ public sealed partial class ImageBuildTests
 
         Assert.Equal(1, run.Exit);
         Assert.Equal("operation_failed", ErrorCode(run.Json));
-        Assert.Contains(NextShop, ErrorMessage(run.Json), StringComparison.Ordinal);
+        Assert.Contains(allocated, ErrorMessage(run.Json), StringComparison.Ordinal);
+        Assert.Equal(allocated, files.Text[ImageVersions.IdFile("shop")]);
         Assert.False(Ran("mv -T '/pool/build/"));
         Assert.DoesNotContain(_timeline, l => l.Contains($"rm -rf '{VersionFolderOf(NextShop)}'", StringComparison.Ordinal));
         Assert.All(before, pair => Assert.Equal(pair.Value, files.Text[pair.Key]));
+        AssertDeletionsAreOwn();
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("{unreadable")]
+    public async Task Cleanup_keeps_and_reports_the_unpublished_folder_if_it_cannot_check_the_catalog(string? catalog)
+    {
+        var files = ReplacementWithOneVersion();
+        var catalogPath = ImageCatalogFile.Path("shop");
+        if (catalog is null)
+        {
+            files.Text.Remove(catalogPath);
+        }
+        else
+        {
+            files.Text[catalogPath] = catalog;
+        }
+
+        var folder = VersionFolderOf(NextShop);
+        files.Text[$"{folder}/manifest.json"] = "unpublished manifest";
+
+        var problems = await ImageVersions.RemoveUnpublishedAsync(_world.Runtime, ContainerLabels.EngineName, "shop", NextShop, folder);
+
+        Assert.StartsWith(folder, Assert.Single(problems), StringComparison.Ordinal);
+        Assert.Equal("unpublished manifest", files.Text[$"{folder}/manifest.json"]);
+        Assert.Empty(RemovedFolders());
     }
 }

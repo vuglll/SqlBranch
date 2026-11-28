@@ -40,6 +40,11 @@ public sealed class ImageImportReplaceTests : IDisposable
         _world.Runtime.ExecHandler = (container, command) =>
         {
             var script = command.Count >= 3 ? command[2] : string.Empty;
+            if (script == StatusReporter.ListingScript)
+            {
+                return _files.AppendStatusFiles(inner(container, command));
+            }
+
             if (script.Contains("SQLBRANCH_PROBE", StringComparison.Ordinal) || script.Contains("SQLBRANCH_POOLFORMAT=", StringComparison.Ordinal))
             {
                 return inner(container, command);
@@ -165,6 +170,14 @@ public sealed class ImageImportReplaceTests : IDisposable
         Assert.All(before.Where(p => !p.Key.StartsWith("/pool/images/.ids/", StringComparison.Ordinal)), pair => Assert.Equal(pair.Value, _files.Text[pair.Key]));
         Assert.DoesNotContain(_files.Text.Keys, k => k.Contains("/versions/", StringComparison.Ordinal) || k.StartsWith("/pool/build/", StringComparison.Ordinal));
         Assert.Contains(_scripts, s => s.StartsWith("rm -rf '/pool/build/", StringComparison.Ordinal));
+        var listing = _world.Run("image", "list", "--versions", "--format", "json");
+        Assert.True(listing.Exit == 0, listing.Out + listing.Err);
+        using var doc = JsonDocument.Parse(listing.Out);
+        var version = Assert.Single(doc.RootElement.GetProperty("versions").EnumerateArray());
+        Assert.Equal(First, version.GetProperty("version").GetString());
+        Assert.True(version.GetProperty("current").GetBoolean());
+        var status = _world.Run("status");
+        Assert.True(status.Exit == 0, status.Out + status.Err);
     }
 
     [Fact]

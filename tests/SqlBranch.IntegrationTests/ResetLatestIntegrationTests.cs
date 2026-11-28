@@ -85,27 +85,58 @@ public sealed class ResetLatestIntegrationTests(ImageEngineFixture fixture, ITes
     {
         RequireFormat2();
         const string image = "rlreuse";
-        await BuildAsync(image, "RlReuseOld", 3, replace: false);
-        await Kit.CreateAsync("rlreuse-dev", image);
+        const string source = "rlreuse-source";
+        const string branch = "rlreuse-dev";
+        var archive = Path.Combine(fixture.ClientFolder, "rlreuse.sbimg");
         try
         {
-            await DeleteAllAsync("rlreuse-dev");
+            var first = await BuildAsync(image, "RlReuseOld", 3, replace: false);
+            await Kit.CreateAsync(branch, image);
+            await BuildAsync(source, "RlReuseNew", 7, replace: false);
+            Json(World.RunCli("image", "export", source, "--to", archive, "--format", "json"));
             Json(World.RunCli("image", "rm", image, "--force", "--format", "json"));
-            var reused = await BuildAsync(image, "RlReuseNew", 7, replace: false);
+            var imported = Json(World.RunCli("image", "import", archive, "--as", image, "--format", "json"));
+            var reused = imported.GetProperty("image").GetProperty("version").GetString();
+            Assert.True(string.CompareOrdinal(first, reused) < 0);
 
-            var plain = Json(World.RunCli("branch", "reset", "rlreuse-dev", "--format", "json"), exit: 1);
-            Assert.Equal("image_not_found", plain.GetProperty("error").GetProperty("code").GetString());
-            Assert.Contains("sqlbranch branch reset rlreuse-dev --latest", plain.GetProperty("error").GetProperty("message").GetString(), StringComparison.Ordinal);
-            Assert.Equal(0, await RowsAsync("rlreuse-dev"));
+            await using (var connection = await Kit.ConnectAsync(branch))
+            {
+                await BranchKit.ExecuteAsync(connection, "DELETE dbo.Item;");
+                await BranchKit.ExecuteAsync(connection, "BEGIN TRANSACTION; INSERT dbo.Item (Id, Name) VALUES (1000, N'local edit');");
 
-            Json(World.RunCli("branch", "reset", "rlreuse-dev", "--latest", "--format", "json"));
+                var plain = Json(World.RunCli("branch", "reset", branch, "--format", "json"), exit: 1);
+                var error = plain.GetProperty("error");
+                Assert.Equal("image_not_found", error.GetProperty("code").GetString());
+                var message = error.GetProperty("message").GetString();
+                Assert.Contains($"sqlbranch branch reset {branch} --latest", message, StringComparison.Ordinal);
+                Assert.Contains("sqlbranch branch rm", message, StringComparison.Ordinal);
+                Assert.Contains("sqlbranch branch create", message, StringComparison.Ordinal);
 
-            Assert.Equal(7, await RowsAsync("rlreuse-dev"));
-            Assert.Equal(reused, Row("rlreuse-dev").GetProperty("imageVersion").GetString());
+                await BranchKit.ExecuteAsync(connection, "COMMIT TRANSACTION;");
+                Assert.Equal(1, await BranchKit.CountAsync(connection, "SELECT COUNT(*) FROM dbo.Item WHERE Id = 1000"));
+            }
+
+            Json(World.RunCli("branch", "reset", branch, "--latest", "--format", "json"));
+
+            Assert.Equal(7, await RowsAsync(branch));
+            var row = Row(branch);
+            Assert.Equal(reused, row.GetProperty("imageVersion").GetString());
+            Assert.False(row.GetProperty("outdated").GetBoolean());
         }
         finally
         {
-            await Kit.DropBranchAsync("rlreuse-dev");
+            try
+            {
+                await Kit.DropBranchAsync(branch);
+            }
+            finally
+            {
+                var removed = new[] { image, source }
+                    .Select(name => World.RunCli("image", "rm", name, "--format", "json")).ToArray();
+                File.Delete(archive);
+                Assert.All(removed, run => Assert.True(run.Exit == 0 ||
+                    run.Out.Contains("\"image_not_found\"", StringComparison.Ordinal), run.Out + run.Err));
+            }
         }
     }
 

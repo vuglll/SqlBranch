@@ -59,6 +59,32 @@ public sealed class ResetLatestTests
     }
 
     [Fact]
+    public void Latest_adopts_an_image_written_in_the_legacy_layout()
+    {
+        Format2Pool.Apply(_w.World);
+        _w.World.Clock = new AdvancingClock();
+        _w.AddBranch("dev1");
+        var files = new Format2Pool.ImageFiles();
+        files.Text[ImagePaths.Manifest("shop")] = _w.Manifest.ToJson();
+        var inner = _w.World.Runtime.ExecHandler;
+        _w.World.Runtime.ExecHandler = (container, command) =>
+            (command.Count >= 3 ? files.Apply(command[2]) : null) ?? inner(container, command);
+
+        var run = Run("branch", "reset", "dev1", "--latest");
+
+        Assert.True(run.Exit == 0, run.Out);
+        const string adopted = "shop@20261203T000000000Z";
+        Assert.Equal(adopted, files.Text[ImageVersions.IdFile("shop")]);
+        var catalog = ImageCatalogFile.TryParse(files.Text[ImageCatalogFile.Path("shop")])!;
+        Assert.Equal(adopted, catalog.Current);
+        Assert.Equal(new ImageVersionRef(adopted, "."), Assert.Single(catalog.Versions));
+        Assert.Equal(adopted, run.Json.GetProperty("branch").GetProperty("imageVersion").GetString());
+        Assert.Equal(adopted, _w.RecordOf("dev1").ImageVersion);
+        Assert.True(_w.RecordOf("dev1").BaseKnown);
+        Assert.True(_w.Ran("'/pool/images/shop/data/Shop.mdf'"));
+    }
+
+    [Fact]
     public void Plain_reset_after_a_refresh_keeps_its_base()
     {
         TwoVersions();
@@ -95,12 +121,16 @@ public sealed class ResetLatestTests
         Assert.Equal(New, record.ImageVersion);
     }
 
-    [Fact]
-    public void Latest_reset_without_space_is_pool_full_and_changes_nothing()
+    [Theory]
+    [InlineData(10)]
+    [InlineData(2)]
+    public void Latest_reset_without_space_is_pool_full_and_changes_nothing(int oldGiB)
     {
         TwoVersions();
         _w.AddBranch("bench1", mode: "copy", explicitCopy: true, imageVersion: Old, baseKnown: true);
         _w.ImageOf(12 * GiB);
+        _w.VersionManifest = _w.Manifest;
+        _w.ImageOf(oldGiB * GiB);
         _w.FreeBytes = 4 * GiB;
         var before = _w.Records["bench1"];
 
@@ -108,6 +138,7 @@ public sealed class ResetLatestTests
 
         Assert.Equal(1, run.Exit);
         Assert.Equal("pool_full", Error(run.Json));
+        Assert.Contains("12 GiB", Message(run.Json), StringComparison.Ordinal);
         Assert.False(Changed(), string.Join('\n', _w.Timeline));
         Assert.Equal(before, _w.Records["bench1"]);
     }

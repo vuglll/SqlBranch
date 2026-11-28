@@ -45,6 +45,29 @@ internal static partial class Format2Pool
 
         public ContainerResult? Apply(string script)
         {
+            if (script is ImageCatalog.ListingScript or ImageCatalog.ListingWithBranchBatchScript)
+            {
+                var lines = from file in Text
+                            let path = file.Key.Split('/')
+                            where path.Length >= 5 && path[2] == "images" && !path[3].StartsWith('.')
+                            let encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes(file.Value))
+                            select path switch
+                            {
+                                [_, _, _, var name, "catalog.json"] => $"SQLBRANCH_CATALOG|{name}|{encoded}",
+                                [_, _, _, var name, "manifest.json"] => $"SQLBRANCH_IMAGE|{name}|{encoded}",
+                                [_, _, _, var name, "versions", var id, "manifest.json"] => $"SQLBRANCH_VMANIFEST|{name}|versions/{id}|{encoded}",
+                                _ => "",
+                            };
+                return FakeContainerRuntime.Ok(string.Join('\n', lines));
+            }
+
+            var build = BuildFolder().Match(script);
+            if (build.Success)
+            {
+                Text[build.Groups["path"].Value] = "";
+                return FakeContainerRuntime.Ok();
+            }
+
             var read = Read().Match(script);
             if (read.Success)
             {
@@ -121,7 +144,23 @@ internal static partial class Format2Pool
 
         private static string ManifestPath(string name, string directory) =>
             directory == "." ? ImagePaths.Manifest(name) : $"{ImagePaths.Image(name)}/{directory}/manifest.json";
+
+        public ContainerResult AppendStatusFiles(ContainerResult result)
+        {
+            var lines = Text.Keys.Select(key => key.Split('/')).Select(path => path switch
+            {
+                ["", "pool", "build", var id] => $"SQLBRANCH_BUILD|{id}",
+                ["", "pool", "images", var name, "manifest.json"] => $"SQLBRANCH_IMAGE|{name}",
+                ["", "pool", "images", var name, "catalog.json.new"] => $"SQLBRANCH_UPGRADETEMP|/pool/images/{name}/catalog.json.new",
+                ["", "pool", "images", var name, "versions", var id, ..] => $"SQLBRANCH_VERSIONDIR|{name}|{id}",
+                _ => "",
+            }).Distinct(StringComparer.Ordinal);
+            return result with { StdOut = result.StdOut + "\n" + string.Join('\n', lines) };
+        }
     }
+
+    [GeneratedRegex(@"^mkdir -p '/pool/build' && mkdir '(?<path>/pool/build/[^']+)'")]
+    private static partial Regex BuildFolder();
 
     [GeneratedRegex(@"if \[ -f '(?<path>/pool/[^']+)' \]; then echo SQLBRANCH_(?<tag>LASTID|CATALOGFILE|MANIFEST)=")]
     private static partial Regex Read();

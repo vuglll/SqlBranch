@@ -1,4 +1,3 @@
-using System.Text;
 using System.Text.Json;
 using SqlBranch.Core.Engine;
 using SqlBranch.Core.Tests.Fakes;
@@ -14,6 +13,7 @@ public sealed class ImageVersionsListTests
     {
         var pool = new UpgradeWorld();
         pool.AddImage("shop");
+        pool.World.Host.ImageFolders.Add("shop");
         pool.Images["shop"] = pool.Images["shop"] with { Bytes = 8192 };
         pool.AddBranch("a");
         pool.AddBranch("b");
@@ -60,7 +60,19 @@ public sealed class ImageVersionsListTests
 
         var text = pool.Run("image", "list", "--versions");
         Assert.Equal(0, text.Exit);
-        Assert.True(text.Out.IndexOf(V2, StringComparison.Ordinal) < text.Out.IndexOf(V1, StringComparison.Ordinal), text.Out);
+        var cells = text.Out.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Skip(1).Select(line => line.Split(' ', StringSplitOptions.RemoveEmptyEntries));
+        Assert.Collection(cells,
+            row =>
+            {
+                Assert.Equal(["shop", V2, "yes"], row[..3]);
+                Assert.Equal("2", row[^2]);
+            },
+            row =>
+            {
+                Assert.Equal(["shop", V1, "no"], row[..3]);
+                Assert.Equal("1", row[^2]);
+            });
     }
 
     [Fact]
@@ -74,6 +86,29 @@ public sealed class ImageVersionsListTests
         Assert.Equal("shop", image.GetProperty("name").GetString());
         Assert.Equal(V2, image.GetProperty("version").GetString());
         Assert.Equal(3, image.GetProperty("branches").GetInt32());
+
+        var status = pool.Run("status", "--format", "json");
+        Assert.True(status.Exit == 0, status.Out + status.Err);
+        using var statusDoc = JsonDocument.Parse(status.Out);
+        Assert.Equal(1, statusDoc.RootElement.GetProperty("images").GetInt32());
+    }
+
+    [Fact]
+    public void Ordinary_list_warns_once_when_the_current_manifest_is_missing()
+    {
+        var pool = Refreshed();
+        Assert.True(pool.VersionManifests.Remove(("shop", $"versions/{V2}")));
+
+        var ordinary = pool.Run("image", "list");
+
+        Assert.Equal(0, ordinary.Exit);
+        var warning = Assert.Single(ordinary.Err.Split('\n', StringSplitOptions.RemoveEmptyEntries));
+        Assert.Contains("The current version of the image shop has no readable manifest", warning, StringComparison.Ordinal);
+        Assert.Contains("No images", ordinary.Out, StringComparison.Ordinal);
+
+        var versions = pool.Run("image", "list", "--versions");
+        Assert.Equal(0, versions.Exit);
+        Assert.Contains($"The version {V2} of the image shop has no readable manifest, so its size is shown as 0.", versions.Err, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -100,9 +135,12 @@ public sealed class ImageVersionsListTests
         var pool = new UpgradeWorld();
         pool.AddImage("crm");
         pool.AddImage("old");
+        pool.AddBranch("legacy", "crm");
+        pool.AddBranch("another", "old");
         Format2Pool.Apply(pool.World);
         pool.Images["old"] = pool.Images["old"] with { CatalogBase64 = Convert.ToBase64String("{"u8) };
         var before = pool.Images.ToDictionary(i => i.Key, i => i.Value);
+        var records = pool.Records.ToDictionary(r => r.Key, r => r.Value);
 
         var rows = Rows(pool, out var doc);
         using (doc)
@@ -125,6 +163,12 @@ public sealed class ImageVersionsListTests
         }
 
         Assert.Equal(before, pool.Images);
+        Assert.Equal(records, pool.Records);
+        Assert.Empty(pool.Writes);
+        Assert.Empty(pool.DeletedFiles);
+        Assert.Empty(pool.World.Connector.Statements);
+        Assert.Empty(pool.World.Runtime.StreamExecs);
+        Assert.Empty(pool.World.Runtime.Copies);
     }
 
     [Fact]

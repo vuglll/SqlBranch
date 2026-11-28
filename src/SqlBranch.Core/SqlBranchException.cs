@@ -37,4 +37,6 @@ public sealed class SqlBranchException : Exception
 
     /// <summary>The error code to report.</summary>
     public ErrorCode Code { get; }
+
+    internal bool IsUnsupportedPoolFormat { get; init; }
 }

@@ -61,7 +61,13 @@ public sealed partial class ImageBuildTests
         _world.Runtime.ExecHandler = (container, command) =>
         {
             var script = command.Count >= 3 ? command[2] : string.Empty;
-            if (script == StatusReporter.ListingScript || script.Contains("SQLBRANCH_PROBE", StringComparison.Ordinal))
+            if (script == StatusReporter.ListingScript)
+            {
+                var status = inner(container, command);
+                return _versionFiles?.AppendStatusFiles(status) ?? status;
+            }
+
+            if (script.Contains("SQLBRANCH_PROBE", StringComparison.Ordinal))
             {
                 return inner(container, command);
             }

@@ -1,5 +1,6 @@
 using System.Formats.Tar;
 using System.Globalization;
+using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Text.Json;
 using SqlBranch.Core.Containers;
@@ -128,7 +129,7 @@ public sealed class ImageCatalog
         var engine = RequireRunningEngine(pool);
         var credentials = await EngineCredentials.ReadRequiredFileAsync(_runtime, engine.Image, pool.Location, cancellationToken).ConfigureAwait(false);
         PoolUpgradeGuard.RequireFormat2(credentials);
-        return await ListAsync(cancellationToken, pool.Location, credentials).ConfigureAwait(false);
+        return await ListAsync(pool.Location, credentials, batchBranches: false, cancellationToken, versionWarnings: true).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -139,7 +140,8 @@ public sealed class ImageCatalog
     public Task<ImageListing> ListAsync(CancellationToken cancellationToken, PoolLocation? pool = null, CredentialsFile? credentials = null) =>
         ListAsync(pool, credentials, batchBranches: false, cancellationToken);
 
-    internal async Task<ImageListing> ListAsync(PoolLocation? pool, CredentialsFile? credentials, bool batchBranches, CancellationToken cancellationToken)
+    internal async Task<ImageListing> ListAsync(PoolLocation? pool, CredentialsFile? credentials, bool batchBranches,
+        CancellationToken cancellationToken, bool versionWarnings = false, SqlBranchException? credentialsReadError = null)
     {
         var script = batchBranches ? ListingWithBranchBatchScript : ListingScript;
         var result = await _runtime.ExecAsync(_engineName, ["sh", "-c", script], cancellationToken).ConfigureAwait(false);
@@ -212,6 +214,11 @@ public sealed class ImageCatalog
         }
         else if (pool is not null && (catalogs.Count > 0 || result.StdOut.Contains("SQLBRANCH_FORMAT2CONTENT", StringComparison.Ordinal)))
         {
+            if (credentialsReadError is not null)
+            {
+                ExceptionDispatchInfo.Throw(credentialsReadError);
+            }
+
             var engine = await _runtime.InspectAsync(_engineName, cancellationToken).ConfigureAwait(false)
                 ?? throw new SqlBranchException(ErrorCodes.OperationFailed, "The engine container could not be found.");
             var read = await EngineCredentials.ReadFileAsync(_runtime, engine.Image, pool, cancellationToken).ConfigureAwait(false);
@@ -265,7 +272,7 @@ public sealed class ImageCatalog
                         "." => manifests.GetValueOrDefault(name),
                         _ => versionManifests.TryGetValue((name, version.Dir), out var versionText) ? TryParseManifest(versionText) : null,
                     };
-                    if (versionManifest is null)
+                    if (versionWarnings && versionManifest is null)
                     {
                         warnings.Add($"The version {version.Id} of the image {name} has no readable manifest, so its size is shown as 0.");
                     }
