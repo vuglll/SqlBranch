@@ -190,7 +190,7 @@ pr-142  shop (removed)  thin        2026-11-17 09:10 UTC  online  3.4 MiB   no  
 ```
 
 In JSON, `branches` is an array of objects with `name`, `image`,
-`imageRemoved`, `cloneMode`, `createdAt` (UTC), `state`, `ownBytes`, `ephemeral`, `expiresAt`, `expired` and `labels`. An empty
+`imageRemoved`, `outdated`, `cloneMode`, `createdAt` (UTC), `state`, `ownBytes`, `ephemeral`, `expiresAt`, `expired` and `labels`. An empty
 pool gives an empty array and exit 0.
 
 The state comes from the engine and the pool:
@@ -317,6 +317,29 @@ is written. If the attach fails, the branch is `broken` on its old base and
 the old version stays retained. Retry with `sqlbranch branch reset <name>` to
 restore that old base, or with `--latest` to restore the version that is
 current at the time of the retry.
+
+## The behind marker
+
+On a format-2 pool `branch list` shows `(behind)` after the image of a branch whose base is a retained version that is not
+the current one, and `outdated` is true in JSON. `outdated` is false for a branch on the current version, and null when the
+base was removed, is unknown or was not recorded yet, and on a format-1 pool. It is independent of `imageRemoved`.
+
+Before a refresh both branches use the first version:
+
+```
+NAME  IMAGE                      CLONE MODE  ...
+dev1  shop@20261201T020000000Z   thin        ...
+```
+
+After `image build shop --replace` published `shop@20261202T020000000Z`, `dev1` keeps its base and `dev2` is created from the new one:
+
+```
+NAME  IMAGE                             CLONE MODE  ...
+dev1  shop@20261201T020000000Z (behind) thin        ...
+dev2  shop@20261202T020000000Z          thin        ...
+```
+
+A plain `branch reset dev1` keeps the old base; `image list --versions` shows which versions exist and how many branches use each.
 
 ## The branch base on a format-2 pool
 

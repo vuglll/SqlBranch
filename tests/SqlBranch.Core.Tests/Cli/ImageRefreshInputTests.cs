@@ -94,7 +94,6 @@ public sealed class ImageRefreshInputTests
     }
 
     [Theory]
-    [InlineData("image list --versions")]
     [InlineData("image prune --keep 007")]
     [InlineData("image prune --keep 2147483647")]
     [InlineData("image import shop.sbimg --replace")]

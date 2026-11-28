@@ -229,6 +229,22 @@ pool and for an image an older client wrote after the upgrade and no command has
 The first document is a format-1 pool and the second a format-2 pool. In text the format-2 table has a `VERSION`
 column after `BRANCHES`; the format-1 table is the 0.2.2 table.
 
+`image list --versions` needs a format-2 pool (a format-1 pool exits 3 `pool_upgrade_required`) and returns `versions`: one
+object per retained version, names in ordinal order and newest first within a name. `sizeBytes` is the sum of the sealed
+file lengths in the version's manifest, `branches` counts the records whose `imageVersion` is that ID in any state, and
+`catalogReadable` is false for a name whose catalog cannot be parsed. An image no command has adopted yet has `version`
+null and `current` true; an image with an unreadable catalog has `version` null, `current` false and `catalogReadable`
+false. The listing reads one snapshot without a lock and changes nothing; during a publication it shows the old or the
+new current version, never a mix. Ordinary `image list` still shows one row per name with the branch count summed across versions.
+
+```json
+{ "schemaVersion": 1, "command": "image list", "ok": true,
+  "versions": [ { "name": "shop", "version": "shop@20261202T020000000Z", "current": true,  "sizeBytes": 8192, "branches": 2, "catalogReadable": true },
+                { "name": "shop", "version": "shop@20261201T020000000Z", "current": false, "sizeBytes": 8192, "branches": 1, "catalogReadable": true } ] }
+```
+
+In text the table has the columns `NAME`, `VERSION`, `CURRENT`, `SIZE`, `BRANCHES` and `CATALOG`.
+
 ```json
 { "command": "image rm", "ok": true,
   "image": { "name": "crm", "removed": true, "forced": false, "branches": [], "versions": [] } }
@@ -276,6 +292,17 @@ pool `imageRemoved` is true when the base version is no longer in the name's cat
 { "command": "branch list", "ok": true,
   "branches": [ { "name": "dev1", "image": "shop", "imageVersion": "shop@20261119T020000000Z", "imageRemoved": true, "state": "online", "...": "..." },
                 { "name": "dev0", "image": "shop", "imageVersion": null, "imageRemoved": false, "state": "online", "...": "..." } ] }
+```
+
+Each `branch list` row also has `outdated`: on a format-2 pool true when the base is a retained version that is not
+current, false when it is the current version, and null when the base was removed, is unknown or was not recorded yet; on
+a format-1 pool it is null. It does not depend on `imageRemoved`. Text output appends `(behind)` to the `IMAGE` cell when
+`outdated` is true.
+
+```json
+{ "command": "branch list", "ok": true,
+  "branches": [ { "name": "dev1", "image": "shop", "imageVersion": "shop@20261201T020000000Z", "imageRemoved": false, "outdated": true, "...": "..." },
+                { "name": "dev2", "image": "shop", "imageVersion": "shop@20261202T020000000Z", "imageRemoved": false, "outdated": false, "...": "..." } ] }
 ```
 
 In text, an `Image version:` line follows the first line of `branch create` and `branch reset`, and the `IMAGE` column of
