@@ -301,6 +301,10 @@ has the fields above and `branches` (the count) and `branchNames`. A pool with
 no images lists none and exits 0. A manifest that cannot be read is reported as
 a warning and that image is not listed.
 
+`--versions` (format 2 only) lists one row per retained version instead, newest first within a name, with `current`, the
+logical size and the number of branches whose recorded base it is. It reads a snapshot without locks and changes nothing.
+The JSON shape is in `docs/cli-output.md`.
+
 ## Pruning older image versions
 
 ```sh

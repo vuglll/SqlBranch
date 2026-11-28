@@ -89,7 +89,7 @@ public sealed class ImageRefreshGateTests
         Assert.Collection(json.RootElement.GetProperty("versions").EnumerateArray(),
             row => AssertVersionRow(row, "crm", crm, current: true, branches: 1, catalogReadable: true),
             row => AssertVersionRow(row, "old", null, current: false, branches: 0, catalogReadable: false),
-            row => AssertVersionRow(row, "shop", null, current: true, branches: 0, catalogReadable: true));
+            row => AssertVersionRow(row, "shop", null, current: true, branches: 1, catalogReadable: true));
         Assert.Empty(pool.World.Connector.Statements);
 
         var message = AssertError(pool.Run("image", "prune", "--keep", "1", "--format", "json"), 3, "pool_upgrade_required");

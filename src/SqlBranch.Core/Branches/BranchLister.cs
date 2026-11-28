@@ -21,6 +21,12 @@ public sealed record BranchEntry(string Name, string? Image, bool ImageRemoved, 
     /// <summary>The base version ID on a format-2 pool; null on format 1, for an unknown base, a base removed before the upgrade and a legacy record.</summary>
     public string? ImageVersion { get; init; }
 
+    /// <summary>
+    /// True when the base is a retained version that is not current, false when it is the current version, null when the base was removed,
+    /// is unknown or was not recorded yet, and on format 1 (design D11). Independent of <c>ImageRemoved</c>.
+    /// </summary>
+    public bool? Outdated { get; init; }
+
     public bool Ephemeral { get; init; }
     public DateTimeOffset? ExpiresAt { get; init; }
     public bool Expired { get; init; }
@@ -187,8 +193,15 @@ public sealed class BranchLister
                 removed = !ImageExists(image, images, catalogs);
             }
 
+            bool? outdated = null;
+            if (credentials.Format >= 2 && image is not null && baseKnown == true && !removed && imageVersion is not null &&
+                catalogs.GetValueOrDefault(image) is { Current: { } currentVersion })
+            {
+                outdated = imageVersion != currentVersion;
+            }
+
             branches.Add(new BranchEntry(name, image, removed, mode, created, state, own)
-            { ImageVersion = credentials.Format >= 2 ? imageVersion : null, Ephemeral = ephemeral, ExpiresAt = expiresAt, Expired = ephemeral && expiresAt < now, Labels = labels ?? [] });
+            { ImageVersion = credentials.Format >= 2 ? imageVersion : null, Outdated = outdated, Ephemeral = ephemeral, ExpiresAt = expiresAt, Expired = ephemeral && expiresAt < now, Labels = labels ?? [] });
         }
 
         return new BranchListing(branches, warnings);

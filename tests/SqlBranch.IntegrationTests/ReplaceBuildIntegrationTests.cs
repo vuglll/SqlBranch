@@ -37,6 +37,14 @@ public sealed class ReplaceBuildIntegrationTests(ImageEngineFixture fixture, ITe
         Assert.Equal(7, await RowsAsync("publish-new"));
         var rows = Json(World.RunCli("branch", "list", "--format", "json")).GetProperty("branches").EnumerateArray();
         Assert.Equal(first, rows.Single(row => row.GetProperty("name").GetString() == "publish-old").GetProperty("imageVersion").GetString());
+        var old = rows.Single(row => row.GetProperty("name").GetString() == "publish-old");
+        Assert.True(old.GetProperty("outdated").GetBoolean());
+        Assert.False(rows.Single(row => row.GetProperty("name").GetString() == "publish-new").GetProperty("outdated").GetBoolean());
+        var versions = Json(World.RunCli("image", "list", "--versions", "--format", "json")).GetProperty("versions").EnumerateArray()
+            .Where(row => row.GetProperty("name").GetString() == image).ToList();
+        Assert.Equal([next, first], versions.Select(row => row.GetProperty("version").GetString()));
+        Assert.Equal([true, false], versions.Select(row => row.GetProperty("current").GetBoolean()));
+        Assert.Equal([1, 1], versions.Select(row => row.GetProperty("branches").GetInt32()));
     }
 
     [IntegrationFact]
