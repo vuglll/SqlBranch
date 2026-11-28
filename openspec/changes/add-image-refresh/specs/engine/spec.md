@@ -8,8 +8,8 @@ A command that must adopt an image written in the format-1 layout SHALL try the 
 - **THEN** the command exits with code 1, `error.code` is "catalog_busy", the message names crm, and no branch `dev7` exists
 
 #### Scenario: Prune meets a busy legacy image
-- **WHEN** the clone mode is `thin` or `copy`, the pool uses format 2, crm is a legacy image needing adoption, another operation holds its image lock (tested with a fake runtime), and the user runs `sqlbranch image prune --keep 1 --format json`
-- **THEN** prune skips crm without waiting, leaves its files unchanged, continues with other names, and exits 0 if nothing else failed, with `skipped` containing {"image":"crm","version":null,"reason":"image_busy"}
+- **WHEN** the clone mode is `thin` or `copy`, the pool uses format 2, crm is a legacy image needing adoption, another operation holds its image lock (tested with a fake runtime), no other name fails, and the user runs `sqlbranch image prune --keep 1 --format json`
+- **THEN** prune skips crm without waiting, leaves its files unchanged, continues with other names, and exits 0, with `skipped` containing {"image":"crm","version":null,"reason":"image_busy"}
 
 ## ADDED Requirements
 

@@ -377,13 +377,13 @@ Before unlisting or deleting a first version, including leftovers, prune MUST ch
 - **THEN** the command exits 1, `error.code` is "operation_failed", the message names shop and `shop.mdf`, `removed` is [], and no file of the first version is deleted
 
 #### Scenario: Manifest violation after an earlier name was pruned
-- **WHEN** the clone mode is `thin` or `copy`, prune has removed `crm@20261201T020000000Z`, shop's first manifest names `../../crm/data/crm.mdf`, and a later name also has an unused older version (tested with a fake runtime)
+- **WHEN** the clone mode is `thin` or `copy`, the pool uses format 2, prune has removed `crm@20261201T020000000Z`, shop's first manifest names `../../crm/data/crm.mdf`, and a later name also has an unused older version (tested with a fake runtime)
 - **THEN** prune stops the whole run with exit 1 and `error.code` "operation_failed", names shop and the offending file, keeps `removed` ["crm@20261201T020000000Z"], leaves shop's first version listed and intact, and removes nothing from later names
 
 #### Scenario: Replacement leaves first-version leftovers for prune
-- **WHEN** the clone mode is `thin` or `copy`, an interrupted prune left shop's top-level manifest and data files after unlisting its first version, and `sqlbranch image build shop --from-bak next.bak --replace` runs (tested with a fake runtime)
-- **THEN** the replacement leaves those first-version leftovers unchanged, and status may list them
-- **AND** the next prune validates their manifest names before finishing deletion
+- **WHEN** the clone mode is `thin` or `copy`, the pool uses format 2, an interrupted prune left shop's top-level manifest and data files after unlisting its first version, and `sqlbranch image build shop --from-bak next.bak --replace` runs (tested with a fake runtime)
+- **THEN** the replacement leaves those first-version leftovers unchanged, and `sqlbranch status` exits 1 and lists them as `pruned_version`
+- **AND** the next `sqlbranch image prune --keep 1` exits 0 and deletes only the files the leftover manifest names
 
 ### Requirement: Prune skips versions being exported
 When an `image export` is reading a version that prune would remove, prune SHALL leave that version in place and list it in `skipped` with reason "export_in_progress", continue with other versions, and exit 0 if nothing else failed.
