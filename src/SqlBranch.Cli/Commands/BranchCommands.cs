@@ -83,21 +83,11 @@ internal static class BranchCommands
         app.AddCommand(branch, reset, new CommandMetadata
         {
             Purpose = "Restore a branch from its image.",
-            WhenToUse = "Repeat a test on a clean copy of the baseline.",
-            Example = "sqlbranch branch reset agent-run42",
-            Destroys = "All database changes in the named branch.",
-        }, parse =>
-        {
-            var useLatest = CliApp.CheckBooleanFlag(parse, latest.Name);
-            var branchName = parse.GetValue(resetName)!;
-            if (useLatest)
-            {
-                NameRules.ValidateBranch(branchName);
-                _ = getServices().LoadSettings(parse.GetValue(CliApp.ConfigOption)?.FullName);
-                CliApp.RefreshNotImplemented("branch reset --latest");
-            }
-            return Reset(getServices(), redactor, parse.GetValue(CliApp.ConfigOption)?.FullName, branchName);
-        }, ["pr-142"]);
+            WhenToUse = "Repeat a test on a clean copy of the branch's base image version. Use --latest to move to the current version on a format-2 pool.",
+            Example = "sqlbranch branch reset agent-run42 --latest",
+            Destroys = "All database changes in the named branch. Reset with --latest discards the branch's local edits as it moves to the current image version.",
+        }, parse => Reset(getServices(), redactor, parse.GetValue(CliApp.ConfigOption)?.FullName,
+            parse.GetValue(resetName)!, CliApp.CheckBooleanFlag(parse, latest.Name)), ["pr-142"]);
 
         var rm = new Command("rm", "Remove a branch: close its connections, drop its database and delete its files.");
         var rmName = new Argument<string>("name") { Description = "The branch name." };
@@ -111,13 +101,13 @@ internal static class BranchCommands
         }, parse => Remove(getServices(), redactor, parse.GetValue(CliApp.ConfigOption)?.FullName, parse.GetValue(rmName)!), ["pr-142"]);
     }
 
-    private static CommandResult Reset(CliServices services, SecretRedactor redactor, string? configFile, string name)
+    private static CommandResult Reset(CliServices services, SecretRedactor redactor, string? configFile, string name, bool latest)
     {
         // The rules come first, so a bad name exits 2 even before init.
         NameRules.ValidateBranch(name);
         var context = CommandContext.RequireAsync(services, redactor, configFile, CancellationToken.None).GetAwaiter().GetResult();
         var reset = new BranchResetter(services.Runtime, services.Connector, redactor, services.EngineName, time: services.Clock)
-            .ResetAsync(context.Pool, context.Settings.Port, name, CancellationToken.None, context.Settings.RequireThin).GetAwaiter().GetResult();
+            .ResetAsync(context.Pool, context.Settings.Port, name, context.Settings.RequireThin, latest, CancellationToken.None).GetAwaiter().GetResult();
         return DescribeReset(reset);
     }
 

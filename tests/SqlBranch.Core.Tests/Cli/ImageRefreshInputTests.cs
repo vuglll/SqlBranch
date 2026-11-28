@@ -1,4 +1,6 @@
 using System.Text.Json;
+using SqlBranch.Core.Images;
+using SqlBranch.Core.Tests.Configuration;
 using SqlBranch.Core.Tests.Fakes;
 
 namespace SqlBranch.Core.Tests.Cli;
@@ -85,17 +87,30 @@ public sealed class ImageRefreshInputTests
     [InlineData("branch reset dev1 --latest")]
     [InlineData("image build shop --from-bak shop.bak --replace")]
     [InlineData("image import shop.sbimg --replace")]
-    public void Valid_new_options_stop_at_the_explicit_placeholder(string args)
+    public async Task Valid_new_options_stop_at_the_explicit_placeholder(string args)
     {
-        var world = new CliWorld();
-        world.Files["/work/shop.bak"] = 1;
-        world.Files["/work/shop.sbimg"] = 1;
-        var run = world.Run([.. args.Split(' '), "--format", "json"]);
-        Assert.Equal(1, run.Exit);
+        using var tree = new TempTree();
+        var pool = new UpgradeWorld();
+        pool.AddImage("shop");
+        pool.AddBranch("dev1");
+        Format2Pool.Apply(pool.World);
+        var arguments = args.Split(' ');
+        if (arguments[1] == "import")
+        {
+            var archive = Path.Combine(tree.Root, arguments[2]);
+            var manifest = ArchiveCrafter.Manifest("shop", new ImageFile("Shop", "shop.mdf", "data", 1));
+            await File.WriteAllBytesAsync(archive, await ArchiveCrafter.ValidAsync(manifest, [1]));
+            pool.World.Files[archive] = new FileInfo(archive).Length;
+            arguments[2] = archive;
+        }
+        pool.World.Files[Path.GetFullPath("shop.bak", pool.World.Services().WorkingDirectory)] = 1;
+
+        var run = pool.Run([.. arguments, "--format", "json"]);
+        Assert.True(run.Exit == 1, run.Out + run.Err);
         using var json = JsonDocument.Parse(run.Out);
         Assert.Equal("operation_failed", json.RootElement.GetProperty("error").GetProperty("code").GetString());
         Assert.Contains("not implemented yet", run.Out, StringComparison.Ordinal);
-        NoExternalCalls(world);
+        Assert.Empty(pool.Writes);
     }
 
     private static void Refused(string code, string? named, params string[] args)

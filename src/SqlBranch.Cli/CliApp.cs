@@ -203,9 +203,6 @@ internal sealed class CliApp
         return count == 1;
     }
 
-    internal static void RefreshNotImplemented(string operation) =>
-        throw new SqlBranchException(ErrorCodes.OperationFailed, $"{operation} is not implemented yet. Nothing was changed.");
-
     private static readonly string[] RefreshFlags = ["--replace", "--versions", "--latest"];
 
     /// <summary>A refresh flag written as <c>--flag=value</c> is named, because the parser itself only reports the stray value.</summary>

@@ -52,6 +52,7 @@ internal static class SkillGenerator
             - Reset or remove your branches when done.
             - Never weaken a test to hide a database problem.
             - Never run `sqlbranch pool upgrade` unless the user asked for it: it cannot be undone and stops SqlBranch 0.2.x tools.
+            - Never run `sqlbranch image prune` unless the user asked for it.
 
             **Command reference**
             """.ReplaceLineEndings("\n")).Append("\n\n");

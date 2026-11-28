@@ -52,13 +52,13 @@ sqlbranch branch conn agent-run42 --quiet
 
 Restore a branch from its image.
 
-Repeat a test on a clean copy of the baseline.
+Repeat a test on a clean copy of the branch's base image version. Use --latest to move to the current version on a format-2 pool.
 
 ```sh
-sqlbranch branch reset agent-run42
+sqlbranch branch reset agent-run42 --latest
 ```
 
-**Destroys** All database changes in the named branch.
+**Destroys** All database changes in the named branch. Reset with --latest discards the branch's local edits as it moves to the current image version.
 
 ## sqlbranch branch rm
 

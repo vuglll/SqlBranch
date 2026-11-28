@@ -7,6 +7,19 @@ namespace SqlBranch.Core.Engine;
 /// <summary>The unfinished-upgrade fence for commands that change pool contents.</summary>
 internal static class PoolUpgradeGuard
 {
+    internal static void RequireFormat2(CredentialsFile credentials)
+    {
+        if (credentials.Format < 2)
+        {
+            throw new SqlBranchException(ErrorCodes.PoolUpgradeRequired,
+                "This command requires pool format 2. Run 'sqlbranch pool upgrade --yes' to upgrade the pool. " +
+                "SqlBranch 0.2.x tools cannot use an upgraded pool.");
+        }
+    }
+
+    internal static SqlBranchException RefreshNotImplemented(string operation) =>
+        new(ErrorCodes.OperationFailed, $"{operation} is not implemented yet. Nothing was changed.");
+
     internal static async Task RequireWritableAsync(CredentialsFile credentials, IEngineSession session, CancellationToken cancellationToken)
     {
         if (credentials.Upgrade is not { State: UpgradeRecord.Running })

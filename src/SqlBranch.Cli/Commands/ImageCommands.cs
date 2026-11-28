@@ -5,6 +5,8 @@ using System.Globalization;
 using System.Text.Json.Nodes;
 using SqlBranch.Core;
 using SqlBranch.Core.Configuration;
+using SqlBranch.Core.Containers;
+using SqlBranch.Core.Engine;
 using SqlBranch.Core.Images;
 using SqlBranch.Core.Images.Archive;
 using SqlBranch.Core.Output;
@@ -50,7 +52,7 @@ internal static partial class ImageCommands
         app.AddCommand(image, build, new CommandMetadata
         {
             Purpose = "Build a sealed image from a backup file, a backup URL (https:// Azure Blob or s3://) or SQL scripts.",
-            WhenToUse = "Prepare a reusable starting database for branches. A URL needs its secret in SQLBRANCH_AZURE_SAS_TOKEN or SQLBRANCH_S3_ACCESS_KEY_ID and SQLBRANCH_S3_SECRET_ACCESS_KEY, never in an argument.",
+            WhenToUse = "Prepare a reusable starting database for branches. Use --replace with a backup or scripts to publish a new version on a format-2 pool. A URL needs its secret in SQLBRANCH_AZURE_SAS_TOKEN or SQLBRANCH_S3_ACCESS_KEY_ID and SQLBRANCH_S3_SECRET_ACCESS_KEY, never in an argument.",
             Example = "sqlbranch image build shop --from-bak s3://172.17.0.5:9000/backups/shop.bak --s3-region eu-west-1",
             Destroys = "nothing",
         }, parse =>
@@ -99,27 +101,19 @@ internal static partial class ImageCommands
         app.AddCommand(image, list, new CommandMetadata
         {
             Purpose = "List available images and their provenance.",
-            WhenToUse = "Choose the baseline required by the project.",
+            WhenToUse = "Choose the baseline required by the project. Use --versions to list retained versions on a format-2 pool.",
             Example = "sqlbranch image list --format json",
             Destroys = "nothing",
-        }, parse =>
-        {
-            if (CliApp.CheckBooleanFlag(parse, versions.Name))
-            {
-                _ = getServices().LoadSettings(parse.GetValue(CliApp.ConfigOption)?.FullName);
-                CliApp.RefreshNotImplemented("image list --versions");
-            }
-            return List(getServices(), redactor, parse.GetValue(CliApp.ConfigOption)?.FullName);
-        });
+        }, parse => List(getServices(), redactor, parse.GetValue(CliApp.ConfigOption)?.FullName,
+            CliApp.CheckBooleanFlag(parse, versions.Name)));
 
         var prune = new Command("prune", "Delete older image versions that no branch uses, keeping the newest count per name.");
         var pruneKeep = new Option<string?>("--keep") { Description = "Number of newest versions to keep per image (1 to 2147483647).", Required = true };
         prune.Options.Add(pruneKeep);
-        // The prune guardrail and reference entries are added with the format-2 gate (task 2.3).
         app.AddCommand(image, prune, new CommandMetadata
         {
             Purpose = "Delete older image versions that no branch uses, keeping the newest count per name.",
-            WhenToUse = "Free disk space after image refreshes. --keep is required and counts versions per image name.",
+            WhenToUse = "Free disk space after image refreshes on a format-2 pool. --keep is required and counts versions per image name. Run prune only when the user asks for it.",
             Example = "sqlbranch image prune --keep 2",
             Destroys = "Older image versions that no branch uses.",
         }, parse =>
@@ -131,9 +125,9 @@ internal static partial class ImageCommands
             {
                 throw new SqlBranchException(ErrorCodes.UsageError, "--keep requires one integer from 1 to 2147483647, using ASCII digits only.");
             }
-            _ = getServices().LoadSettings(parse.GetValue(CliApp.ConfigOption)?.FullName);
-            CliApp.RefreshNotImplemented("image prune");
-            return CommandResult.Success("image prune");
+            var context = CommandContext.RequireAsync(getServices(), redactor, parse.GetValue(CliApp.ConfigOption)?.FullName, CancellationToken.None)
+                .GetAwaiter().GetResult();
+            return PruneAsync(context, CancellationToken.None).GetAwaiter().GetResult();
         }, ["--keep", "2"]);
 
         var exportName = new Argument<string>("name") { Description = "The image to export." };
@@ -168,15 +162,15 @@ internal static partial class ImageCommands
         app.AddCommand(image, import, new CommandMetadata
         {
             Purpose = "Import an image archive written by 'image export' as a new, sealed image.",
-            WhenToUse = "Bring an image from another machine or a nightly baseline into this pool. The archive's engine must be as new as this engine (the same major version or older). An existing image is never replaced; use --as to pick another name. A URL (https:// Azure Blob or s3://) needs its secret in SQLBRANCH_AZURE_SAS_TOKEN or SQLBRANCH_S3_ACCESS_KEY_ID and SQLBRANCH_S3_SECRET_ACCESS_KEY, never in an argument.",
+            WhenToUse = "Bring an image from another machine or a nightly baseline into this pool. The archive's engine must be as new as this engine (the same major version or older). Use --as to pick another name or --replace to publish a new version on a format-2 pool. A URL (https:// Azure Blob or s3://) needs its secret in SQLBRANCH_AZURE_SAS_TOKEN or SQLBRANCH_S3_ACCESS_KEY_ID and SQLBRANCH_S3_SECRET_ACCESS_KEY, never in an argument.",
             Example = "sqlbranch image import shop.sbimg --as shop2",
             Destroys = "nothing; a failed import removes only what it made.",
         }, parse =>
         {
             var replacing = CliApp.CheckBooleanFlag(parse, importReplace.Name);
             return Import(
-            getServices(), redactor, parse.GetValue(CliApp.ConfigOption)?.FullName,
-            parse.GetValue(importSource)!, parse.GetValue(importAs), parse.GetValue(importRegion), app.WriteProgress, replacing);
+                getServices(), redactor, parse.GetValue(CliApp.ConfigOption)?.FullName,
+                parse.GetValue(importSource)!, parse.GetValue(importAs), parse.GetValue(importRegion), app.WriteProgress, replacing);
         },
             ["shop.sbimg"]);
 
@@ -196,12 +190,80 @@ internal static partial class ImageCommands
             ["shop"]);
     }
 
-    private static CommandResult List(CliServices services, SecretRedactor redactor, string? configFile)
+    private static CommandResult List(CliServices services, SecretRedactor redactor, string? configFile, bool versions)
     {
         var context = CommandContext.RequireAsync(services, redactor, configFile, CancellationToken.None).GetAwaiter().GetResult();
-        ImageCatalog.RequireRunningEngine(context.Pool);
-        var listing = new ImageCatalog(services.Runtime, services.EngineName).ListAsync(CancellationToken.None, context.Pool.Location).GetAwaiter().GetResult();
-        return DescribeList(listing);
+        var engine = ImageCatalog.RequireRunningEngine(context.Pool);
+
+        CredentialsFile? credentials = null;
+        if (versions)
+        {
+            credentials = ReadRefreshCredentialsAsync(context, engine, CancellationToken.None).GetAwaiter().GetResult();
+            if (credentials.Upgrade is not { State: UpgradeRecord.Running })
+            {
+                throw PoolUpgradeGuard.RefreshNotImplemented("image list --versions");
+            }
+        }
+
+        var listing = new ImageCatalog(services.Runtime, services.EngineName)
+            .ListAsync(CancellationToken.None, context.Pool.Location, credentials).GetAwaiter().GetResult();
+        return versions ? DescribeVersionsDuringUpgrade(listing) : DescribeList(listing);
+    }
+
+    private static async Task<CommandResult> PruneAsync(CommandContext context, CancellationToken cancellationToken)
+    {
+        var engine = ImageCatalog.RequireRunningEngine(context.Pool);
+        var credentials = await ReadRefreshCredentialsAsync(context, engine, cancellationToken).ConfigureAwait(false);
+        context.Redactor.Register(credentials.Password);
+        var endpoint = EngineEndpoint.Loopback(EngineStarter.PortOf(engine, context.Settings.Port));
+        await using var session = await context.Services.Connector.ConnectAsync(endpoint, credentials.Password, cancellationToken).ConfigureAwait(false);
+        await PoolUpgradeGuard.RequireWritableAsync(credentials, session, cancellationToken).ConfigureAwait(false);
+        throw PoolUpgradeGuard.RefreshNotImplemented("image prune");
+    }
+
+    private static async Task<CredentialsFile> ReadRefreshCredentialsAsync(
+        CommandContext context, ContainerInfo engine, CancellationToken cancellationToken)
+    {
+        var credentials = await EngineCredentials.ReadFileAsync(context.Services.Runtime, engine.Image, context.Pool.Location, cancellationToken).ConfigureAwait(false)
+            ?? throw new SqlBranchException(ErrorCodes.OperationFailed,
+                $"The engine credentials are missing from {context.Pool.Location}. Run 'sqlbranch teardown --force' and 'sqlbranch init' to start again.");
+        PoolUpgradeGuard.RequireFormat2(credentials);
+        return credentials;
+    }
+
+    // An unfinished upgrade can have at most one retained version per image.
+    private static CommandResult DescribeVersionsDuringUpgrade(ImageListing listing)
+    {
+        var text = new List<string>();
+        var rows = new JsonArray();
+        if (listing.Images.Count > 0)
+        {
+            text.Add("NAME  VERSION  CURRENT  SIZE BYTES  BRANCHES");
+        }
+        else
+        {
+            text.Add("No image versions.");
+        }
+
+        foreach (var image in listing.Images)
+        {
+            var current = image.CatalogReadable == true;
+            var bytes = image.Manifest?.TotalBytes ?? 0;
+            rows.Add(new JsonObject
+            {
+                ["name"] = image.Name,
+                ["version"] = image.Version,
+                ["current"] = current,
+                ["sizeBytes"] = bytes,
+                ["branches"] = image.VersionBranchCount,
+                ["catalogReadable"] = image.CatalogReadable,
+            });
+            text.Add(string.Create(CultureInfo.InvariantCulture,
+                $"{image.Name}  {image.Version ?? "-"}  {(current ? "yes" : "no")}  {bytes}  {image.VersionBranchCount}"));
+        }
+
+        return CommandResult.Success("image list", new JsonObject { ["versions"] = rows }, text,
+            [.. listing.Images.Select(i => i.Version ?? i.Name)], listing.Warnings);
     }
 
     private static CommandResult Remove(CliServices services, SecretRedactor redactor, string? configFile, string name, bool force)
@@ -407,11 +469,6 @@ internal static partial class ImageCommands
             }
         }
 
-        if (replace)
-        {
-            CliApp.RefreshNotImplemented("image import --replace");
-        }
-
         using var cancel = new CancellationTokenSource();
         var presses = 0;
         void OnCancel(object? sender, ConsoleCancelEventArgs e)
@@ -450,7 +507,7 @@ internal static partial class ImageCommands
                     var target = ArchiveManifestChecks.Check(reader.Head.Manifest, asName);
                     var context = CommandContext.RequireAsync(services, redactor, configFile, cancel.Token).GetAwaiter().GetResult();
                     var imported = new ImageImporter(services.Runtime, services.Connector, redactor, services.EngineName, time: services.Clock) { Progress = progress }
-                        .ImportAsync(context.Pool, context.Settings.Port, reader, target, cancel.Token).GetAwaiter().GetResult();
+                        .ImportAsync(context.Pool, context.Settings.Port, reader, target, replace, cancel.Token).GetAwaiter().GetResult();
                     return DescribeImport(imported, url?.Url ?? source);
                 }
                 finally
@@ -618,20 +675,27 @@ internal static partial class ImageCommands
         string Full(string path) => Path.GetFullPath(path, services.WorkingDirectory);
         var scripts = fromScripts is null ? [] : ImageScript.ReadFolder(Full(fromScripts));
         var post = postPaths.Select(p => ImageScript.Read(Full(p))).ToArray();
+        (string Path, long Bytes) CheckBackup(string source)
+        {
+            var path = Full(source);
+            var file = services.ProbeFile(path);
+            if (!file.Exists || !file.Readable)
+            {
+                throw new SqlBranchException(ErrorCodes.UsageError, file.Exists
+                    ? $"The backup file {source} cannot be read. Check its permissions."
+                    : $"The backup file {source} does not exist.");
+            }
+            return (path, file.Length);
+        }
+
+        (string Path, long Bytes)? checkedBackup = null;
         if (replace)
         {
             _ = services.LoadSettings(configFile);
             if (fromBak is not null && url is null)
             {
-                var file = services.ProbeFile(Full(fromBak));
-                if (!file.Exists || !file.Readable)
-                {
-                    throw new SqlBranchException(ErrorCodes.UsageError, file.Exists
-                        ? $"The backup file {fromBak} cannot be read. Check its permissions."
-                        : $"The backup file {fromBak} does not exist.");
-                }
+                checkedBackup = CheckBackup(fromBak);
             }
-            CliApp.RefreshNotImplemented("image build --replace");
         }
         var context = CommandContext.RequireAsync(services, redactor, configFile, CancellationToken.None).GetAwaiter().GetResult();
         if (url is not null)
@@ -655,7 +719,7 @@ internal static partial class ImageCommands
             try
             {
                 var built = new ImageBuilder(services.Runtime, services.Connector, redactor, services.EngineName, services.Clock) { Progress = progress }
-                    .BuildAsync(context.Pool, context.Settings.Port, urlRequest, cancel.Token).GetAwaiter().GetResult();
+                    .BuildAsync(context.Pool, context.Settings.Port, urlRequest, replace, cancel.Token).GetAwaiter().GetResult();
                 return Describe(built);
             }
             catch (OperationCanceledException)
@@ -668,23 +732,11 @@ internal static partial class ImageCommands
             }
         }
 
-        var path = fromBak is null ? string.Empty : Full(fromBak);
-        long bytes = 0;
-        if (fromBak is not null)
-        {
-            var file = services.ProbeFile(path);
-            if (!file.Exists || !file.Readable)
-            {
-                throw new SqlBranchException(ErrorCodes.UsageError, file.Exists
-                    ? $"The backup file {fromBak} cannot be read. Check its permissions."
-                    : $"The backup file {fromBak} does not exist.");
-            }
-            bytes = file.Length;
-        }
+        var (path, bytes) = fromBak is null ? (string.Empty, 0L) : checkedBackup ?? CheckBackup(fromBak);
         var request = new ImageBuildRequest(name, path, bytes, fromBak is null ? null : ImagePaths.ImportPathOf(path, context.Pool.Location), backupSet, keepRecoveryModel)
         { SourceScripts = scripts, PostScripts = post, ScriptTimeout = limit };
         var result = new ImageBuilder(services.Runtime, services.Connector, redactor, services.EngineName, services.Clock)
-            .BuildAsync(context.Pool, context.Settings.Port, request, CancellationToken.None).GetAwaiter().GetResult();
+            .BuildAsync(context.Pool, context.Settings.Port, request, replace, CancellationToken.None).GetAwaiter().GetResult();
         return Describe(result);
     }
 

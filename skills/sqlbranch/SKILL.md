@@ -39,6 +39,7 @@ Use `sqlbranch branch reset <name>` between runs that need the original image da
 - Reset or remove your branches when done.
 - Never weaken a test to hide a database problem.
 - Never run `sqlbranch pool upgrade` unless the user asked for it: it cannot be undone and stops SqlBranch 0.2.x tools.
+- Never run `sqlbranch image prune` unless the user asked for it.
 
 **Command reference**
 
