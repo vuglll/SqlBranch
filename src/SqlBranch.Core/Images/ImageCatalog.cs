@@ -26,7 +26,8 @@ public sealed record ImageEntry(string Name, ImageManifest? Manifest, IReadOnlyL
     /// <summary>Every version ID the catalog lists; empty on format 1 and for an image not adopted yet.</summary>
     public IReadOnlyList<string> Versions { get; init; } = [];
 
-    internal int VersionBranchCount { get; init; }
+    /// <summary>How many branches use the version in this row, including legacy branches that bind to it.</summary>
+    public int VersionBranchCount { get; init; }
 }
 
 /// <summary>A version read from the pool: its ID (null for an image no command adopted yet), its folder relative to the image folder, and its manifest.</summary>
@@ -51,6 +52,8 @@ public sealed class ImageCatalog
     private const string CatalogTag = "SQLBRANCH_CATALOG";
     private const string VersionManifestTag = "SQLBRANCH_VMANIFEST";
     private const string CredentialsTag = "SQLBRANCH_POOLCRED";
+
+    private readonly record struct BranchBase(string Name, string? Image, string? Version, DateTimeOffset? LegacyCreatedAt);
 
     /// <summary>
     /// Prints one tagged line per image (name and manifest as base64) and one per branch (name and
@@ -91,6 +94,20 @@ public sealed class ImageCatalog
         return engine;
     }
 
+    /// <summary>Lists image versions during an unfinished format-2 upgrade.</summary>
+    public async Task<ImageListing> ListVersionsAsync(FoundPool pool, CancellationToken cancellationToken)
+    {
+        var engine = RequireRunningEngine(pool);
+        var credentials = await EngineCredentials.ReadRequiredFileAsync(_runtime, engine.Image, pool.Location, cancellationToken).ConfigureAwait(false);
+        PoolUpgradeGuard.RequireFormat2(credentials);
+        if (credentials.Upgrade is not { State: UpgradeRecord.Running })
+        {
+            throw PoolUpgradeGuard.RefreshNotImplemented("image list --versions");
+        }
+
+        return await ListAsync(cancellationToken, pool.Location, credentials).ConfigureAwait(false);
+    }
+
     /// <summary>
     /// The images of the pool. On a format-2 pool each name is read from its catalog (design D3); on format 1 the code path is
     /// the one of 0.2.2. The format comes from the credentials file the same exec reads, and only its number is kept.
@@ -106,7 +123,7 @@ public sealed class ImageCatalog
 
         var warnings = new List<string>();
         var manifests = new SortedDictionary<string, ImageManifest>(StringComparer.Ordinal);
-        var branchImages = new List<(string Branch, string? Image, string? Version)>();
+        var branchImages = new List<BranchBase>();
         var catalogs = new Dictionary<string, string>(StringComparer.Ordinal);
         var versionManifests = new Dictionary<(string Name, string Dir), string>();
         var formatHint = "1";
@@ -148,8 +165,7 @@ public sealed class ImageCatalog
 
                     break;
                 case BranchTag when parts.Length >= 3:
-                    var (image, version) = BaseOfBranch(parts[2]);
-                    branchImages.Add((parts[1], image, version));
+                    branchImages.Add(BaseOfBranch(parts[1], parts[2]));
                     break;
                 default:
                     break;
@@ -227,15 +243,17 @@ public sealed class ImageCatalog
                 }
 
                 entries.Add(new ImageEntry(name, manifest, BranchesOf(branchImages, name)) { CatalogReadable = true, Version = catalog.Current, Directory = directory!,
-                    Versions = [.. catalog.Versions.Select(v => v.Id)], VersionBranchCount = branchImages.Count(b => b.Image == name && b.Version == catalog.Current) });
+                    Versions = [.. catalog.Versions.Select(v => v.Id)],
+                    VersionBranchCount = branchImages.Count(b => b.Image == name &&
+                        (b.Version == catalog.Current || (directory == "." && b.LegacyCreatedAt >= manifest.BuiltAt))) });
             }
         }
 
         return new ImageListing(entries, warnings) { PoolFormat = format };
     }
 
-    private static string[] BranchesOf(List<(string Branch, string? Image, string? Version)> branchImages, string image) =>
-        [.. branchImages.Where(b => b.Image == image).Select(b => b.Branch).Order(StringComparer.Ordinal)];
+    private static string[] BranchesOf(List<BranchBase> branchImages, string image) =>
+        [.. branchImages.Where(b => b.Image == image).Select(b => b.Name).Order(StringComparer.Ordinal)];
 
     private static ImageCatalogFile? TryParseCatalog(string base64)
     {
@@ -380,7 +398,7 @@ public sealed class ImageCatalog
     }
 
     /// <summary>The image a <c>branch.json</c> names, or null when the file is not readable JSON or has no <c>image</c>.</summary>
-    private static (string? Image, string? Version) BaseOfBranch(string base64)
+    private static BranchBase BaseOfBranch(string name, string base64)
     {
         try
         {
@@ -390,11 +408,21 @@ public sealed class ImageCatalog
                 document.RootElement.TryGetProperty(field, out var value) &&
                 value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 
-            return (ReadString("image"), ReadString("imageVersion"));
+            var root = document.RootElement;
+            DateTimeOffset? legacyCreatedAt = null;
+            if (root.ValueKind == JsonValueKind.Object &&
+                !root.TryGetProperty("imageVersion", out _) && !root.TryGetProperty("baseKnown", out _) &&
+                root.TryGetProperty("createdAt", out var createdAt) && createdAt.ValueKind == JsonValueKind.String &&
+                createdAt.TryGetDateTimeOffset(out var date))
+            {
+                legacyCreatedAt = date;
+            }
+
+            return new BranchBase(name, ReadString("image"), ReadString("imageVersion"), legacyCreatedAt);
         }
         catch (Exception ex) when (ex is JsonException or FormatException)
         {
-            return (null, null);
+            return new BranchBase(name, null, null, null);
         }
     }
 }

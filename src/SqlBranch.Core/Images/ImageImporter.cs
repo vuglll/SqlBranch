@@ -158,7 +158,10 @@ public sealed class ImageImporter
     public Task<ImageImportResult> ImportAsync(FoundPool pool, int fallbackPort, ImageArchiveReader archive, string targetName, CancellationToken cancellationToken) =>
         ImportAsync(pool, fallbackPort, archive, targetName, replace: false, cancellationToken);
 
-    internal async Task<ImageImportResult> ImportAsync(
+    /// <summary>
+    /// Imports a validated, open archive, allowing a new version of an existing image on a format-2 pool when <paramref name="replace"/> is true.
+    /// </summary>
+    public async Task<ImageImportResult> ImportAsync(
         FoundPool pool, int fallbackPort, ImageArchiveReader archive, string targetName, bool replace, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(pool);

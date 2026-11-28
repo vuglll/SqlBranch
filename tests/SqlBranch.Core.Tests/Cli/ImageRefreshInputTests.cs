@@ -10,6 +10,8 @@ public sealed class ImageRefreshInputTests
 {
     [Theory]
     [InlineData("image build shop --from-scripts db --replace=yes")]
+    [InlineData("image build --replace=true shop --from-scripts db")]
+    [InlineData("image build --replace: shop --from-scripts db")]
     [InlineData("image import shop.sbimg --replace true")]
     [InlineData("image build shop --from-scripts db --replace --replace")]
     public void Value_on_replace(string args) => Refused("usage_error", "--replace", args.Split(' '));
@@ -31,6 +33,17 @@ public sealed class ImageRefreshInputTests
 
     [Fact]
     public void Missing_branch_name() => Refused("usage_error", null, "branch", "reset", "--latest");
+
+    [Fact]
+    public void A_flag_from_another_command_is_only_reported_as_unrecognized()
+    {
+        var world = new CliWorld();
+        var run = world.Run("branch", "create", "x", "--from", "shop", "--latest=1", "--format", "json");
+        Assert.Equal(2, run.Exit);
+        Assert.Contains("Unrecognized option '--latest'.", run.Out, StringComparison.Ordinal);
+        Assert.DoesNotContain("--latest takes no value.", run.Out, StringComparison.Ordinal);
+        NoExternalCalls(world);
+    }
 
     [Theory]
     [InlineData("", "--keep")]

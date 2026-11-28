@@ -121,7 +121,8 @@ public sealed class SkillTests
     {
         var reference = SkillGenerator.Generate(App.Registered)["reference/branch.md"];
         var entry = CommandEntry(reference, "branch reset");
-        Assert.Contains("sqlbranch branch reset agent-run42 --latest", entry, StringComparison.Ordinal);
+        Assert.Contains("\nsqlbranch branch reset agent-run42\n", entry, StringComparison.Ordinal);
+        Assert.Contains("sqlbranch branch reset <name> --latest", entry, StringComparison.Ordinal);
         Assert.Contains("Reset with --latest discards the branch's local edits", entry, StringComparison.Ordinal);
     }
 

@@ -72,14 +72,16 @@ internal sealed class BranchEngine : IAsyncDisposable
     /// Finds the running engine, reads the password from the pool's credentials file (never from container output) and
     /// opens a session. The name has been checked by the caller already, so nothing here runs for a bad name.
     /// </summary>
-    public static async Task<BranchEngine> OpenAsync(
-        IContainerRuntime runtime, IEngineConnector connector, SecretRedactor redactor, string engineName, FoundPool pool, int fallbackPort, CancellationToken cancellationToken, bool requireFormat2 = false)
+    public static Task<BranchEngine> OpenAsync(
+        IContainerRuntime runtime, IEngineConnector connector, SecretRedactor redactor, string engineName, FoundPool pool, int fallbackPort, CancellationToken cancellationToken) =>
+        OpenAsync(runtime, connector, redactor, engineName, pool, fallbackPort, requireFormat2: false, cancellationToken);
+
+    internal static async Task<BranchEngine> OpenAsync(
+        IContainerRuntime runtime, IEngineConnector connector, SecretRedactor redactor, string engineName, FoundPool pool, int fallbackPort, bool requireFormat2, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(pool);
         var engine = ImageCatalog.RequireRunningEngine(pool);
-        var credentials = await EngineCredentials.ReadFileAsync(runtime, engine.Image, pool.Location, cancellationToken).ConfigureAwait(false)
-            ?? throw new SqlBranchException(ErrorCodes.OperationFailed,
-                $"The engine credentials are missing from {pool.Location}. Run 'sqlbranch teardown --force' and 'sqlbranch init' to start again.");
+        var credentials = await EngineCredentials.ReadRequiredFileAsync(runtime, engine.Image, pool.Location, cancellationToken).ConfigureAwait(false);
         if (requireFormat2)
         {
             PoolUpgradeGuard.RequireFormat2(credentials);

@@ -43,33 +43,11 @@ internal static class PoolCommands
     /// </summary>
     internal static void CheckInput(ParseResult parse)
     {
-        var tokens = parse.Tokens;
-        var flags = 0;
-        for (var i = 0; i < tokens.Count; i++)
-        {
-            if (tokens[i].Type != TokenType.Option || tokens[i].Value != YesFlag)
-            {
-                continue;
-            }
-
-            flags++;
-            if (i + 1 < tokens.Count && tokens[i + 1].Type == TokenType.Argument)
-            {
-                throw new SqlBranchException(ErrorCodes.UsageError,
-                    $"{YesFlag} takes no value: write 'sqlbranch pool upgrade --yes', not '{YesFlag} {tokens[i + 1].Value}'. Nothing was changed.");
-            }
-        }
-
-        if (flags == 0)
+        if (!CliApp.CheckBooleanFlag(parse, YesFlag))
         {
             throw new SqlBranchException(ErrorCodes.UsageError,
                 "The pool upgrade cannot be undone, and SqlBranch 0.2.x tools and SqlBranch.Testing 0.2.x packages can no longer use the pool after it. " +
                 "Run 'sqlbranch pool upgrade --yes' to confirm. Nothing was changed.");
-        }
-
-        if (flags > 1)
-        {
-            throw new SqlBranchException(ErrorCodes.UsageError, $"{YesFlag} was given more than once: write it once. Nothing was changed.");
         }
     }
 

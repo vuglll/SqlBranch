@@ -45,10 +45,34 @@ public sealed class ImageRefreshGateTests
     }
 
     [Fact]
+    public void Reset_to_latest_on_a_format_1_pool()
+    {
+        var pool = Pool();
+        AssertFormat1Refusal(pool.Run("branch", "reset", "--latest", "dev1", "--format", "json"));
+        AssertUnchanged(pool);
+    }
+
+    [Fact]
+    public void Build_replacement_on_a_format_1_pool()
+    {
+        using var tree = new TempTree();
+        var scripts = Directory.CreateDirectory(Path.Combine(tree.Root, "db"));
+        File.WriteAllText(Path.Combine(scripts.FullName, "01.sql"), "SELECT 1;");
+        var pool = Pool();
+        AssertFormat1Refusal(pool.Run("image", "build", "--replace", "shop", "--from-scripts", scripts.FullName, "--format", "json"));
+        AssertUnchanged(pool);
+    }
+
+    [Fact]
     public void Versions_during_an_unfinished_upgrade()
     {
         var pool = Pool();
         pool.AddImage("crm");
+        pool.AddImage("old");
+        pool.AddBranch("crm-dev", "crm");
+        pool.AddBranch("crm-before-image", "crm", DateTimeOffset.UnixEpoch);
+        pool.AddBranch("crm-unknown", "crm");
+        pool.Records["crm-unknown"] = (pool.RecordOf("crm-unknown") with { BaseKnown = false }).ToJson();
         Format2Pool.Apply(pool.World, UpgradeRecord.Running);
         const string crm = "crm@20261201T090000000Z";
         pool.Images["crm"] = pool.Images["crm"] with
@@ -56,21 +80,16 @@ public sealed class ImageRefreshGateTests
             CatalogBase64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(Format2Pool.Catalog("crm", crm))),
             IdFile = crm,
         };
+        pool.Images["old"] = pool.Images["old"] with { CatalogBase64 = Convert.ToBase64String("{"u8) };
 
         var list = pool.Run("image", "list", "--versions", "--format", "json");
         Assert.True(list.Exit == 0, list.Out + list.Err);
         using var json = JsonDocument.Parse(list.Out);
+        Assert.Equal(1, json.RootElement.GetProperty("schemaVersion").GetInt32());
         Assert.Collection(json.RootElement.GetProperty("versions").EnumerateArray(),
-            row =>
-            {
-                Assert.Equal("crm", row.GetProperty("name").GetString());
-                Assert.Equal(crm, row.GetProperty("version").GetString());
-            },
-            row =>
-            {
-                Assert.Equal("shop", row.GetProperty("name").GetString());
-                Assert.Equal(JsonValueKind.Null, row.GetProperty("version").ValueKind);
-            });
+            row => AssertVersionRow(row, "crm", crm, current: true, branches: 1, catalogReadable: true),
+            row => AssertVersionRow(row, "old", null, current: false, branches: 0, catalogReadable: false),
+            row => AssertVersionRow(row, "shop", null, current: true, branches: 0, catalogReadable: true));
         Assert.Empty(pool.World.Connector.Statements);
 
         var message = AssertError(pool.Run("image", "prune", "--keep", "1", "--format", "json"), 3, "pool_upgrade_required");
@@ -145,8 +164,18 @@ public sealed class ImageRefreshGateTests
         pool.World.Host.EngineProbe = mode;
         pool.World.Files[archive] = new FileInfo(archive).Length;
 
-        AssertFormat1Refusal(pool.Run("image", "import", archive, "--replace", "--format", "json"));
+        AssertFormat1Refusal(pool.Run("image", "import", "--replace", archive, "--format", "json"));
         AssertUnchanged(pool);
+    }
+
+    private static void AssertVersionRow(JsonElement row, string name, string? version, bool current, int branches, bool catalogReadable)
+    {
+        Assert.Equal(name, row.GetProperty("name").GetString());
+        Assert.Equal(version, row.GetProperty("version").GetString());
+        Assert.Equal(current, row.GetProperty("current").GetBoolean());
+        Assert.Equal(8_912_896, row.GetProperty("sizeBytes").GetInt64());
+        Assert.Equal(branches, row.GetProperty("branches").GetInt32());
+        Assert.Equal(catalogReadable, row.GetProperty("catalogReadable").GetBoolean());
     }
 
     private static UpgradeWorld Pool()

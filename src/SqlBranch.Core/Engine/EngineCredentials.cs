@@ -50,6 +50,12 @@ public static class EngineCredentials
         CancellationToken cancellationToken) =>
         ReadFileCoreAsync(runtime, image, pool, execDetail: null, cancellationToken);
 
+    internal static async Task<CredentialsFile> ReadRequiredFileAsync(
+        IContainerRuntime runtime, string image, PoolLocation pool, CancellationToken cancellationToken) =>
+        await ReadFileAsync(runtime, image, pool, cancellationToken).ConfigureAwait(false)
+        ?? throw new SqlBranchException(ErrorCodes.OperationFailed,
+            $"The engine credentials are missing from {pool}. Run 'sqlbranch teardown --force' and 'sqlbranch init' to start again.");
+
     private static async Task<CredentialsFile?> ReadFileCoreAsync(
         IContainerRuntime runtime,
         string image,

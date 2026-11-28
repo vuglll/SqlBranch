@@ -212,7 +212,8 @@ public sealed partial class ImageBuilder
     public Task<ImageBuildResult> BuildAsync(FoundPool pool, int fallbackPort, ImageBuildRequest request, CancellationToken cancellationToken) =>
         BuildAsync(pool, fallbackPort, request, replace: false, cancellationToken);
 
-    internal async Task<ImageBuildResult> BuildAsync(
+    /// <summary>Builds the image, allowing a new version of an existing image on a format-2 pool when <paramref name="replace"/> is true.</summary>
+    public async Task<ImageBuildResult> BuildAsync(
         FoundPool pool, int fallbackPort, ImageBuildRequest request, bool replace, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(pool);

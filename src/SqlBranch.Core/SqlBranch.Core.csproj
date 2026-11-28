@@ -7,7 +7,6 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <InternalsVisibleTo Include="sqlbranch" />
     <InternalsVisibleTo Include="SqlBranch.Testing" />
     <InternalsVisibleTo Include="SqlBranch.Core.Tests" />
     <InternalsVisibleTo Include="SqlBranch.IntegrationTests" />

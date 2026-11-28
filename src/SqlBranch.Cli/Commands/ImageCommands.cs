@@ -5,8 +5,6 @@ using System.Globalization;
 using System.Text.Json.Nodes;
 using SqlBranch.Core;
 using SqlBranch.Core.Configuration;
-using SqlBranch.Core.Containers;
-using SqlBranch.Core.Engine;
 using SqlBranch.Core.Images;
 using SqlBranch.Core.Images.Archive;
 using SqlBranch.Core.Output;
@@ -127,7 +125,9 @@ internal static partial class ImageCommands
             }
             var context = CommandContext.RequireAsync(getServices(), redactor, parse.GetValue(CliApp.ConfigOption)?.FullName, CancellationToken.None)
                 .GetAwaiter().GetResult();
-            return PruneAsync(context, CancellationToken.None).GetAwaiter().GetResult();
+            new ImagePruner(context.Services.Runtime, context.Services.Connector, redactor, context.Services.EngineName)
+                .CheckPrerequisitesAsync(context.Pool, context.Settings.Port, CancellationToken.None).GetAwaiter().GetResult();
+            throw new SqlBranchException(ErrorCodes.OperationFailed, "image prune is not implemented yet. Nothing was changed.");
         }, ["--keep", "2"]);
 
         var exportName = new Argument<string>("name") { Description = "The image to export." };
@@ -193,42 +193,15 @@ internal static partial class ImageCommands
     private static CommandResult List(CliServices services, SecretRedactor redactor, string? configFile, bool versions)
     {
         var context = CommandContext.RequireAsync(services, redactor, configFile, CancellationToken.None).GetAwaiter().GetResult();
-        var engine = ImageCatalog.RequireRunningEngine(context.Pool);
-
-        CredentialsFile? credentials = null;
+        var catalog = new ImageCatalog(services.Runtime, services.EngineName);
         if (versions)
         {
-            credentials = ReadRefreshCredentialsAsync(context, engine, CancellationToken.None).GetAwaiter().GetResult();
-            if (credentials.Upgrade is not { State: UpgradeRecord.Running })
-            {
-                throw PoolUpgradeGuard.RefreshNotImplemented("image list --versions");
-            }
+            var versionsListing = catalog.ListVersionsAsync(context.Pool, CancellationToken.None).GetAwaiter().GetResult();
+            return DescribeVersionsDuringUpgrade(versionsListing);
         }
 
-        var listing = new ImageCatalog(services.Runtime, services.EngineName)
-            .ListAsync(CancellationToken.None, context.Pool.Location, credentials).GetAwaiter().GetResult();
-        return versions ? DescribeVersionsDuringUpgrade(listing) : DescribeList(listing);
-    }
-
-    private static async Task<CommandResult> PruneAsync(CommandContext context, CancellationToken cancellationToken)
-    {
-        var engine = ImageCatalog.RequireRunningEngine(context.Pool);
-        var credentials = await ReadRefreshCredentialsAsync(context, engine, cancellationToken).ConfigureAwait(false);
-        context.Redactor.Register(credentials.Password);
-        var endpoint = EngineEndpoint.Loopback(EngineStarter.PortOf(engine, context.Settings.Port));
-        await using var session = await context.Services.Connector.ConnectAsync(endpoint, credentials.Password, cancellationToken).ConfigureAwait(false);
-        await PoolUpgradeGuard.RequireWritableAsync(credentials, session, cancellationToken).ConfigureAwait(false);
-        throw PoolUpgradeGuard.RefreshNotImplemented("image prune");
-    }
-
-    private static async Task<CredentialsFile> ReadRefreshCredentialsAsync(
-        CommandContext context, ContainerInfo engine, CancellationToken cancellationToken)
-    {
-        var credentials = await EngineCredentials.ReadFileAsync(context.Services.Runtime, engine.Image, context.Pool.Location, cancellationToken).ConfigureAwait(false)
-            ?? throw new SqlBranchException(ErrorCodes.OperationFailed,
-                $"The engine credentials are missing from {context.Pool.Location}. Run 'sqlbranch teardown --force' and 'sqlbranch init' to start again.");
-        PoolUpgradeGuard.RequireFormat2(credentials);
-        return credentials;
+        ImageCatalog.RequireRunningEngine(context.Pool);
+        return DescribeList(catalog.ListAsync(CancellationToken.None, context.Pool.Location).GetAwaiter().GetResult());
     }
 
     // An unfinished upgrade can have at most one retained version per image.
@@ -247,6 +220,7 @@ internal static partial class ImageCommands
 
         foreach (var image in listing.Images)
         {
+            // An uncatalogued legacy image is still current. Only an unreadable catalog has no known current version.
             var current = image.CatalogReadable == true;
             var bytes = image.Manifest?.TotalBytes ?? 0;
             rows.Add(new JsonObject

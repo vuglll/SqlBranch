@@ -48,14 +48,15 @@ public sealed class BranchResetter
         FoundPool pool, int fallbackPort, string name, CancellationToken cancellationToken, bool requireThin = false) =>
         ResetAsync(pool, fallbackPort, name, requireThin, latest: false, cancellationToken);
 
-    internal async Task<BranchCreateResult> ResetAsync(
+    /// <summary>Resets the branch to its recorded base or, with <paramref name="latest"/>, to the current image version on a format-2 pool.</summary>
+    public async Task<BranchCreateResult> ResetAsync(
         FoundPool pool, int fallbackPort, string name, bool requireThin, bool latest, CancellationToken cancellationToken)
     {
         // Before any SQL runs and before any file is touched.
         NameRules.ValidateBranch(name);
 
         var commandStart = _time.GetUtcNow();
-        await using var engine = await BranchEngine.OpenAsync(_runtime, _connector, _redactor, _engineName, pool, fallbackPort, cancellationToken, requireFormat2: latest).ConfigureAwait(false);
+        await using var engine = await BranchEngine.OpenAsync(_runtime, _connector, _redactor, _engineName, pool, fallbackPort, requireFormat2: latest, cancellationToken).ConfigureAwait(false);
         await engine.RequireWritableAsync(cancellationToken).ConfigureAwait(false);
         await engine.TakeBranchLockAsync(name, cancellationToken).ConfigureAwait(false);
 
