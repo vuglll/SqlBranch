@@ -371,7 +371,7 @@ accepted: rerun the nightly job.
 
 A developer takes the nightly archive with one command that works whether or not the name exists:
 
-```sh
+```bash
 sqlbranch image import shop.sbimg --replace
 ```
 
