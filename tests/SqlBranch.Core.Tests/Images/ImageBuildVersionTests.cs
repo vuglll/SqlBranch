@@ -11,7 +11,9 @@ public sealed partial class ImageBuildTests
 {
     private sealed class SetClock(DateTimeOffset now) : TimeProvider
     {
-        public override DateTimeOffset GetUtcNow() => now;
+        public DateTimeOffset Now { get; set; } = now;
+
+        public override DateTimeOffset GetUtcNow() => Now;
     }
 
     private static readonly DateTimeOffset Noon = new(2026, 12, 1, 2, 0, 0, TimeSpan.Zero);

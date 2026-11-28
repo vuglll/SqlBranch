@@ -30,6 +30,7 @@ public sealed partial class ImageBuildTests
     /// <summary>What the engine says about the image folder on a format-2 pool: <c>none</c>, <c>legacy</c> or <c>catalog.json</c> as base64.</summary>
     private string _catalogFile = "none";
     private string _lastId = "none";
+    private Format2Pool.ImageFiles? _versionFiles;
     private int _fileQueries;
     private bool _renamed;
     private string _recoveryModel = "FULL";
@@ -74,6 +75,11 @@ public sealed partial class ImageBuildTests
             if (script.Contains("SQLBRANCH_FREE=", StringComparison.Ordinal))
             {
                 return FakeContainerRuntime.Ok($"SQLBRANCH_FREE={_free - _staged}");
+            }
+
+            if (_versionFiles?.Apply(script) is { } result)
+            {
+                return result;
             }
 
             if (script.Contains("SQLBRANCH_LASTID=", StringComparison.Ordinal))

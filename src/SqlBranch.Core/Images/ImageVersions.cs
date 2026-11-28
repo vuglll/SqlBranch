@@ -106,4 +106,40 @@ internal static class ImageVersions
         await EngineShell.RunAsync(runtime, engineName, CatalogScript(ImagePaths.Image(name), FirstCatalog(name, id)), "writing the image catalog", cancellationToken).ConfigureAwait(false);
         return id;
     }
+
+    /// <summary>Publishes a sealed replacement under both the writer reservation and the exclusive catalog lock.</summary>
+    internal static async Task<string> PublishReplacementAsync(
+        IContainerRuntime runtime, string engineName, string name, string sealedDirectory, TimeProvider clock, CancellationToken cancellationToken)
+    {
+        var (catalog, legacy) = await ImageCatalog.ReadNameAsync(runtime, engineName, name, cancellationToken).ConfigureAwait(false);
+        if (legacy)
+        {
+            throw new SqlBranchException(ErrorCodes.CatalogBusy, $"The image '{name}' changed during the build. Try again.");
+        }
+
+        var id = await AllocateAsync(runtime, engineName, name, clock, cancellationToken).ConfigureAwait(false);
+        var image = Quoting.Shell(ImagePaths.Image(name));
+        var sealedFolder = Quoting.Shell(sealedDirectory);
+        if (catalog is null)
+        {
+            // Publish a first version with its top-level manifest, data and catalog all visible in one rename.
+            await EngineShell.RunAsync(runtime, engineName, CatalogScript(sealedDirectory, FirstCatalog(name, id)),
+                "writing the image catalog", cancellationToken).ConfigureAwait(false);
+            await EngineShell.RunAsync(runtime, engineName,
+                $"test ! -e {image} && mv -T {sealedFolder} {image} && {{ sync {Quoting.Shell(ImagePaths.ImagesRoot)} || true; }}",
+                "publishing the first image version", cancellationToken).ConfigureAwait(false);
+            return id;
+        }
+
+        var relative = $"versions/{id}";
+        var target = Quoting.Shell($"{ImagePaths.Image(name)}/{relative}");
+        var versions = Quoting.Shell($"{ImagePaths.Image(name)}/versions");
+        await EngineShell.RunAsync(runtime, engineName,
+            $"mkdir -p {versions} && test ! -e {target} && mv -T {sealedFolder} {target} && sync {target} {versions}",
+            "moving the sealed version into the image", cancellationToken).ConfigureAwait(false);
+        var next = new ImageCatalogFile(name, id, [.. catalog.Versions, new ImageVersionRef(id, relative)]);
+        await EngineShell.RunAsync(runtime, engineName, CatalogScript(ImagePaths.Image(name), next),
+            "writing the image catalog", cancellationToken).ConfigureAwait(false);
+        return id;
+    }
 }

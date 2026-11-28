@@ -98,7 +98,6 @@ public sealed class ImageRefreshInputTests
     [InlineData("image prune --keep 007")]
     [InlineData("image prune --keep 2147483647")]
     [InlineData("branch reset dev1 --latest")]
-    [InlineData("image build shop --from-bak shop.bak --replace")]
     [InlineData("image import shop.sbimg --replace")]
     public async Task Valid_new_options_stop_at_the_explicit_placeholder(string args)
     {
@@ -116,8 +115,6 @@ public sealed class ImageRefreshInputTests
             pool.World.Files[archive] = new FileInfo(archive).Length;
             arguments[2] = archive;
         }
-        pool.World.Files[Path.GetFullPath("shop.bak", pool.World.Services().WorkingDirectory)] = 1;
-
         var run = pool.Run([.. arguments, "--format", "json"]);
         Assert.True(run.Exit == 1, run.Out + run.Err);
         using var json = JsonDocument.Parse(run.Out);
