@@ -13,8 +13,9 @@ The object returned by the create operation SHALL offer a reset operation that r
 - **THEN** `Customers` has the rows of `shop@20261201T090000000Z` again and `sqlbranch branch list --format json` shows the branch with `imageVersion` "shop@20261201T090000000Z"
 
 #### Scenario: Reset after the source image is refreshed
-- **WHEN** the clone mode is `thin` or `copy`, the pool uses format 2, a fixture branch was created from `shop@20261201T020000000Z` whose `Customers` holds only row 1, shop is then replaced by `shop@20261202T020000000Z` whose `Customers` holds only row 2, and the test deletes row 1 and calls reset
-- **THEN** `Customers` holds only row 1 and `sqlbranch branch list` shows the branch on `shop@20261201T020000000Z`
+- **WHEN** the clone mode is `thin` or `copy`, the pool uses format 2, a fixture branch was created from `shop@20261201T020000000Z` whose `Customers` holds only row 1, `sqlbranch image build shop --from-scripts db2 --replace` then published `shop@20261202T020000000Z` whose `Customers` holds only row 2, and the test deletes row 1 and calls reset
+- **THEN** `Customers` holds only row 1 and `sqlbranch branch list --format json` shows the branch with `imageVersion` "shop@20261201T020000000Z"
+- **AND** a fixture branch created after the refresh holds only row 2
 
 ### Requirement: Fixture reset with a removed or unknown base
 On a pool that uses format 2, when the version a fixture branch was created from was removed or is unknown, the reset operation MUST throw without changing the branch. The message SHALL name the branch and its image, say that the version it was created from no longer exists, and name `sqlbranch branch reset <branch> --latest` and creating a new branch as the fixes. It MUST NOT contain the engine password.

@@ -1,4 +1,4 @@
-# Image refresh fact checks, 2026-11-19 (re-checked 2026-11-24)
+# Image refresh fact checks, 2026-11-19 (re-checked 2026-11-24 and 2026-11-28)
 
 On 2026-11-19 no network or Docker was available and no external source was
 checked. On 2026-11-24 the code facts (now in the pool-format note linked below) were
@@ -42,3 +42,32 @@ when `add-pool-format-upgrade` was split out of this change. Only release
 0.2.2 was examined there. Its task 1.2 checks that 0.2.2 `image list` ignores
 the new fields in `branch.json`, and its task 5.1 records what the released
 0.2.2 tool and SqlBranch.Testing 0.2.2 print on an upgraded pool.
+
+## Re-checked 2026-11-28, after F4a was archived
+
+Local code and document review only; no build, Docker run or network check.
+Sources: `openspec/changes/archive/2026-11-28-add-pool-format-upgrade/`, the
+main specs, `src/SqlBranch.Core`, and the
+[open-questions note](2026-11-28-image-refresh-open-questions.md).
+
+- Prerequisite: F4a `add-pool-format-upgrade` is archived
+  (`openspec/changes/archive/2026-11-28-add-pool-format-upgrade/`), and
+  `docs/roadmap.md` row F4 says F4 can start. Met.
+- Settled by F4a and reused, not re-verified here: the credentials-file rename
+  under process kill and the release of session application locks of a killed
+  client (free 30-102 ms after `kill -9`), both in
+  [2026-11-24-pool-format-upgrade-facts.md](2026-11-24-pool-format-upgrade-facts.md)
+  task 1.1, with its limits (process kill only, not power loss, and the XFS
+  coverage note there); the behavior of released 0.2.0-0.2.2 tools and
+  SqlBranch.Testing on an upgraded pool (same note, task 5.1 and the
+  2026-11-28 `engine start` run).
+- Still open for F4, unchanged: every row of the table above. F4a's results do
+  not cover the version-folder move, the catalog rename, prune's unlink,
+  lock fairness, branch workload during a refresh, or peak space. The
+  "not verified" rows of the 2026-11-24 note that its later runs superseded
+  are not carried forward.
+- New open item: whether 0.2.2 `image list` and `image export` show an image
+  first built after the upgrade. F4a's proposal says they do not; the code
+  seals first versions at the top of the image directory (`ImageSealer.cs`,
+  catalog `dir` "."), so they probably do (inferred). Settled by task 9.2 of
+  `add-image-refresh`.
