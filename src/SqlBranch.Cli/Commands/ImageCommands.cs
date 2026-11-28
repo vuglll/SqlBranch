@@ -244,7 +244,7 @@ internal static partial class ImageCommands
     {
         NameRules.ValidateImage(name);
         var context = CommandContext.RequireAsync(services, redactor, configFile, CancellationToken.None).GetAwaiter().GetResult();
-        var removal = new ImageRemover(services.Runtime, services.Connector, redactor, services.EngineName)
+        var removal = new ImageRemover(services.Runtime, services.Connector, redactor, services.EngineName, services.Clock)
             .RemoveAsync(context.Pool, context.Settings.Port, name, force, context.Settings.PublishWait, progress, CancellationToken.None).GetAwaiter().GetResult();
 
         var text = new List<string> { $"Image {removal.Name} removed." };
@@ -480,7 +480,7 @@ internal static partial class ImageCommands
                 {
                     var target = ArchiveManifestChecks.Check(reader.Head.Manifest, asName);
                     var context = CommandContext.RequireAsync(services, redactor, configFile, cancel.Token).GetAwaiter().GetResult();
-                    var imported = new ImageImporter(services.Runtime, services.Connector, redactor, services.EngineName, time: services.Clock) { Progress = progress }
+                    var imported = new ImageImporter(services.Runtime, services.Connector, redactor, services.EngineName, time: services.Clock) { Progress = progress, PublishWait = context.Settings.PublishWait }
                         .ImportAsync(context.Pool, context.Settings.Port, reader, target, replace, cancel.Token).GetAwaiter().GetResult();
                     return DescribeImport(imported, url?.Url ?? source);
                 }

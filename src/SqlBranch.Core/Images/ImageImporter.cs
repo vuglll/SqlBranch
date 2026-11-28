@@ -83,6 +83,9 @@ public sealed class ImageImporter
     /// <summary>Receives one line about every 10 seconds while data moves.</summary>
     public Action<string>? Progress { get; init; }
 
+    /// <summary>How long a replacement waits for a prune before staging and for running creates and resets before publication.</summary>
+    public TimeSpan PublishWait { get; init; } = SettingKeys.DefaultPublishWait;
+
     /// <summary>The file that records the process id of the engine's <c>tar</c> of an import, inside the container.</summary>
     internal static string PidFile(string id) => $"/tmp/sqlbranch-import-{id}.pid";
 
@@ -110,8 +113,16 @@ public sealed class ImageImporter
         "[ \"$i\" -ge 150 ] && { echo SQLBRANCH_TAR=running; exit 1; }; sleep 0.1; i=$((i+1)); done; " +
         "rm -f \"$f\"; echo SQLBRANCH_TAR=ended";
 
-    private sealed class State(string id, string target, ImageArchiveReader archive)
+    private sealed class State(string id, string target, ImageArchiveReader archive, bool replace = false)
     {
+        public bool Replace { get; } = replace;
+
+        /// <summary>Where the files are sealed: the image folder, or for a replacement its own folder in the build folder (design D5).</summary>
+        public string SealedDirectory => Replace ? BuildDirectory + "/sealed" : ImagePaths.Image(Target);
+
+        /// <summary>How far a replacement's publication got; the cleanup after it reads this.</summary>
+        public ReplacementPublication Publication { get; } = new();
+
         /// <summary>The pool format read with the credentials: 1 or 2.</summary>
         public int PoolFormat { get; init; } = 1;
 
@@ -190,14 +201,17 @@ public sealed class ImageImporter
         await PoolUpgradeGuard.RequireWritableAsync(credentials, session, cancellationToken).ConfigureAwait(false);
 
         // An import and a build or another import of one name cannot both go on. The lock lasts as long as the session.
-        if (!await EngineLocks.TryTakeAsync(session, EngineLocks.Image(targetName), cancellationToken).ConfigureAwait(false))
+        if (replace)
         {
-            if (replace)
-            {
-                var fresh = await PoolUpgradeGuard.RecheckAsync(_runtime, _engineName, engine.Image, pool.Location, session, cancellationToken).ConfigureAwait(false);
-                PoolUpgradeGuard.RequireFormat2(fresh);
-            }
-
+            // A replacement waits for a running prune, and meets a removal or another writer at once (design D6).
+            await ImageWriterLocks.TakeForReplacementAsync(session, targetName, PublishWait, Progress, _time,
+                async token => PoolUpgradeGuard.RequireFormat2(await PoolUpgradeGuard.RecheckAsync(_runtime, _engineName, engine.Image, pool.Location, session, token).ConfigureAwait(false)),
+                () => new SqlBranchException(ErrorCodes.ImageExists,
+                    $"Another build or import of the image '{targetName}' is running. Wait for it to finish, or choose another name with --as."),
+                cancellationToken).ConfigureAwait(false);
+        }
+        else if (!await EngineLocks.TryTakeAsync(session, EngineLocks.Image(targetName), cancellationToken).ConfigureAwait(false))
+        {
             throw new SqlBranchException(ErrorCodes.ImageExists,
                 $"Another build or import of the image '{targetName}' is running. Wait for it to finish, or choose another name with --as.");
         }
@@ -208,7 +222,6 @@ public sealed class ImageImporter
         if (replace)
         {
             PoolUpgradeGuard.RequireFormat2(credentials);
-            throw PoolUpgradeGuard.RefreshNotImplemented("image import --replace");
         }
 
         if (credentials.Format >= 2)
@@ -216,7 +229,7 @@ public sealed class ImageImporter
             await ImageWriterLocks.MarkAsync(session, targetName, ImageWriterKind.Import, cancellationToken).ConfigureAwait(false);
         }
 
-        var state = new State(_newId(), targetName, archive) { PoolFormat = credentials.Format, Pool = pool.Location, EngineImage = engine.Image };
+        var state = new State(_newId(), targetName, archive, replace) { PoolFormat = credentials.Format, Pool = pool.Location, EngineImage = engine.Image };
         // The build lock is what lets status tell a running import from a dead one: an import uses the build folder.
         if (!await EngineLocks.TryTakeAsync(session, EngineLocks.Build(state.Id), cancellationToken).ConfigureAwait(false))
         {
@@ -237,6 +250,14 @@ public sealed class ImageImporter
         }
 
         var leftovers = await CleanupAsync(state).ConfigureAwait(false);
+        if (failure is not null && state.Publication is { Published: true, Id: { } published } && !failure.Message.Contains(published, StringComparison.Ordinal))
+        {
+            // Past the catalog rename the version is published and stays current; the failure is reported as such, never as a plain cancel.
+            failure = new SqlBranchException(ErrorCodes.OperationFailed,
+                $"The version {published} of the image '{targetName}' is published and stays current, but the import failed afterwards: " +
+                (failure is OperationCanceledException ? "the command was cancelled." : failure.Message));
+        }
+
         if (failure is not null)
         {
             if (cancellationToken.IsCancellationRequested && failure is not OperationCanceledException)
@@ -261,7 +282,7 @@ public sealed class ImageImporter
 
         if (leftovers.Count > 0)
         {
-            throw new SqlBranchException($"The image '{targetName}' was imported, but the import could not remove {string.Join(" and ", leftovers)}. 'sqlbranch status' lists what is left.");
+            throw new SqlBranchException(ErrorCodes.OperationFailed, $"The image '{targetName}' was imported{(state.Version is null || !replace ? string.Empty : $" and published as {state.Version}")}, but the import could not remove {string.Join(" and ", leftovers)}. 'sqlbranch status' lists what is left.");
         }
 
         var mode = await CloneProbe.ProbeInEngineAsync(_runtime, cancellationToken, _engineName).ConfigureAwait(false);
@@ -273,10 +294,26 @@ public sealed class ImageImporter
         var source = state.Source;
 
         // 1. The name is free. The check runs under the lock, so a build or import of the name cannot slip in.
-        if (await ImageCatalog.NameExistsAsync(_runtime, _engineName, state.Target, state.PoolFormat, cancellationToken).ConfigureAwait(false))
+        if (state.Replace)
         {
+            var (catalog, legacy) = await ImageCatalog.ReadNameAsync(_runtime, _engineName, state.Target, cancellationToken).ConfigureAwait(false);
+            if (legacy)
+            {
+                await ImageVersions.PublishAsync(_runtime, _engineName, state.Target, _time, cancellationToken).ConfigureAwait(false);
+            }
+            else if (catalog is not null)
+            {
+                // A temporary catalog a dead writer left; this writer holds the reservation (F4a D11).
+                await ImageVersions.RemoveCatalogTemporaryAsync(_runtime, _engineName, state.Target, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        else if (await ImageCatalog.NameExistsAsync(_runtime, _engineName, state.Target, state.PoolFormat, cancellationToken).ConfigureAwait(false))
+        {
+            var hint = state.PoolFormat >= 2
+                ? "publish it as a new version with --replace"
+                : "run 'sqlbranch pool upgrade --yes' first if you want --replace to publish a new version";
             throw new SqlBranchException(ErrorCodes.ImageExists,
-                $"The image '{state.Target}' already exists. Import the archive under another name with --as <name>, or remove the image with 'sqlbranch image rm {state.Target}'.");
+                $"The image '{state.Target}' already exists. Import the archive under another name with --as <name>, {hint}, or remove the image with 'sqlbranch image rm {state.Target}'.");
         }
 
         await StepDoneAsync("check-name", cancellationToken).ConfigureAwait(false);
@@ -305,12 +342,23 @@ public sealed class ImageImporter
         await StepDoneAsync("verify", cancellationToken).ConfigureAwait(false);
 
         // 7. The seal of a build, then the manifest last: an image exists once it has one.
-        state.Sealer = new ImageSealer(_runtime, _engineName, ImagePaths.Image(state.Target));
+        state.Sealer = new ImageSealer(_runtime, _engineName, state.SealedDirectory);
         await state.Sealer.SealAsync([.. source.Files.Select(f => new SealFile($"{state.BuildDirectory}/data/{f.FileName}", f.FileName))], cancellationToken).ConfigureAwait(false);
         await StepDoneAsync("seal", cancellationToken).ConfigureAwait(false);
 
         state.Manifest = await WriteTargetManifestAsync(state.Sealer, source, state.Target, cancellationToken).ConfigureAwait(false);
         await StepDoneAsync("manifest", cancellationToken).ConfigureAwait(false);
+
+        if (state.Replace)
+        {
+            var current = await PoolUpgradeGuard.RecheckAsync(_runtime, _engineName, state.EngineImage, state.Pool!, session, cancellationToken).ConfigureAwait(false);
+            PoolUpgradeGuard.RequireFormat2(current);
+            state.Version = await new CatalogLocks(_time).WithExclusiveAsync(session, state.Target, PublishWait, Progress,
+                token => ImageVersions.PublishReplacementAsync(_runtime, _engineName, state.Target, state.SealedDirectory, _time, state.Publication, token),
+                cancellationToken).ConfigureAwait(false);
+            await StepDoneAsync("catalog", cancellationToken).ConfigureAwait(false);
+            return;
+        }
 
         // On a finished format-2 pool the first version is published through the catalog, after the seal (design D3, D4). The format is
         // read again here, as for a build (design D6 step 2, D7).
@@ -638,7 +686,17 @@ public sealed class ImageImporter
             return problems;
         }
 
-        if (state.Sealer is { ImageDirectoryCreated: true } sealer && !state.Succeeded)
+        // After the exclusive catalog lock is released, and while the writer reservation is still held (design D5).
+        if (state.Publication is { Published: false, Unknown: false, UnpublishedPath: { } unpublished })
+        {
+            problems.AddRange(await EngineShell.TryRemoveAsync(_runtime, _engineName, unpublished).ConfigureAwait(false));
+        }
+        else if (state.Publication.Published)
+        {
+            problems.AddRange(await ImageVersions.RemoveUnlistedAsync(_runtime, _engineName, state.Target).ConfigureAwait(false));
+        }
+
+        if (state.Sealer is { ImageDirectoryCreated: true } sealer && !state.Succeeded && !state.Publication.Published)
         {
             problems.AddRange(await sealer.RemoveCreatedAsync().ConfigureAwait(false));
         }

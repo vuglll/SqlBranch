@@ -27,13 +27,16 @@ public sealed class ImageRemover
     private readonly IEngineConnector _connector;
     private readonly SecretRedactor _redactor;
     private readonly string _engineName;
+    private readonly TimeProvider _time;
 
     public ImageRemover(
         IContainerRuntime runtime,
         IEngineConnector connector,
         SecretRedactor redactor,
-        string engineName = ContainerLabels.EngineName)
+        string engineName = ContainerLabels.EngineName,
+        TimeProvider? time = null)
     {
+        _time = time ?? TimeProvider.System;
         _runtime = runtime ?? throw new ArgumentNullException(nameof(runtime));
         _connector = connector ?? throw new ArgumentNullException(nameof(connector));
         _redactor = redactor ?? throw new ArgumentNullException(nameof(redactor));
@@ -98,7 +101,7 @@ public sealed class ImageRemover
         if (finishedFormat2)
         {
             await ImageWriterLocks.MarkAsync(session, name, ImageWriterKind.Removal, cancellationToken).ConfigureAwait(false);
-            entry = await new CatalogLocks(TimeProvider.System).WithExclusiveAsync(session, name, publishWait, progress,
+            entry = await new CatalogLocks(_time).WithExclusiveAsync(session, name, publishWait, progress,
                 CheckAndRenameAsync, cancellationToken).ConfigureAwait(false);
         }
         else

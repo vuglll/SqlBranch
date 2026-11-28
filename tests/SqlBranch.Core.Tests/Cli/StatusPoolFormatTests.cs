@@ -90,8 +90,13 @@ public sealed class StatusPoolFormatTests
     public void Ordinary_writer_temporary_files_are_not_upgrade_leftovers_on_a_format_1_or_a_finished_format_2_pool(bool finished)
     {
         if (finished) { Format2Pool.Apply(_world, UpgradeRecord.Done); }
+        // A catalog temporary file on a finished format-2 pool is a publication's leftover (design D5), covered by ImageBuildFailureTests.
         _world.Host.UpgradeTemporaryFiles.AddRange(
-            ["/pool/branches/dev1/branch.json.new", "/pool/images/shop/catalog.json.new", "/pool/images/.ids/shop.new"]);
+            ["/pool/branches/dev1/branch.json.new", "/pool/images/.ids/shop.new"]);
+        if (!finished)
+        {
+            _world.Host.UpgradeTemporaryFiles.Add("/pool/images/shop/catalog.json.new");
+        }
 
         var run = Status();
 

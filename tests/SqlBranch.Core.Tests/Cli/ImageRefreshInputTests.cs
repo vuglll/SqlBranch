@@ -98,23 +98,13 @@ public sealed class ImageRefreshInputTests
     [InlineData("image prune --keep 007")]
     [InlineData("image prune --keep 2147483647")]
     [InlineData("branch reset dev1 --latest")]
-    [InlineData("image import shop.sbimg --replace")]
-    public async Task Valid_new_options_stop_at_the_explicit_placeholder(string args)
+    public void Valid_new_options_stop_at_the_explicit_placeholder(string args)
     {
-        using var tree = new TempTree();
         var pool = new UpgradeWorld();
         pool.AddImage("shop");
         pool.AddBranch("dev1");
         Format2Pool.Apply(pool.World);
         var arguments = args.Split(' ');
-        if (arguments[1] == "import")
-        {
-            var archive = Path.Combine(tree.Root, arguments[2]);
-            var manifest = ArchiveCrafter.Manifest("shop", new ImageFile("Shop", "shop.mdf", "data", 1));
-            await File.WriteAllBytesAsync(archive, await ArchiveCrafter.ValidAsync(manifest, [1]));
-            pool.World.Files[archive] = new FileInfo(archive).Length;
-            arguments[2] = archive;
-        }
         var run = pool.Run([.. arguments, "--format", "json"]);
         Assert.True(run.Exit == 1, run.Out + run.Err);
         using var json = JsonDocument.Parse(run.Out);

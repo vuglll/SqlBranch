@@ -33,6 +33,12 @@ internal sealed class FakeInitHost
     /// <summary>The temporary files of a pool upgrade that the status listing finds, such as <c>credentials.json.new</c>.</summary>
     public List<string> UpgradeTemporaryFiles { get; } = [];
 
+    /// <summary>The <c>versions/&lt;folder&gt;</c> folders of images that the status listing finds, as (image, folder).</summary>
+    public List<(string Image, string Folder)> VersionFolders { get; } = [];
+
+    /// <summary>Images whose folder holds both a <c>catalog.json</c> and a top-level <c>manifest.json</c>.</summary>
+    public List<string> TopManifests { get; } = [];
+
     public List<string> BuildFolders { get; } = [];
 
     /// <summary>The <c>credential.json</c> of build folders, by build id.</summary>
@@ -57,6 +63,8 @@ internal sealed class FakeInitHost
             lines.AddRange(ImageFolders.Select(i => $"SQLBRANCH_IMAGE|{i}"));
             lines.AddRange(RemovingFolders.Select(r => $"SQLBRANCH_REMOVING|{r}"));
             lines.AddRange(UpgradeTemporaryFiles.Select(f => $"SQLBRANCH_UPGRADETEMP|{f}"));
+            lines.AddRange(VersionFolders.Select(v => $"SQLBRANCH_VERSIONDIR|{v.Image}|{v.Folder}"));
+            lines.AddRange(TopManifests.Select(t => $"SQLBRANCH_TOPMANIFEST|{t}"));
             lines.AddRange(BuildFolders.Select(b => $"SQLBRANCH_BUILD|{b}"));
             lines.AddRange(CredentialMarkers.Select(m => $"SQLBRANCH_CRED|{m.Key}|{Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(m.Value))}"));
             lines.Add(SpaceLine());

@@ -128,6 +128,42 @@ public sealed class ReplaceBuildIntegrationTests(ImageEngineFixture fixture, ITe
     }
 
     [IntegrationFact]
+    public async Task Overlapping_replacements()
+    {
+        RequireFormat2();
+        const string image = "overlap";
+        var oldBackup = await fixture.MakeBackupAsync("OverlapOld", rows: 3);
+        var newBackup = await fixture.MakeBackupAsync("OverlapNew", rows: 7);
+        var first = Build(image, "--from-bak", oldBackup);
+        var barrier = new RestoreBarrier();
+        var replacing = Task.Run(() => BuildWithRestoreBarrier(barrier, image, newBackup));
+        try
+        {
+            var reached = await Task.WhenAny(barrier.Reached.Task, replacing).WaitAsync(BarrierTimeout);
+            await reached;
+            Assert.True(barrier.Reached.Task.IsCompleted, "The first replacement finished before reaching its RESTORE command.");
+
+            var second = World.RunCliAt(new FixedClock(First.AddDays(2)),
+                ["image", "build", image, "--from-bak", newBackup, "--replace", "--format", "json"]);
+            output.WriteLine(second.Out + second.Err);
+
+            Assert.Equal(1, second.Exit);
+            var error = BranchKit.Parse(second.Out).GetProperty("error");
+            Assert.Equal("image_exists", error.GetProperty("code").GetString());
+        }
+        finally
+        {
+            barrier.Release.TrySetResult();
+            await replacing.WaitAsync(BarrierTimeout);
+        }
+
+        var next = await replacing;
+        await AssertCatalogAsync(image, first, next);
+        var status = World.RunCli("status", "--format", "json");
+        Assert.True(status.Exit == 0, status.Out + status.Err);
+    }
+
+    [IntegrationFact]
     public async Task Replacement_from_each_source()
     {
         RequireFormat2();

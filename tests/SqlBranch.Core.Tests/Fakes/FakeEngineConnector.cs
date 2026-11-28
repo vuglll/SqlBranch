@@ -67,6 +67,9 @@ internal sealed partial class FakeEngineConnector : IEngineConnector
 
     public Action<string>? OnTakeLock { get; set; }
 
+    /// <summary>Runs when a session gives an application lock back.</summary>
+    public Action<string>? OnReleaseLock { get; set; }
+
     /// <summary>The parameters of every parameterized query, in order.</summary>
     public List<Dictionary<string, object?>> Parameters { get; } = [];
 
@@ -152,6 +155,7 @@ internal sealed partial class FakeEngineConnector : IEngineConnector
             {
                 var resource = Convert.ToString(parameters["resource"], System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty;
                 owner.ReleasedLocks.Add(resource);
+                owner.OnReleaseLock?.Invoke(resource);
                 if (_locks.Remove(resource))
                 {
                     owner.HeldLocks.Remove(resource);

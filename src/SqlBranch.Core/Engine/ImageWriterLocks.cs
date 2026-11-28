@@ -37,6 +37,35 @@ internal static class ImageWriterLocks
         return null;
     }
 
+    /// <summary>
+    /// Takes the writer reservation for a replacement (design D6 table): a running prune is waited for up to
+    /// <paramref name="publishWait"/>, a removal or an unknown holder gives <c>catalog_busy</c> at once, and a build or import
+    /// gives <paramref name="exists"/>. <paramref name="recheck"/> runs when the lock is busy, so an upgrade that began meanwhile
+    /// is reported as itself.
+    /// </summary>
+    internal static Task TakeForReplacementAsync(
+        IEngineSession session, string name, TimeSpan publishWait, Action<string>? progress, TimeProvider clock,
+        Func<CancellationToken, Task> recheck, Func<SqlBranchException> exists, CancellationToken cancellationToken) =>
+        new CatalogLocks(clock).WaitAsync(name, publishWait,
+            async token =>
+            {
+                if (await EngineLocks.TryTakeAsync(session, EngineLocks.Image(name), token).ConfigureAwait(false))
+                {
+                    return true;
+                }
+
+                await recheck(token).ConfigureAwait(false);
+                var holder = await FindHolderAsync(session, name, token).ConfigureAwait(false);
+                return holder switch
+                {
+                    ImageWriterKind.Prune => false,
+                    ImageWriterKind.Build or ImageWriterKind.Import => throw exists(),
+                    _ => throw Busy(name, holder),
+                };
+            },
+            progress is null ? null : () => progress($"Waiting for a prune of image '{name}' to finish."),
+            Busy(name, ImageWriterKind.Prune), cancellationToken);
+
     internal static SqlBranchException Busy(string name, ImageWriterKind? kind)
     {
         var holder = kind switch

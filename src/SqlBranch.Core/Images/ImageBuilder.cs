@@ -146,6 +146,9 @@ public sealed partial class ImageBuilder
 
         public string SealedDirectory => Replace ? BuildDirectory + "/sealed" : ImagePaths.Image(Request.Name);
 
+        /// <summary>How far a replacement's publication got; the cleanup after it reads this.</summary>
+        public ReplacementPublication Publication { get; } = new();
+
         /// <summary>The backup as the engine reads it.</summary>
         public string BackupPath { get; set; } = string.Empty;
 
@@ -249,14 +252,17 @@ public sealed partial class ImageBuilder
         await PoolUpgradeGuard.RequireWritableAsync(credentials, session, cancellationToken).ConfigureAwait(false);
 
         // Two builds of one name cannot both go on. The lock lasts as long as the session.
-        if (!await EngineLocks.TryTakeAsync(session, EngineLocks.Image(request.Name), cancellationToken).ConfigureAwait(false))
+        if (replace)
         {
-            if (replace)
-            {
-                var fresh = await PoolUpgradeGuard.RecheckAsync(_runtime, _engineName, engine.Image, pool.Location, session, cancellationToken).ConfigureAwait(false);
-                PoolUpgradeGuard.RequireFormat2(fresh);
-            }
-
+            // A replacement waits for a running prune, and meets a removal or another writer at once (design D6).
+            await ImageWriterLocks.TakeForReplacementAsync(session, request.Name, PublishWait, Progress, _time,
+                async token => PoolUpgradeGuard.RequireFormat2(await PoolUpgradeGuard.RecheckAsync(_runtime, _engineName, engine.Image, pool.Location, session, token).ConfigureAwait(false)),
+                () => new SqlBranchException(ErrorCodes.ImageExists,
+                    $"Another build or import of the image '{request.Name}' is running. Wait for it to finish, or choose another name."),
+                cancellationToken).ConfigureAwait(false);
+        }
+        else if (!await EngineLocks.TryTakeAsync(session, EngineLocks.Image(request.Name), cancellationToken).ConfigureAwait(false))
+        {
             throw new SqlBranchException(ErrorCodes.ImageExists,
                 $"Another build of the image '{request.Name}' is running. Wait for it to finish, or choose another name.");
         }
@@ -295,6 +301,14 @@ public sealed partial class ImageBuilder
         }
 
         var leftovers = await CleanupAsync(session, state).ConfigureAwait(false);
+        if (failure is not null && state.Publication is { Published: true, Id: { } published } && !failure.Message.Contains(published, StringComparison.Ordinal))
+        {
+            // Past the catalog rename the version is published and stays current; the failure is reported as such, never as a plain cancel.
+            failure = new SqlBranchException(ErrorCodes.OperationFailed,
+                $"The version {published} of the image '{request.Name}' is published and stays current, but the build failed afterwards: " +
+                (failure is OperationCanceledException ? "the command was cancelled." : failure.Message));
+        }
+
         if (failure is not null)
         {
             if (leftovers.Count > 0 && failure is not OperationCanceledException)
@@ -309,7 +323,8 @@ public sealed partial class ImageBuilder
 
         if (leftovers.Count > 0)
         {
-            throw new SqlBranchException($"The image '{request.Name}' was built, but the build could not remove {string.Join(" and ", leftovers)}. 'sqlbranch status' lists what is left.");
+            throw new SqlBranchException(ErrorCodes.OperationFailed,
+                $"The image '{request.Name}' was built{(state.Version is null ? string.Empty : $" and published as {state.Version}")}, but the build could not remove {string.Join(" and ", leftovers)}. 'sqlbranch status' lists what is left.");
         }
 
         var mode = await CloneProbe.ProbeInEngineAsync(_runtime, cancellationToken, _engineName).ConfigureAwait(false);
@@ -323,10 +338,15 @@ public sealed partial class ImageBuilder
         // Resolve the name under the writer reservation before staging anything.
         if (state.Replace)
         {
-            var (_, legacy) = await ImageCatalog.ReadNameAsync(_runtime, _engineName, request.Name, cancellationToken).ConfigureAwait(false);
+            var (catalog, legacy) = await ImageCatalog.ReadNameAsync(_runtime, _engineName, request.Name, cancellationToken).ConfigureAwait(false);
             if (legacy)
             {
                 await ImageVersions.PublishAsync(_runtime, _engineName, request.Name, _time, cancellationToken).ConfigureAwait(false);
+            }
+            else if (catalog is not null)
+            {
+                // A temporary catalog a dead writer left; this writer holds the reservation (F4a D11).
+                await ImageVersions.RemoveCatalogTemporaryAsync(_runtime, _engineName, request.Name, cancellationToken).ConfigureAwait(false);
             }
         }
         else if (await ImageCatalog.NameExistsAsync(_runtime, _engineName, request.Name, state.PoolFormat, cancellationToken).ConfigureAwait(false))
@@ -380,7 +400,7 @@ public sealed partial class ImageBuilder
             var credentials = await PoolUpgradeGuard.RecheckAsync(_runtime, _engineName, state.EngineImage, state.Pool!, session, cancellationToken).ConfigureAwait(false);
             PoolUpgradeGuard.RequireFormat2(credentials);
             state.Version = await new CatalogLocks(_time).WithExclusiveAsync(session, request.Name, PublishWait, Progress,
-                token => ImageVersions.PublishReplacementAsync(_runtime, _engineName, request.Name, state.SealedDirectory, _time, token),
+                token => ImageVersions.PublishReplacementAsync(_runtime, _engineName, request.Name, state.SealedDirectory, _time, state.Publication, token),
                 cancellationToken).ConfigureAwait(false);
             await StepDoneAsync("catalog", cancellationToken).ConfigureAwait(false);
             return;
@@ -800,8 +820,19 @@ public sealed partial class ImageBuilder
             }
         }
 
+        // After the exclusive catalog lock is released, and while the writer reservation is still held (design D5): a version folder
+        // that the catalog never listed goes; a published replacement also clears older unlisted folders of the name.
+        if (state.Publication is { Published: false, Unknown: false, UnpublishedPath: { } unpublished })
+        {
+            problems.AddRange(await TryRemoveAsync(unpublished).ConfigureAwait(false));
+        }
+        else if (state.Publication.Published)
+        {
+            problems.AddRange(await ImageVersions.RemoveUnlistedAsync(_runtime, _engineName, state.Request.Name).ConfigureAwait(false));
+        }
+
         // The image folder is removed only after a failure, and only when this build made it.
-        if (state.Sealer is { ImageDirectoryCreated: true } sealer && !state.Succeeded)
+        if (state.Sealer is { ImageDirectoryCreated: true } sealer && !state.Succeeded && !state.Publication.Published)
         {
             problems.AddRange(await sealer.RemoveCreatedAsync().ConfigureAwait(false));
         }

@@ -77,6 +77,26 @@ internal static partial class Format2Pool
                 return FakeContainerRuntime.Ok();
             }
 
+            var list = List().Match(script);
+            if (list.Success)
+            {
+                var folder = list.Groups["dir"].Value + "/";
+                return FakeContainerRuntime.Ok(string.Join('\n', Text.Keys.Where(p => p.StartsWith(folder, StringComparison.Ordinal))
+                    .Select(p => p[folder.Length..].Split('/')[0]).Distinct(StringComparer.Ordinal)));
+            }
+
+            var remove = Remove().Match(script);
+            if (remove.Success)
+            {
+                var path = remove.Groups["path"].Value;
+                foreach (var key in Text.Keys.Where(p => p == path || p.StartsWith(path + "/", StringComparison.Ordinal)).ToArray())
+                {
+                    Text.Remove(key);
+                }
+
+                return FakeContainerRuntime.Ok();
+            }
+
             var move = Move().Match(script);
             if (!move.Success)
             {
@@ -85,6 +105,11 @@ internal static partial class Format2Pool
 
             var source = move.Groups["from"].Value + "/";
             var target = move.Groups["to"].Value + "/";
+            if (script.Contains("test ! -e", StringComparison.Ordinal) && Text.Keys.Any(p => p.StartsWith(target, StringComparison.Ordinal)))
+            {
+                return FakeContainerRuntime.Fail(1, "test: target exists");
+            }
+
             Assert.True(Text.ContainsKey(source + "manifest.json"), "The sealed folder must have a manifest before it moves.");
             foreach (var path in Text.Keys.Where(p => p.StartsWith(source, StringComparison.Ordinal)).ToArray())
             {
@@ -106,6 +131,12 @@ internal static partial class Format2Pool
 
     [GeneratedRegex(@"printf %s '(?<id>[^']+)' > '(?<path>/pool/images/\.ids/[^']+)\.new'")]
     private static partial Regex WriteId();
+
+    [GeneratedRegex(@"^ls -1A '(?<dir>/pool/images/[^']+/versions)' 2>/dev/null \|\| true$")]
+    private static partial Regex List();
+
+    [GeneratedRegex(@"^rm -(?:rf|f) '(?<path>/pool/(?:images|build)/[^']+)'$")]
+    private static partial Regex Remove();
 
     [GeneratedRegex(@"mv -T '(?<from>/pool/build/[^']+/sealed)' '(?<to>/pool/images/[^']+)'")]
     private static partial Regex Move();

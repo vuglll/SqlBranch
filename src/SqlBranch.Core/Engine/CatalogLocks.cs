@@ -41,8 +41,17 @@ internal sealed class CatalogLocks(TimeProvider clock)
         }
     }
 
+    /// <summary>
+    /// Polls a lock that another operation holds for at most <paramref name="wait"/>. <paramref name="tryTake"/> may throw to stop at
+    /// once. When the wait runs out it throws <paramref name="onTimeout"/>, or <c>catalog_busy</c> naming the image.
+    /// </summary>
+    internal Task WaitAsync(
+        string name, TimeSpan wait, Func<CancellationToken, Task<bool>> tryTake, Action? progress, SqlBranchException? onTimeout, CancellationToken cancellationToken) =>
+        PollAsync(name, wait, tryTake, progress, cancellationToken, onTimeout);
+
     private async Task PollAsync(
-        string name, TimeSpan wait, Func<CancellationToken, Task<bool>> tryTake, Action? progress, CancellationToken cancellationToken)
+        string name, TimeSpan wait, Func<CancellationToken, Task<bool>> tryTake, Action? progress, CancellationToken cancellationToken,
+        SqlBranchException? onTimeout = null)
     {
         var started = clock.GetTimestamp();
         var nextReport = TimeSpan.Zero;
@@ -57,7 +66,7 @@ internal sealed class CatalogLocks(TimeProvider clock)
             var elapsed = clock.GetElapsedTime(started);
             if (elapsed >= wait)
             {
-                throw Busy(name);
+                throw onTimeout ?? Busy(name);
             }
 
             if (elapsed >= nextReport)
@@ -71,7 +80,7 @@ internal sealed class CatalogLocks(TimeProvider clock)
             if (clock.GetElapsedTime(started) >= wait)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                throw Busy(name);
+                throw onTimeout ?? Busy(name);
             }
         }
     }
