@@ -123,11 +123,7 @@ internal static partial class ImageCommands
             {
                 throw new SqlBranchException(ErrorCodes.UsageError, "--keep requires one integer from 1 to 2147483647, using ASCII digits only.");
             }
-            var context = CommandContext.RequireAsync(getServices(), redactor, parse.GetValue(CliApp.ConfigOption)?.FullName, CancellationToken.None)
-                .GetAwaiter().GetResult();
-            new ImagePruner(context.Services.Runtime, context.Services.Connector, redactor, context.Services.EngineName)
-                .CheckPrerequisitesAsync(context.Pool, context.Settings.Port, CancellationToken.None).GetAwaiter().GetResult();
-            throw new SqlBranchException(ErrorCodes.OperationFailed, "image prune is not implemented yet. Nothing was changed.");
+            return Prune(getServices(), redactor, parse.GetValue(CliApp.ConfigOption)?.FullName, count);
         }, ["--keep", "2"]);
 
         var exportName = new Argument<string>("name") { Description = "The image to export." };
@@ -245,6 +241,37 @@ internal static partial class ImageCommands
 
         return CommandResult.Success("image list", new JsonObject { ["versions"] = rows }, text,
             [.. listing.VersionRows.Select(r => r.Version ?? r.Name)], listing.Warnings);
+    }
+
+    private static CommandResult Prune(CliServices services, SecretRedactor redactor, string? configFile, int keep)
+    {
+        var context = CommandContext.RequireAsync(services, redactor, configFile, CancellationToken.None).GetAwaiter().GetResult();
+        var result = new ImagePruner(services.Runtime, services.Connector, redactor, services.EngineName, services.Clock)
+            .PruneAsync(context.Pool, context.Settings.Port, keep, CancellationToken.None).GetAwaiter().GetResult();
+
+        var payload = new JsonObject
+        {
+            ["removed"] = new JsonArray([.. result.Removed.Select(v => (JsonNode?)v)]),
+            ["skipped"] = new JsonArray([.. result.Skipped.Select(s => (JsonNode?)new JsonObject
+            {
+                ["image"] = s.Image,
+                ["version"] = s.Version,
+                ["reason"] = s.Reason,
+            })]),
+        };
+        var text = new List<string>();
+        text.AddRange(result.Removed.Select(v => $"Removed {v}."));
+        text.AddRange(result.Skipped.Select(s => s.Version is null
+            ? $"Skipped image {s.Image}: {s.Reason}."
+            : $"Skipped {s.Version}: {s.Reason}."));
+        if (result.Removed.Count == 0 && result.Skipped.Count == 0 && result.Failure is null)
+        {
+            text.Add("Nothing to prune.");
+        }
+
+        return result.Failure is { } failure
+            ? CommandResult.Failure("image prune", failure.Code, failure.Message, payload, textLines: text)
+            : CommandResult.Success("image prune", payload, text, [.. result.Removed]);
     }
 
     private static CommandResult Remove(CliServices services, SecretRedactor redactor, string? configFile, string name, bool force, Action<string>? progress)

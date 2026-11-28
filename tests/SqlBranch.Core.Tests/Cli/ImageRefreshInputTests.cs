@@ -93,24 +93,6 @@ public sealed class ImageRefreshInputTests
         NoExternalCalls(world);
     }
 
-    [Theory]
-    [InlineData("image prune --keep 007")]
-    [InlineData("image prune --keep 2147483647")]
-    public void Valid_new_options_stop_at_the_explicit_placeholder(string args)
-    {
-        var pool = new UpgradeWorld();
-        pool.AddImage("shop");
-        pool.AddBranch("dev1");
-        Format2Pool.Apply(pool.World);
-        var arguments = args.Split(' ');
-        var run = pool.Run([.. arguments, "--format", "json"]);
-        Assert.True(run.Exit == 1, run.Out + run.Err);
-        using var json = JsonDocument.Parse(run.Out);
-        Assert.Equal("operation_failed", json.RootElement.GetProperty("error").GetProperty("code").GetString());
-        Assert.Contains("not implemented yet", run.Out, StringComparison.Ordinal);
-        Assert.Empty(pool.Writes);
-    }
-
     private static void Refused(string code, string? named, params string[] args)
     {
         var world = new CliWorld();

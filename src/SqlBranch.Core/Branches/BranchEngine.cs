@@ -38,7 +38,7 @@ internal sealed class BranchEngine : IAsyncDisposable
     /// <summary>The pool format read with the credentials: 1 or 2.</summary>
     public int PoolFormat { get; private set; } = 1;
 
-    private CredentialsFile Credentials { get; set; } = null!;
+    internal CredentialsFile Credentials { get; private set; } = null!;
 
     internal Task RequireWritableAsync(CancellationToken cancellationToken) =>
         PoolUpgradeGuard.RequireWritableAsync(Credentials, Session, cancellationToken);
