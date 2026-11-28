@@ -257,7 +257,10 @@ internal static partial class ImageCommands
         var text = new List<string> { $"Image {removal.Name} removed." };
         if (removal.Branches.Count > 0)
         {
-            text.Add($"Branches created from it keep working: {string.Join(", ", removal.Branches)}. They can no longer be reset.");
+            text.Add($"Branches created from it keep working: {string.Join(", ", removal.Branches)}. " +
+                (removal.ResettableWithLatest
+                    ? "They can only be reset with --latest, once the image has a current version again."
+                    : "They can no longer be reset."));
         }
 
         var payload = new JsonObject

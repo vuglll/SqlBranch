@@ -14,6 +14,9 @@ public sealed record ImageRemoval(string Name, IReadOnlyList<string> Branches)
 {
     /// <summary>The version IDs removed with the name: from the catalog on a format-2 pool, empty on format 1 and for an image not adopted yet.</summary>
     public IReadOnlyList<string> Versions { get; init; } = [];
+
+    /// <summary>True on a finished format-2 pool, where a branch of the removed image can still be reset with <c>--latest</c>.</summary>
+    public bool ResettableWithLatest { get; init; }
 }
 
 /// <summary>
@@ -118,7 +121,8 @@ public sealed class ImageRemover
                 "'sqlbranch status' reports it. Delete that folder to finish.");
         }
 
-        return new ImageRemoval(name, entry.Branches) { Versions = entry.Versions };
+        // Newest first (D9). Version IDs end in a fixed-width UTC stamp, so ordinal order is time order.
+        return new ImageRemoval(name, entry.Branches) { Versions = [.. entry.Versions.OrderByDescending(v => v, StringComparer.Ordinal)], ResettableWithLatest = finishedFormat2 };
 
         async Task<ImageEntry> CheckAndRenameAsync(CancellationToken token)
         {
@@ -141,7 +145,10 @@ public sealed class ImageRemover
                 throw new SqlBranchException(ErrorCodes.ImageInUse,
                     $"The image '{name}' is used by {image.Branches.Count.ToString(CultureInfo.InvariantCulture)} branch" +
                     $"{(image.Branches.Count == 1 ? string.Empty : "es")}: {string.Join(", ", image.Branches)}. " +
-                    "Remove them first, or run the command again with --force. Branches keep working after a forced removal, but they can no longer be reset.");
+                    "Remove them first, or run the command again with --force. " +
+                    (finishedFormat2
+                        ? "Branches keep working after a forced removal, but they can only be reset with --latest once the image has a current version again."
+                        : "Branches keep working after a forced removal, but they can no longer be reset."));
             }
 
             // 1. One atomic step: from here the image is not listed and cannot be used for a new branch.

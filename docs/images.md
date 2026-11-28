@@ -460,15 +460,34 @@ delete it. `image rm` never deletes or changes a branch file.
 When branches were created from the image, `image rm` exits 1 `image_in_use`
 and lists them. `--force` removes the image anyway. Branches keep working with
 their data in both clone modes, because the clone blocks are reference counted
-and a copy branch has its own files. They can no longer be reset, because the
-image they would be cloned from is gone, and `branch reset` says why.
+and a copy branch has its own files. On a format-1 pool they can no longer be
+reset, because the image they would be cloned from is gone, and `branch reset`
+says why. On a format-2 pool a plain `branch reset` still refuses for the same
+reason; a branch is resettable only with `sqlbranch branch reset <name> --latest`,
+and only once the name has a current version again (for example after a new
+`image build` or `image import` of that name). Otherwise remove the branch and
+create it again.
 
-On a format-2 pool the catalog goes with the folder, and the JSON result lists
-the version IDs it held in `image.versions` (an empty list on a format-1 pool
-and for an image with no catalog).
+On a format-2 pool `image rm <name>` removes every version of the name with the
+one rename above, and the JSON result lists their IDs in `image.versions`, newest
+first (an empty list on a format-1 pool and for an image with no catalog). A
+branch on any version, including an older one, blocks the removal without
+`--force`.
 
-`image rm` takes the same lock as a build of that name, so the two cannot run
-at once. If one is running, the other exits 1.
+On a format-2 pool `image rm` and a build, import or prune of the same name
+cannot overlap. If one is running, `image rm` exits 1 `catalog_busy` at once,
+saying whether a build, an import, a prune or another removal of the name is
+running, and every version stays listed. On a format-1 pool the 0.2.2 message
+stays: the image lock is busy because a build or a removal runs.
+
+`image rm` waits for a running `branch create` or `branch reset` of the name for
+at most `publishWait` (default `10m`), with a progress line on standard error every
+30 seconds. It polls without queueing, so creates that start meanwhile are not
+blocked. Once the lock is free it checks the branches and unlists the name in one
+step, so a branch created during the wait counts and a protected removal then
+exits 1 `image_in_use`. If the wait runs out it exits 1 `catalog_busy`, names the
+image and leaves every version listed and intact. It does not wait for a running
+`image export`; that export fails as it did before.
 
 ## Exporting an image
 
