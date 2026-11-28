@@ -20,9 +20,10 @@ Pool format upgrade and image refresh ship together in this release.
   ```
 
   It gives no hint to upgrade. With the engine stopped, 0.2.x `branch list`
-  exits 3 `engine_stopped` as before. 0.2.x `image list` and `image export`
-  still run, but only while the engine runs. When image refresh adds newer
-  versions they can list or export an older version than the current one.
+  exits 3 `engine_stopped` as before.
+
+<!-- 9.2: 0.2.2 image list/export behaviour on a refreshed pool goes here -->
+
 - **Tests that skip on the SqlBranch.Testing 0.2.x availability check
   silently stop running after the upgrade.** The check returns false and
   logs nothing, so those tests are skipped instead of failing, and a green
@@ -46,10 +47,9 @@ See [docs/engine.md](docs/engine.md#sqlbranch-pool-upgrade---yes) and
 - Image version IDs on format-2 pools, with a UTC publication time to the
   millisecond. IDs for a name keep increasing even when the clock goes back
   or the name is removed and reused. Branches record their base version;
-  `branch reset` and fixture reset restore it. A removed or unknown base
+  plain `branch reset` and fixture reset restore it. A removed or unknown base
   makes reset fail without changing the branch. After the upgrade, a branch
-  older than its image's last build has an unknown base: remove it and create
-  it again.
+  older than its image's last build has an unknown base.
 - Error codes `catalog_busy` (exit 1: a second upgrade, an upgrade that runs
   out of time, or an image in use during adoption) and
   `pool_upgrade_required` (exit 3: image and branch writes during an
@@ -62,7 +62,41 @@ See [docs/engine.md](docs/engine.md#sqlbranch-pool-upgrade---yes) and
   `image list` as "catalog unreadable" (`catalogReadable` false), and
   `sqlbranch image rm <name>` removes it.
 
-<!-- F4 placeholder: add-image-refresh task 7.2 adds its 0.3.0 items to this entry (Added, Changed, Fixed). -->
+- **Image refresh.** Run `sqlbranch pool upgrade --yes` on a format-1 pool
+  before using the new commands and options below. They return
+  `pool_upgrade_required` on format 1.
+  - `image build --replace` and `image import --replace` publish a new current
+    version, or the first version when the name is unused. Replacement builds
+    accept backup files, backup URLs and scripts. BACPAC replacement is
+    unsupported. Plain builds and imports still return `image_exists` for an
+    existing name.
+  - `image list --versions` shows every retained version and marks the current
+    one.
+  - `image prune --keep <n>` keeps the newest `<n>` versions per image,
+    including the current one, and every older version pinned by a branch.
+    It skips busy names, unreadable catalogs and versions being exported.
+    An unreadable branch record stops the run. Prune runs only when requested.
+  - `branch reset --latest` discards local edits and moves the branch to the
+    current version, including when the old base was removed or is unknown.
+    Plain CLI and fixture resets stay pinned to the recorded base.
+- `branch list` adds `outdated` in JSON and marks branches pinned to an older
+  retained version as `behind` in text. `outdated` is false for the current
+  base and null on format 1 or when the base is removed, unknown or unrecorded.
+- On format 2, `status` reports interrupted version work using the mismatch
+  kinds `unpublished_version`, `pruned_version` and `catalog_temporary` once
+  the writer is gone.
+
+### Changed
+
+- On a finished format-2 pool, `branch create` and `branch reset` move from
+  the shared image lock to a shared catalog lock held from version selection
+  through the branch record write. They can proceed during replacement staging
+  and retry an exclusive catalog hold every 250 ms for up to 30 seconds before
+  returning `catalog_busy`.
+- Publication and `image rm` poll for the exclusive catalog lock every 250 ms
+  without queueing, so new creates and resets can proceed while they wait.
+  `publishWait` (default `10m`) now also bounds each wait phase separately,
+  including a replacement's wait for a running prune before staging.
 
 ### Fixed
 

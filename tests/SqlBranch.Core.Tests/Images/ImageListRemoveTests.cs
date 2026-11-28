@@ -451,6 +451,8 @@ public sealed class ImageListRemoveTests
         Assert.Contains("pr-143", message, StringComparison.Ordinal);
         Assert.DoesNotContain("unrelated", message, StringComparison.Ordinal);
         Assert.Contains("--force", message, StringComparison.Ordinal);
+        Assert.Contains("no longer be reset", message, StringComparison.Ordinal);
+        Assert.DoesNotContain("--latest", message, StringComparison.Ordinal);
         Assert.True(_images.ContainsKey("shop"));
         Assert.False(Ran("mv -T"));
     }
@@ -474,6 +476,12 @@ public sealed class ImageListRemoveTests
         // The branch's database is untouched too.
         Assert.DoesNotContain(_world.Connector.Statements, s => s.Contains("DROP", StringComparison.OrdinalIgnoreCase) || s.Contains("pr-142", StringComparison.Ordinal));
         Assert.Contains("No images", text.Out, StringComparison.Ordinal);
+
+        AddImage("shop", "Shop");
+        var forced = _world.Run("image", "rm", "shop", "--force");
+        Assert.Equal(0, forced.Exit);
+        Assert.Contains("no longer be reset", forced.Out, StringComparison.Ordinal);
+        Assert.DoesNotContain("--latest", forced.Out, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -674,7 +682,18 @@ public sealed class ImageListRemoveTests
         AddBranch("dev1", "shop", "shop@20261202T020000000Z");
         var clock = new AdvancingClock();
         _world.Clock = clock;
-        _world.Connector.HeldSharedLocks.Add(CatalogLocks.Catalog("shop"));
+        var catalog = CatalogLocks.Catalog("shop");
+        var marker = ImageWriterLocks.Marker("shop", ImageWriterKind.Removal);
+        var connector = _world.Connector;
+        connector.HeldSharedLocks.Add(catalog);
+        var markerRequest = -1;
+        connector.OnTakeLock = name =>
+        {
+            if (name == marker)
+            {
+                markerRequest = connector.Parameters.Count - 1;
+            }
+        };
 
         var rm = Json("image", "rm", "shop", "--force");
         var versions = Json("image", "list", "--versions");
@@ -683,7 +702,9 @@ public sealed class ImageListRemoveTests
         Assert.Equal("catalog_busy", Code(rm.Json));
         Assert.Contains("'shop'", Message(rm.Json), StringComparison.Ordinal);
         Assert.InRange(clock.Elapsed, TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(10) + TimeSpan.FromSeconds(1));
-        Assert.Contains(ImageWriterLocks.Marker("shop", ImageWriterKind.Removal), _world.Connector.TakenLocks);
+        var firstCatalogRequest = connector.Parameters.FindIndex(p => Equals(p.GetValueOrDefault("resource"), catalog));
+        Assert.True(markerRequest >= 0 && firstCatalogRequest > markerRequest,
+            "Expected the removal marker lock before the first catalog lock request.");
         Assert.Contains("Waiting for operations on image 'shop'", rm.Err, StringComparison.Ordinal);
         Assert.False(Ran("mv -T"));
         Assert.Equal(2, versions.Json.GetProperty("versions").GetArrayLength());
