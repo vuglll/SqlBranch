@@ -47,7 +47,7 @@ internal sealed partial class UpgradeWorld
             if (script is ImageCatalog.ListingScript or ImageCatalog.ListingWithBranchBatchScript)
             {
                 var lines = Images.Values.SelectMany(i =>
-                    new[] { $"SQLBRANCH_IMAGE|{i.Name}|{Manifest(i)}", i.CatalogBase64 is null ? "" : $"SQLBRANCH_CATALOG|{i.Name}|{i.CatalogBase64}" }
+                    new[] { i.HasManifest ? $"SQLBRANCH_IMAGE|{i.Name}|{Manifest(i)}" : "", i.CatalogBase64 is null ? "" : $"SQLBRANCH_CATALOG|{i.Name}|{i.CatalogBase64}" }
                         .Concat(VersionManifests.Where(v => v.Key.Name == i.Name).Select(v => $"SQLBRANCH_VMANIFEST|{i.Name}|{v.Key.Dir}|{v.Value}")))
                     .Concat(Records.Select(b => $"SQLBRANCH_BRANCHJSON|{b.Key}|{Convert.ToBase64String(Encoding.UTF8.GetBytes(b.Value))}"));
                 return FakeContainerRuntime.Ok(string.Join('\n', lines));
@@ -228,10 +228,11 @@ internal sealed partial class UpgradeWorld
         };
     }
 
-    private static string Manifest(FakeImage image) => Manifest(image.Name, image.BuiltAt, image.Bytes);
+    internal static string Manifest(FakeImage image) => Manifest(image.Name, image.BuiltAt, image.Bytes, image.FileNames);
 
-    private static string Manifest(string name, DateTimeOffset builtAt, long? bytes) => Convert.ToBase64String(Encoding.UTF8.GetBytes(new ImageManifest(
+    private static string Manifest(string name, DateTimeOffset builtAt, long? bytes, IReadOnlyList<string>? fileNames = null) => Convert.ToBase64String(Encoding.UTF8.GetBytes(new ImageManifest(
         ImageManifest.CurrentFormat, name, "Shop", "16.0.4125.3",
+        fileNames is not null ? [.. fileNames.Select(f => new ImageFile(f, f, "data", 1024))] :
         bytes is { } size ? [new ImageFile("Shop", "Shop.mdf", "data", size)] :
         [new ImageFile("Shop", "Shop.mdf", "data", 8L << 20), new ImageFile("Shop_log", "Shop_log.ldf", "log", 524_288)],
         "FULL", "SIMPLE", 268_435_456, LogRebuilt: true, builtAt,
@@ -288,6 +289,9 @@ internal sealed partial class UpgradeWorld
         public long? Bytes { get; init; }
 
         public DateTimeOffset BuiltAt { get; init; } = new(2026, 11, 16, 10, 30, 0, TimeSpan.Zero);
+
+        /// <summary>The names of the top-level manifest's files, when a test needs others than the default two.</summary>
+        public IReadOnlyList<string>? FileNames { get; init; }
     }
 
     public Dictionary<string, FakeImage> Images { get; } = [];

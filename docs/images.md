@@ -311,8 +311,72 @@ The JSON shape is in `docs/cli-output.md`.
 sqlbranch image prune --keep <n>
 ```
 
-`--keep` is the number of newest versions to keep per image name. Older
-versions that branches use are kept too.
+`--keep` is the number of newest versions to keep per image name, the current
+one included, from 1 to 2147483647 (ASCII digits, leading zeros allowed). It is
+required and given once. There is no name filter and no dry run; prune never runs
+by itself and never deletes anything to make room for a build.
+
+For each name, prune keeps the newest `n` versions and every older version that is
+the recorded base of a branch, whatever the branch's state (online, offline,
+broken or expired), with no cap. It removes every other version.
+
+| Branch record | Keeps |
+|---|---|
+| `imageVersion` set | that version |
+| removed before the pool upgrade (`imageVersion` null, `baseKnown` true) | nothing |
+| unknown base (`baseKnown` false) | nothing |
+| no base fields (written by an older client after the upgrade) | adopted first (below); the first version only if the branch was created at or after that version's `builtAt` |
+
+A branch with an unknown base keeps its data, but prune keeps nothing for it, so
+it can no longer reset to a version prune removed. Its fix is
+`sqlbranch branch reset <name> --latest`, or `sqlbranch branch rm <name>` and
+`sqlbranch branch create`.
+
+**What a run does.** Before the first name it reads every branch record in one
+batch. If any record cannot be read, or names an image that is not a valid name,
+prune exits 1 `operation_failed`, names the record and `sqlbranch branch rm
+<name>`, and deletes nothing for any name. For each name, in ordinal order, it
+tries, without waiting: the branch locks needed for adoption, the name's writer
+reservation, and the exclusive catalog lock. The catalog lock is held only to read
+the branch records again, check the first version's files and rewrite the catalog
+without the removed versions; files are deleted afterwards, with the reservation
+still held, so an `image rm` of the name cannot start meanwhile (it exits 1
+`catalog_busy` naming the prune). A record that becomes unreadable between names
+stops the run: IDs already removed stay in `removed` and nothing further is removed.
+
+A legacy image or legacy branch records (written by an older client after the
+upgrade) are adopted before the name is pruned, as a create or reset would: the
+image gets its first version ID and each legacy record gets a base.
+
+**Skipped names and versions.** A name is skipped, and the run goes on and exits 0,
+with `image_busy` (a build, import, removal or another prune holds the name, or a
+branch lock needed for adoption is busy), `catalog_busy` (a create or reset of the
+name is running) or `catalog_unreadable` (its catalog cannot be read; `sqlbranch
+image rm <name>` is the fix). A version whose export is still reading is skipped
+alone with `export_in_progress`. Run prune again later.
+
+**Deletion.** Prune makes a version unlisted before it deletes a file. If unlisting
+fails, the version stays listed and intact and prune exits 1. If deleting fails
+after unlisting, prune exits 1, still lists the ID in `removed`, and names the
+leftover; `sqlbranch status` lists it as `pruned_version`, and the next prune
+finishes the deletion. The first version keeps its files at the top of the image
+folder, so prune checks that every name in its manifest is a plain file name
+directly under `data/` (no empty name, `.`, `..`, absolute path, `/` or `\`),
+that `data/` is not a link, and that each named file is a regular file and not a
+link, before it unlists or deletes anything of that version. On a violation prune
+exits 1 `operation_failed`, naming the image and the file, deletes nothing for
+that version and stops the whole run. A named file that is already gone is not a
+violation, so a retry after a partly failed deletion finishes. It then deletes only the files the manifest
+names, `data/` if that leaves it empty, and the manifest last. It never touches
+`catalog.json`, `versions/`, `/pool/images/.ids` or any file the manifest does not
+name.
+
+**Space.** Retained versions count as used space. On a thin pool deleting a
+version may free less than its logical size, because blocks shared with other
+versions or with branches stay. On a copy-mode pool every version is a full copy,
+so budget for the current version, every retained version (the newest `--keep`
+plus every pinned one), one staging copy for the next replacement and one full
+copy for each branch; prune reports no freed bytes.
 
 `--replace`, `--versions` and `image prune` require pool format 2. Run
 `sqlbranch pool upgrade --yes` to upgrade a format-1 pool. The upgrade
@@ -350,8 +414,8 @@ folder and any leftover are removed after the lock is released, while the name's
 `pruned_version` and `catalog_temporary`. Nothing needs manual repair. The next replacement of the name removes
 `catalog.json.new` before it writes a catalog and, after it releases the catalog lock, deletes unlisted
 `versions/<name>@<stamp>` folders. A replacement never deletes the top-level files of a first version that an interrupted prune
-left. (`image prune` is not available yet; it will clear the same leftovers and those first-version files when it ships.)
-`sqlbranch image rm` stays the fix for an unreadable catalog.
+left; only `sqlbranch image prune` finishes those, and it also deletes any unlisted `versions/<name>@<stamp>` folder of a name it
+processes. `sqlbranch image rm` stays the fix for an unreadable catalog.
 
 ### Waits
 

@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Text.Json;
+using SqlBranch.Core.Branches;
 using SqlBranch.Core.Containers;
 using SqlBranch.Core.Engine;
 using SqlBranch.Core.Output;
@@ -64,11 +65,17 @@ public sealed class ImageCatalog
     private const string ImageTag = "SQLBRANCH_IMAGE";
     private const string BranchArchiveTag = "SQLBRANCH_BRANCHTAR";
     private const string BranchTag = "SQLBRANCH_BRANCHJSON";
+    private const string BranchCountTag = "SQLBRANCH_BRANCHCOUNT";
     private const string CatalogTag = "SQLBRANCH_CATALOG";
     private const string VersionManifestTag = "SQLBRANCH_VMANIFEST";
     private const string CredentialsTag = "SQLBRANCH_POOLCRED";
 
-    private readonly record struct BranchBase(string Name, string? Image, string? Version, DateTimeOffset? LegacyCreatedAt);
+    /// <summary>What a branch record says about its base. <paramref name="Unreadable"/> is a record that is not a JSON object; <paramref name="Legacy"/> a record with neither <c>imageVersion</c> nor <c>baseKnown</c>.</summary>
+    internal readonly record struct BranchBase(
+        string Name, string? Image, string? Version, DateTimeOffset? LegacyCreatedAt, bool Legacy = false, bool Unreadable = false);
+
+    /// <summary>The records of one batched read of <c>/pool/branches</c>, and how many <c>branch.json</c> files the pool had when the read ended (null when the script did not say).</summary>
+    internal sealed record BranchRecords(IReadOnlyList<BranchBase> Records, int? Expected);
 
     /// <summary>Reads the image metadata and emits one tagged, base64-encoded record per branch.</summary>
     public const string ListingScript = ImageListingScript +
@@ -77,11 +84,18 @@ public sealed class ImageCatalog
 
     // Read the records with one tar while a catalog lock is exclusive. Branch removal may unlink a
     // record during the scan. Ignore vanished files, and keep the same read rules as the ordinary listing.
-    internal const string ListingWithBranchBatchScript = ImageListingScript +
+    internal const string ListingWithBranchBatchScript = ImageListingScript + BranchBatchScript;
+
+    /// <summary>
+    /// Every <c>branch.json</c> in one <c>tar</c>, then the number of such files left, so a read that dropped records is noticed.
+    /// One process reads all records, however many there are (design D6, D8).
+    /// </summary>
+    internal const string BranchBatchScript =
         "if [ -d /pool/branches ]; then printf 'SQLBRANCH_BRANCHTAR|'; " +
         "(cd /pool/branches && find . -mindepth 2 -maxdepth 2 ! -path './.*/*' -name branch.json " +
         "\\( -type f -o -xtype f \\) -print0 | tar --null --dereference --ignore-failed-read --hard-dereference --no-recursion -cf - -T - | base64 -w0); " +
-        "printf '\\n'; fi; true";
+        "printf '\\n'; " +
+        "printf 'SQLBRANCH_BRANCHCOUNT|%s\\n' \"$(cd /pool/branches && find . -mindepth 2 -maxdepth 2 ! -path './.*/*' -name branch.json \\( -type f -o -xtype f \\) | wc -l | tr -d ' ')\"; fi; true";
 
     /// <summary>
     /// Prints one tagged line per image (name and manifest as base64). The glob skips folders
@@ -141,7 +155,16 @@ public sealed class ImageCatalog
         ListAsync(pool, credentials, batchBranches: false, cancellationToken);
 
     internal async Task<ImageListing> ListAsync(PoolLocation? pool, CredentialsFile? credentials, bool batchBranches,
-        CancellationToken cancellationToken, bool versionWarnings = false, SqlBranchException? credentialsReadError = null)
+        CancellationToken cancellationToken, bool versionWarnings = false, SqlBranchException? credentialsReadError = null) =>
+        (await ReadAsync(pool, credentials, batchBranches, cancellationToken, versionWarnings, credentialsReadError).ConfigureAwait(false)).Listing;
+
+    /// <summary>
+    /// The pool's images and every branch record in one read (one exec, one <c>tar</c> for the records). Prune uses it for its initial
+    /// scan, which must see every record, whatever its state.
+    /// </summary>
+    internal async Task<(ImageListing Listing, BranchRecords Branches)> ReadAsync(
+        PoolLocation? pool, CredentialsFile? credentials, bool batchBranches, CancellationToken cancellationToken,
+        bool versionWarnings = false, SqlBranchException? credentialsReadError = null)
     {
         var script = batchBranches ? ListingWithBranchBatchScript : ListingScript;
         var result = await _runtime.ExecAsync(_engineName, ["sh", "-c", script], cancellationToken).ConfigureAwait(false);
@@ -156,6 +179,7 @@ public sealed class ImageCatalog
         var catalogs = new Dictionary<string, string>(StringComparer.Ordinal);
         var versionManifests = new Dictionary<(string Name, string Dir), string>();
         var formatHint = "1";
+        int? expectedBranches = null;
 
         foreach (var line in result.StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
@@ -195,6 +219,9 @@ public sealed class ImageCatalog
                     break;
                 case BranchArchiveTag:
                     ReadBranchBatch(parts[1], branchImages);
+                    break;
+                case BranchCountTag when int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var counted):
+                    expectedBranches = counted;
                     break;
                 case BranchTag when parts.Length >= 3:
                     branchImages.Add(BaseOfBranch(parts[1], parts[2]));
@@ -306,7 +333,49 @@ public sealed class ImageCatalog
             }
         }
 
-        return new ImageListing(entries, warnings) { PoolFormat = format, VersionRows = rows };
+        return (new ImageListing(entries, warnings) { PoolFormat = format, VersionRows = rows }, new BranchRecords(branchImages, expectedBranches));
+    }
+
+    /// <summary>
+    /// Every branch record in one batched read, with no catalog or manifest work: what prune reads under an exclusive catalog hold.
+    /// The caller compares the count with the records it got, so a dropped record is never taken for an unused version.
+    /// </summary>
+    internal async Task<BranchRecords> ReadBranchRecordsAsync(CancellationToken cancellationToken)
+    {
+        var result = await _runtime.ExecAsync(_engineName, ["sh", "-c", BranchBatchScript], cancellationToken).ConfigureAwait(false);
+        if (!result.Succeeded)
+        {
+            throw new SqlBranchException(ErrorCodes.OperationFailed,
+                $"Could not read the branch records (exit code {result.ExitCode.ToString(CultureInfo.InvariantCulture)}). Nothing was deleted.");
+        }
+
+        var records = new List<BranchBase>();
+        int? expected = null;
+        foreach (var line in result.StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var parts = line.Split('|', 3);
+            if (parts.Length < 2)
+            {
+                continue;
+            }
+
+            switch (parts[0])
+            {
+                case BranchArchiveTag:
+                    ReadBranchBatch(parts[1], records);
+                    break;
+                case BranchCountTag when int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var counted):
+                    expected = counted;
+                    break;
+                case BranchTag when parts.Length >= 3:
+                    records.Add(BaseOfBranch(parts[1], parts[2]));
+                    break;
+                default:
+                    break;
+            }
+        }
+
+        return new BranchRecords(records, expected);
     }
 
     private static int LegacyBranchCount(List<BranchBase> branchImages, string image, ImageManifest manifest) =>
@@ -372,6 +441,14 @@ public sealed class ImageCatalog
     internal static async Task<(ImageCatalogFile? Catalog, bool Legacy)> ReadNameAsync(
         IContainerRuntime runtime, string engineName, string name, CancellationToken cancellationToken)
     {
+        var (catalog, legacy, readable) = await TryReadNameAsync(runtime, engineName, name, cancellationToken).ConfigureAwait(false);
+        return readable ? (catalog, legacy) : throw InvalidCatalog(name);
+    }
+
+    /// <summary>As <see cref="ReadNameAsync"/>, but an unreadable catalog is reported as <c>Readable</c> false instead of an exception; engine failures still throw.</summary>
+    internal static async Task<(ImageCatalogFile? Catalog, bool Legacy, bool Readable)> TryReadNameAsync(
+        IContainerRuntime runtime, string engineName, string name, CancellationToken cancellationToken)
+    {
         var catalogPath = Quoting.Shell(ImageCatalogFile.Path(name));
         var manifestPath = Quoting.Shell(ImagePaths.Manifest(name));
         var output = await EngineShell.RunAsync(runtime, engineName,
@@ -381,9 +458,9 @@ public sealed class ImageCatalog
             .FirstOrDefault(l => l.StartsWith("SQLBRANCH_CATALOGFILE=", StringComparison.Ordinal))?["SQLBRANCH_CATALOGFILE=".Length..];
         return value switch
         {
-            null or "none" => (null, false),
-            "legacy" => (null, true),
-            _ => (TryParseCatalog(value) ?? throw InvalidCatalog(name), false),
+            null or "none" => (null, false, true),
+            "legacy" => (null, true, true),
+            _ => TryParseCatalog(value) is { } parsed ? (parsed, false, true) : (null, false, false),
         };
     }
 
@@ -497,7 +574,8 @@ public sealed class ImageCatalog
                 }
                 catch (JsonException)
                 {
-                    // As in the ordinary listing, an unreadable branch record contributes no reference.
+                    // The ordinary listing counts no reference for it; prune reads the flag and refuses to go on.
+                    branches.Add(new BranchBase(name, null, null, null, Unreadable: true));
                 }
             }
         }
@@ -517,7 +595,7 @@ public sealed class ImageCatalog
         }
         catch (Exception ex) when (ex is JsonException or FormatException)
         {
-            return new BranchBase(name, null, null, null);
+            return new BranchBase(name, null, null, null, Unreadable: true);
         }
     }
 
@@ -528,14 +606,28 @@ public sealed class ImageCatalog
             value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 
         DateTimeOffset? legacyCreatedAt = null;
-        if (root.ValueKind == JsonValueKind.Object &&
-            !root.TryGetProperty("imageVersion", out _) && !root.TryGetProperty("baseKnown", out _) &&
+        var legacy = root.ValueKind == JsonValueKind.Object && !root.TryGetProperty("imageVersion", out _) && !root.TryGetProperty("baseKnown", out _);
+        if (legacy &&
             root.TryGetProperty("createdAt", out var createdAt) && createdAt.ValueKind == JsonValueKind.String &&
             createdAt.TryGetDateTimeOffset(out var date))
         {
             legacyCreatedAt = date;
         }
 
-        return new BranchBase(name, ReadString("image"), ReadString("imageVersion"), legacyCreatedAt);
+        // Readable means what create and reset accept: a record BranchRecord cannot parse is unreadable here too.
+        var unreadable = root.ValueKind != JsonValueKind.Object;
+        if (!unreadable)
+        {
+            try
+            {
+                _ = BranchRecord.FromJson(root.GetRawText());
+            }
+            catch (JsonException)
+            {
+                unreadable = true;
+            }
+        }
+
+        return new BranchBase(name, ReadString("image"), ReadString("imageVersion"), legacyCreatedAt, legacy, unreadable);
     }
 }

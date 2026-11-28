@@ -95,6 +95,30 @@ A held lock alone leaves the exit code at 0. If a removal fails, the document
 includes the same result arrays alongside `ok: false` and
 `error.code: "operation_failed"`. The command exits 1.
 
+`image prune` (pool format 2) always returns `removed` and `skipped`:
+
+| Field | Meaning |
+|---|---|
+| `removed` | Version IDs prune unlisted, names in ordinal order and oldest first within a name. An ID is listed once it is unlisted, even when deleting its files failed. |
+| `skipped` | Objects with `image`, `version` and `reason`. `export_in_progress` names the version; `image_busy`, `catalog_busy` and `catalog_unreadable` appear once per name with `version` null. |
+
+```json
+{
+  "schemaVersion": 1,
+  "command": "image prune",
+  "ok": true,
+  "elapsedMs": 1200,
+  "removed": ["crm@20261201T020000000Z"],
+  "skipped": [{ "image": "shop", "version": null, "reason": "image_busy" }]
+}
+```
+
+Skips leave the exit code at 0. An unreadable branch record, a first-version manifest
+that names a file outside `data/`, a failed unlisting or a failed deletion exits 1
+`operation_failed`; the document then holds `error` together with the `removed` and
+`skipped` collected so far. A stopped engine or an uninitialized pool exits 3
+(`engine_stopped`, `not_initialized`) and a format-1 pool exits 3 `pool_upgrade_required`.
+
 For `image build` and `image list`, each image reports `sourceType`, `sourceDatabase`,
 `scripts` and `postScripts` (ordered objects with `name` and `sha256`), `ddlTriggers`
 and `serviceBroker`, and `backupUrl`, the `https://` or `s3://` URL of a URL build
@@ -215,7 +239,7 @@ Once no command works on an image name, `status` also lists what a replacement o
 | `kind` | Meaning |
 |---|---|
 | `unpublished_version` | A `versions/<id>` folder that the catalog does not list, with an ID above the current one: a publication that failed or was killed after the move. The next replacement of the name deletes it. |
-| `pruned_version` | An unlisted `versions/<id>` folder with an ID below the current one, or the top-level files of a first version a prune unlisted but did not finish deleting. The kind is a best guess from the ID: a failed publication's folder reads as `pruned_version` once a later publication succeeds. A replacement deletes unlisted version folders, never the first-version files; the prune that ships later deletes those. |
+| `pruned_version` | An unlisted `versions/<id>` folder with an ID below the current one, or the top-level files of a first version a prune unlisted but did not finish deleting. The kind is a best guess from the ID: a failed publication's folder reads as `pruned_version` once a later publication succeeds. A replacement deletes unlisted version folders, never the first-version files; `image prune` deletes those. |
 | `catalog_temporary` | `/pool/images/<name>/catalog.json.new`, left by a publication killed before the catalog rename. The message gives the path, never the contents. The next replacement of the name removes it. |
 
 ## Image list and image rm on both formats
