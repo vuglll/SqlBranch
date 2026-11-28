@@ -324,6 +324,14 @@ public sealed class ImageCatalog
             return plain.Contains("SQLBRANCH_EXISTS=yes", StringComparison.Ordinal);
         }
 
+        var (catalog, legacy) = await ReadNameAsync(runtime, engineName, name, cancellationToken).ConfigureAwait(false);
+        return legacy || catalog?.Current is not null;
+    }
+
+    /// <summary>Reads the catalog or identifies a legacy image without reading any manifest. Throws for an unreadable catalog.</summary>
+    internal static async Task<(ImageCatalogFile? Catalog, bool Legacy)> ReadNameAsync(
+        IContainerRuntime runtime, string engineName, string name, CancellationToken cancellationToken)
+    {
         var catalogPath = Quoting.Shell(ImageCatalogFile.Path(name));
         var manifestPath = Quoting.Shell(ImagePaths.Manifest(name));
         var output = await EngineShell.RunAsync(runtime, engineName,
@@ -333,9 +341,9 @@ public sealed class ImageCatalog
             .FirstOrDefault(l => l.StartsWith("SQLBRANCH_CATALOGFILE=", StringComparison.Ordinal))?["SQLBRANCH_CATALOGFILE=".Length..];
         return value switch
         {
-            null or "none" => false,
-            "legacy" => true,
-            _ => (TryParseCatalog(value) ?? throw InvalidCatalog(name)).Current is not null,
+            null or "none" => (null, false),
+            "legacy" => (null, true),
+            _ => (TryParseCatalog(value) ?? throw InvalidCatalog(name), false),
         };
     }
 

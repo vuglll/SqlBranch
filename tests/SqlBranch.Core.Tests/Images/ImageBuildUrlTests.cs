@@ -33,6 +33,7 @@ public sealed partial class ImageBuildUrlTests
     private readonly List<string> _timeline = [];
 
     private readonly Dictionary<string, string> _manifests = [];
+    private Format2Pool.ImageFiles? _versionFiles;
     private int _fileQueries;
     private int _freeChecks;
     private Func<string, Exception?>? _failSql;
@@ -105,6 +106,11 @@ public sealed partial class ImageBuildUrlTests
 
     private ContainerResult Pool(string script)
     {
+        if (_versionFiles?.Apply(script) is { } versionResult)
+        {
+            return versionResult;
+        }
+
         var host = _world.Host;
         if (script.Contains("SQLBRANCH_FREE=", StringComparison.Ordinal))
         {
@@ -242,6 +248,30 @@ public sealed partial class ImageBuildUrlTests
     }
 
     private int IndexOf(string marker, int from = 0) => _timeline.FindIndex(from, l => l.Contains(marker, StringComparison.Ordinal));
+
+    [Theory]
+    [InlineData(BlobUrl)]
+    [InlineData(S3Url)]
+    public void A_url_replacement_drops_its_credential_before_publication(string url)
+    {
+        Format2Pool.Apply(_world);
+        _versionFiles = new Format2Pool.ImageFiles();
+        var first = Format2Pool.VersionId("shop");
+        _versionFiles.AddVersion(ArchiveCrafter.Manifest("shop"), first);
+
+        var run = BuildCli(url, "--replace");
+
+        Assert.True(run.Exit == 0, run.Out + run.Err);
+        var next = run.Json.GetProperty("image").GetProperty("version").GetString();
+        var catalog = ImageCatalogFile.TryParse(_versionFiles.Text[ImageCatalogFile.Path("shop")])!;
+        Assert.Equal(next, catalog.Current);
+        Assert.Equal([first, next], catalog.Versions.Select(v => v.Id));
+        var credential = IndexOf("DROP CREDENTIAL");
+        Assert.True(credential >= 0);
+        Assert.True(credential < IndexOf("mv -T "));
+        Assert.Empty(_world.Connector.Credentials);
+        Assert.Empty(_world.Runtime.Copies);
+    }
 
     private int Count(string marker) => _timeline.Count(l => l.Contains(marker, StringComparison.Ordinal));
 

@@ -692,7 +692,8 @@ internal static partial class ImageCommands
             Console.CancelKeyPress += OnCancel;
             try
             {
-                var built = new ImageBuilder(services.Runtime, services.Connector, redactor, services.EngineName, services.Clock) { Progress = progress }
+                var built = new ImageBuilder(services.Runtime, services.Connector, redactor, services.EngineName, services.Clock)
+                    { Progress = progress, PublishWait = context.Settings.PublishWait }
                     .BuildAsync(context.Pool, context.Settings.Port, urlRequest, replace, cancel.Token).GetAwaiter().GetResult();
                 return Describe(built);
             }
@@ -710,6 +711,7 @@ internal static partial class ImageCommands
         var request = new ImageBuildRequest(name, path, bytes, fromBak is null ? null : ImagePaths.ImportPathOf(path, context.Pool.Location), backupSet, keepRecoveryModel)
         { SourceScripts = scripts, PostScripts = post, ScriptTimeout = limit };
         var result = new ImageBuilder(services.Runtime, services.Connector, redactor, services.EngineName, services.Clock)
+            { Progress = progress, PublishWait = context.Settings.PublishWait }
             .BuildAsync(context.Pool, context.Settings.Port, request, replace, CancellationToken.None).GetAwaiter().GetResult();
         return Describe(result);
     }

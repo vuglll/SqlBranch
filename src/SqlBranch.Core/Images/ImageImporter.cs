@@ -305,12 +305,11 @@ public sealed class ImageImporter
         await StepDoneAsync("verify", cancellationToken).ConfigureAwait(false);
 
         // 7. The seal of a build, then the manifest last: an image exists once it has one.
-        state.Sealer = new ImageSealer(_runtime, _engineName, state.Target);
+        state.Sealer = new ImageSealer(_runtime, _engineName, ImagePaths.Image(state.Target));
         await state.Sealer.SealAsync([.. source.Files.Select(f => new SealFile($"{state.BuildDirectory}/data/{f.FileName}", f.FileName))], cancellationToken).ConfigureAwait(false);
         await StepDoneAsync("seal", cancellationToken).ConfigureAwait(false);
 
-        state.Manifest = source with { Name = state.Target };
-        await state.Sealer.WriteManifestAsync(state.Manifest, cancellationToken).ConfigureAwait(false);
+        state.Manifest = await WriteTargetManifestAsync(state.Sealer, source, state.Target, cancellationToken).ConfigureAwait(false);
         await StepDoneAsync("manifest", cancellationToken).ConfigureAwait(false);
 
         // On a finished format-2 pool the first version is published through the catalog, after the seal (design D3, D4). The format is
@@ -320,6 +319,14 @@ public sealed class ImageImporter
             state.Version = await ImageVersions.PublishAsync(_runtime, _engineName, state.Target, _time, cancellationToken).ConfigureAwait(false);
             await StepDoneAsync("catalog", cancellationToken).ConfigureAwait(false);
         }
+    }
+
+    internal static async Task<ImageManifest> WriteTargetManifestAsync(
+        ImageSealer sealer, ImageManifest source, string target, CancellationToken cancellationToken)
+    {
+        var manifest = source with { Name = target };
+        await sealer.WriteManifestAsync(manifest, cancellationToken).ConfigureAwait(false);
+        return manifest;
     }
 
     private async Task StepDoneAsync(string step, CancellationToken cancellationToken)

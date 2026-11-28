@@ -20,6 +20,26 @@ namespace SqlBranch.Core.Tests.Images;
 /// </summary>
 public sealed partial class ImageImportTests : IDisposable
 {
+    [Fact]
+    public async Task The_staged_import_manifest_keeps_its_as_name_after_publication()
+    {
+        const string target = "shop2";
+        var files = new Format2Pool.ImageFiles();
+        files.AddVersion(_manifest with { Name = target }, Format2Pool.VersionId(target));
+        _world.Runtime.ExecHandler = (_, command) => files.Apply(command[2]) ?? FakeContainerRuntime.Ok();
+        var sealedDirectory = ImagePaths.Build(Id) + "/sealed";
+        var sealer = new ImageSealer(_world.Runtime, ContainerLabels.EngineName, sealedDirectory);
+
+        await sealer.SealAsync([.. _manifest.Files.Select(f => new SealFile($"{ImagePaths.Build(Id)}/data/{f.FileName}", f.FileName))], CancellationToken.None);
+        await ImageImporter.WriteTargetManifestAsync(sealer, _manifest, target, CancellationToken.None);
+        var id = await ImageVersions.PublishReplacementAsync(_world.Runtime, ContainerLabels.EngineName, target, sealedDirectory,
+            TimeProvider.System, CancellationToken.None);
+
+        var moved = ImageManifest.FromJson(files.Text[$"{ImagePaths.Image(target)}/versions/{id}/manifest.json"]);
+        Assert.Equal(target, moved.Name);
+        Assert.Equal(_manifest.BuiltAt, moved.BuiltAt);
+    }
+
     private const long Gib = 1L << 30;
     private const string Id = "abc123def456";
 
