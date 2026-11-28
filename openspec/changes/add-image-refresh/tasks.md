@@ -43,8 +43,8 @@ Gate B integration classes: `ReplaceBuildIntegrationTests`.
 
 ## 5. Versions list and the behind marker
 
-- [ ] 5.1 Add `image list --versions` (D11), text and JSON, reading a snapshot without locks or adoption; keep ordinary list per name. Verify: snapshot tests on helper-written pools for "Two versions of shop", "Images without a readable version list", "List the first version in JSON" and "Ordinary list after a refresh"; a test that the listing issues no lock request and no write. Add the JSON example to `docs/cli-output.md`.
-- [ ] 5.2 Add `outdated` to `branch list` (D11). Verify: unit tests for pinned current, pinned older, removed, unknown, removed-before-upgrade, legacy and format-1 rows, and "Branch created before an upgrade, after the first refresh", "Behind marker for a removed base" and "Behind marker on a format-1 pool". Update `docs/branches.md` with list output from both sides of a refresh and `docs/cli-output.md`.
+- [x] 5.1 Add `image list --versions` (D11), text and JSON, reading a snapshot without locks or adoption; keep ordinary list per name. Verify: snapshot tests on helper-written pools for "Two versions of shop", "Images without a readable version list", "List the first version in JSON" and "Ordinary list after a refresh"; a test that the listing issues no lock request and no write. Add the JSON example to `docs/cli-output.md`.
+- [x] 5.2 Add `outdated` to `branch list` (D11). Verify: unit tests for pinned current, pinned older, removed, unknown, removed-before-upgrade, legacy and format-1 rows, and "Branch created before an upgrade, after the first refresh", "Behind marker for a removed base" and "Behind marker on a format-1 pool". Update `docs/branches.md` with list output from both sides of a refresh and `docs/cli-output.md`.
 
 Gate B integration classes: none new; rerun `ReplaceBuildIntegrationTests` (it asserts `--versions` after publication).
 
