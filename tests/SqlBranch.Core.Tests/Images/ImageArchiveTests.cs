@@ -10,7 +10,12 @@ using ZstdSharp;
 
 namespace SqlBranch.Core.Tests.Images;
 
+// The large-entry test measures process-wide allocations across asynchronous I/O.
+[CollectionDefinition(nameof(ImageArchiveAllocation), DisableParallelization = true)]
+public sealed class ImageArchiveAllocation;
+
 /// <summary>The archive writer and reader of design D2.</summary>
+[Collection(nameof(ImageArchiveAllocation))]
 public sealed class ImageArchiveTests
 {
     private static ImageManifest Manifest(params ImageFile[] files) => new(
