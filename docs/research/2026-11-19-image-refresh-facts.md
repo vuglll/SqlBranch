@@ -1,4 +1,4 @@
-# Image refresh fact checks, 2026-11-19 (re-checked 2026-11-24 and 2026-11-28)
+# Image refresh fact checks, 2026-11-19 (re-checked 2026-11-24 and 2026-11-28; spikes run 2026-11-28)
 
 On 2026-11-19 no network or Docker was available and no external source was
 checked. On 2026-11-24 the code facts (now in the pool-format note linked below) were
@@ -23,15 +23,15 @@ the change is approved. `add-image-refresh` now depends on
   needs "F2 archived and F4 version publication available". F2 is archived, so
   the open prerequisite is F4 itself.
 
-## Platform questions (not verified yet)
+## Platform questions (status after the 2026-11-28 spikes)
 
 | Platform question | Status | Settled by |
 |---|---|---|
-| What peak space do staged and URL restores, script growth, sealing and retained versions consume on thin XFS and copy pools? Does each out-of-space path preserve the old image? | not verified | Spike 1.1, free-byte samples per phase and actual exhaustion results |
-| Can an attached branch keep reading and committing during restore, masking and publication, and how much do latency and throughput change? | not verified | Spike 1.2, baseline versus refresh with the same workload |
-| Does SQL Server queue a new shared application-lock request behind a waiting exclusive one, and does a publisher that polls with `@LockTimeout = 0` ever delay a new create? | not verified (the `sp_getapplock` documentation on learn.microsoft.com was not reachable from the review session on 2026-11-24) | Spike 1.2, three-session lock test |
-| Do same-pool rename, durable writes and engine-session locks yield a single complete catalog after process kill or engine restart on directory and loop-backed pools? Do surviving thin and copied branches retain their rows after unlink? | not verified | Spike 1.3, crash-point and branch-integrity matrix (the credentials-file rename moved to task 1.1 of `add-pool-format-upgrade`) |
-| Do cron, a scheduled CI job, launchd and Windows Task Scheduler invoke the job under the intended account, working directory and secret environment, propagate failure and keep secrets out of logs and arguments? | not verified | Spike 1.4. Cron and scheduled CI run on Linux. launchd and Task Scheduler examples may ship marked "not verified" (maintainer decision, 2026-11-24) |
+| What peak space do staged and URL restores, script growth, sealing and retained versions consume on thin XFS and copy pools? Does each out-of-space path preserve the old image? | measured on thin and copy; see Spike 1.1 (outer-disk exhaustion exits `operation_failed`, not `pool_full`) | Spike 1.1, free-byte samples per phase and actual exhaustion results |
+| Can an attached branch keep reading and committing during restore, masking and publication, and how much do latency and throughput change? | measured on thin: no lost writes or dropped sessions; commit p95 during restore is about 9 times the baseline (see Spike 1.2) | Spike 1.2, baseline versus refresh with the same workload |
+| Does SQL Server queue a new shared application-lock request behind a waiting exclusive one, and does a publisher that polls with `@LockTimeout = 0` ever delay a new create? | verified: a waiting exclusive request queues a new shared request; a `@LockTimeout = 0` poller does not (Spike 1.2) | Spike 1.2, three-session lock test |
+| Do same-pool rename, durable writes and engine-session locks yield a single complete catalog after process kill or engine restart on directory and loop-backed pools? Do surviving thin and copied branches retain their rows after unlink? | verified for writer kill plus container restart on directory (copy) and loop-xfs (thin) pools, not for power loss (Spike 1.3) | Spike 1.3, crash-point and branch-integrity matrix (the credentials-file rename moved to task 1.1 of `add-pool-format-upgrade`) |
+| Do cron, a scheduled CI job, launchd and Windows Task Scheduler invoke the job under the intended account, working directory and secret environment, propagate failure and keep secrets out of logs and arguments? | launchd verified; cron, scheduled CI and Task Scheduler not verified (Spike 1.4) | Spike 1.4. Cron and scheduled CI run on Linux. launchd and Task Scheduler examples may ship marked "not verified" (maintainer decision, 2026-11-24) |
 
 ## Moved on 2026-11-24
 
@@ -71,3 +71,304 @@ main specs, `src/SqlBranch.Core`, and the
   seals first versions at the top of the image directory (`ImageSealer.cs`,
   catalog `dir` "."), so they probably do (inferred). Settled by task 9.2 of
   `add-image-refresh`.
+
+## Platform spikes, task group 1 (run 2026-11-28)
+
+**Read this first.** Two results need the maintainer:
+
+1. Design question 1: **commit p95 during restore was about 9 times the
+   baseline** (20.7 ms against 2.3 ms; six runs gave 15.7 to 23.4 ms), and read
+   p95 about 2.3 times (1.4 ms against 0.6 ms). Throughput fell by about a
+   quarter (177 against 240 commits per second). Masking itself did not
+   disturb the branch (p95 2.4 ms).
+2. Prune's exclusive hold with 1,000 branch records was **19.9 s** under
+   workload (19.1 s idle) when the records are read the way `ImageCatalog`
+   reads them (one `base64` process per record). That is 0.1 s short of the
+   "within 10 s of 30 s" line of task 1.2, so D6 was not revised, but there is
+   no margin. The cost is the per-record process under x86-64 emulation on this
+   Mac; reading all records with one `tail` or one `tar` process took 0.08 to
+   0.17 s. Do not pick the per-record loop for prune.
+
+Other deviations: outer-disk exhaustion exits 1 `operation_failed`, not
+`pool_full` (Spike 1.1); cron, scheduled CI, Linux cron and Task Scheduler are
+not verified (Spike 1.4).
+
+### Environment
+
+- Maintainer's Mac, macOS (Darwin 25.6.0), Docker Desktop 29.9.3 with an
+  aarch64 Linux VM (10 CPUs, 7.7 GiB). **Not a Linux machine.** SQL Server
+  `mcr.microsoft.com/mssql/server:2022-latest` (16.0.4325.4 Developer) runs
+  under x86-64 emulation, so absolute times are not those of a Linux host.
+  Work containers `ubuntu:24.04` (`SQLBRANCH_IT_IMAGE`).
+- Build of this branch (`feat/add-image-refresh`, version 0.2.2), pool format 2
+  by `SQLBRANCH_IT_POOL_FORMAT=2` (`pool upgrade --yes` after each `init`).
+- Thin pool: managed loop-xfs file of 4 GB in the VM (clone mode `thin`).
+  Copy pool: `SQLBRANCH_IT_POOL_BACKEND=plain`, a folder of the Mac's disk
+  (clone mode `copy`); because that folder shares the Mac's disk, exhaustion
+  on copy mode used a bounded ext4 file of 1,500 MiB instead (below). Free
+  bytes of the plain pool are the Mac's and move with other activity; its
+  prune and branch-removal rows are not reliable.
+- Probe code, all tagged `Category=Integration`, run only with `SQLBRANCH_IT=1`:
+  `tests/SqlBranch.IntegrationTests/ImageRefreshSpace11IntegrationTests.cs`,
+  `ImageRefreshExhaust11IntegrationTests.cs`,
+  `ImageRefreshWorkload12IntegrationTests.cs`,
+  `ImageRefreshCrash13IntegrationTests.cs`, helper `ImageRefreshSpikeKit.cs`;
+  scheduler scripts in `spike/refresh-1-4/`. Command shape:
+  `SQLBRANCH_IT=1 SQLBRANCH_IT_IMAGE=ubuntu:24.04 SQLBRANCH_IT_POOL_FORMAT=2 [SQLBRANCH_IT_POOL_BACKEND=plain] SQLBRANCH_SPIKE_LOG=<file> dotnet test tests/SqlBranch.IntegrationTests --filter "FullyQualifiedName~ImageRefreshSpace11" --logger 'console;verbosity=detailed'`
+  (and `~ImageRefreshExhaust11`, `~ImageRefreshWorkload12`, `~ImageRefreshCrash13`).
+- `--replace`, `image prune` and the catalog lock do not exist yet, so the
+  publication steps (version-folder `mv`, catalog temp file and rename, prune
+  unlink) are shell commands run with `docker exec` in the test engine on a
+  pool upgraded with this build's `pool upgrade --yes`. Builds, branches,
+  `image list` and `status` are the real commands. The simulated publication
+  rewrites the moved manifest's `name` to the target name, as a real
+  replacement's seal would; without that, 0.2.2 `image list` does not list the
+  image (a moved manifest still named `n-local`).
+- Source for the lock behavior:
+  <https://learn.microsoft.com/en-us/sql/relational-databases/system-stored-procedures/sp-getapplock-transact-sql>
+  (checked 2026-11-28). It documents return codes 0, 1 and -1, that `0` as
+  `@LockTimeout` returns -1 at once, and that session locks are released when
+  the session logs out. It says nothing about queueing order; Spike 1.2
+  measures that.
+
+### Spike 1.1: free bytes per phase and exhaustion
+
+A retained version `shop` (the 8 MiB-of-data Shop backup, whose files are 200
+MiB logically) with one branch `b1`; the new content is a 1.9 MiB (compressed)
+backup of a database whose data file restores to 200 MiB, taken from a local
+file and from an Azurite Blob URL, and the Shop backup with a post-script that
+inserts 20,000 rows of 7,000 bytes (about 160 MiB). Free bytes sampled every
+0.4 s from `df` in the engine while the real `image build` ran.
+
+Free bytes on entry to each sampled state of the thin pool (final run; the
+state is what `/pool/build/<id>/` held), as a drop from the free bytes before
+the build:
+
+| State of the build folder | Local backup (3504.2 MiB free before) | Blob URL (3303.7 before) | Shop backup plus growing script (3102.2 before) |
+|---|---|---|---|
+| none yet | 0 | 0 | 0 |
+| 64 MiB `.reserve`, then staged `backup.bak` (1.9 MiB) or `credential.json` | -65.8 | -65.0 | -67.2 |
+| restored `Med.mdf`/`Med_log.ldf` (or `Shop.*`) | **-465.9** (lowest) | **-465.0** | -211.1, **-467.1 at the lowest** once the script has grown the database |
+| sealing: log rebuilt, files moved into the image | -266.3 | -265.5 | -267.7 |
+| after the build folder is removed (net use) | **-200.5** | **-201.5** | **-200.5** |
+| elapsed (3 to 5 runs) | 3.4 to 3.8 s | 3.8 to 4.4 s | 2.6 to 4.3 s |
+
+On the copy pool (the Mac's disk) the same builds peaked at 467.6, 465.7 and
+468.1 MiB, and the net use after the build was 467.6 and 465.7 MiB (the third
+run's net figure is dominated by other activity of the Mac's disk and is not
+usable): in copy mode the image kept the whole restored size where thin kept
+200.5 MiB. Treat the copy-pool rows as indicative because that folder is the
+Mac's own disk through a bind mount.
+
+Peak use on thin is about 2.3 times the net size of the image (restored data
+and log files, the reserve and the staged copy exist together before the log is
+rebuilt and the build folder goes). The restore check asks for **400 MiB** for a 200 MiB data file
+(the message below), which covers the peak.
+
+Publication, simulated: moving the sealed folder into `versions/<id>/` and
+renaming the catalog took 0.2 s and **changed free bytes by 0.0 MiB** on both
+pools (same-pool rename). `image list` then showed `shop` once with the new
+version, and `status` had no mismatch.
+
+Prune of the first version, simulated (catalog rewritten without `dir` ".",
+data files and manifest unlinked), with branch `b1` still attached:
+
+| Pool | Free before | Free after | Freed | After `branch rm b1` |
+|---|---|---|---|---|
+| thin | 2901.7 MiB | 2907.0 MiB | **5.3 MiB** (blocks shared with `b1`) | +3.4 MiB more |
+| copy (Mac disk, unreliable) | 142,179.6 | 142,179.7 | 0.1 | -0.2 |
+
+`b1` kept reading 100 rows after its image version was deleted. The first
+version is mostly empty, so the byte counts are small; the point is that on a
+thin pool deleting a version frees only the blocks no branch shares.
+
+Exhaustion, with `fallocate` of a reservation file leaving the stated free
+space, then the real `image build` (the replacement's rules of D12 are the
+build's own rules). Each run: exit 1, no build folder left, **old version
+checksums unchanged, branch reads succeed**, `status` exit 0.
+
+| Case | Pool | Free left | Result |
+|---|---|---|---|
+| before staging (less than the backup) | thin, loop-xfs 4 GB | 1 MiB | `pool_full`: "too full for the staged copy of Med.bak: it needs 1.88 MiB and 1 MiB is available" |
+| before staging | thin | 20 MiB | `pool_full`: "restored database files: it needs 400 MiB and 18.14 MiB is available" |
+| before restore, local backup | thin | 60 MiB | `pool_full`: "needs 400 MiB and 58.12 MiB is available" |
+| before restore, Blob URL | thin | 60 MiB | `pool_full`: "needs 400 MiB and 60 MiB is available" |
+| during growth (post-script) | thin | 90 MiB | exit 1 `script_failed`: SQL Server "could not allocate space for object 'dbo.Grow' ... filegroup is full" (code is not `pool_full`) |
+| the four cases above | copy, ext4 file of 1,500 MiB under a plain pool (`ImageRefreshExhaust11IntegrationTests`) | 1, 20, 60, 90 MiB | the same codes and the same message shapes; checksums and branch rows unchanged |
+| outer disk full, once | thin, pool file of 800 MiB on a 1,200 MiB ext4 file mounted in the VM, 60 MiB left under it | real space ran out during the restore | exit 1 **`operation_failed`**: "The restore failed: Write on ... failed: 31(A device attached to the system is not functioning.)". The VM kernel logged `XFS (loop1): Failing async write on buffer ... Retrying async write`; the pool stayed writable; after the space came back, old checksums were unchanged, `b2` read 100 rows and `status` exited 0 |
+
+So the pre-checks name measured free and required bytes (D12), a growing
+post-script fails as `script_failed` with SQL Server's text, and a full outer
+disk is **not** classified as `pool_full` (the pool still shows free bytes);
+the old version and branches survived in every case. A copy-mode URL case was
+not run on the bounded pool (it needs the Blob fixture, which is on the thin
+world); it passes through the same restore-space check as the local case
+(shown above on thin).
+
+Cleanup: every test world and the outer ext4 image were removed; `docker ps -a`,
+`docker volume ls` and `/var/lib/sqlbranch` in the VM were empty afterwards.
+
+### Spike 1.2: workload, lock fairness and prune hold (thin pool)
+
+Workload: two sessions on branch `b1` (Shop clone), a closed loop of one
+autocommit insert and one point read, 5 ms apart, over four phases of one
+test run. Latencies are client-measured.
+
+| Window | Length | Commits/s | Commit p50 / p95 | Read p50 / p95 |
+|---|---|---|---|---|
+| baseline, alone | 40 s | 240.1 | 1.6 / **2.3 ms** | 0.5 / 0.6 ms |
+| during 3 builds of a 700 MiB-data-file backup (stage, restore, seal, `image rm`; builds of 5.7, 4.8, 4.7 s) | 18.2 s | 176.9 | 2.2 / **20.7 ms** (max 157 ms) | 0.6 / 1.4 ms |
+| during masking, the post-script held in `WAITFOR` (build 49.4 s, restore done) | 29 s | 237.5 | 1.6 / 2.4 ms | 0.5 / 0.6 ms |
+
+Across the six runs of the restore window the commit p95 was 15.7, 17.3, 18.6,
+20.7, 20.8 and 23.4 ms and the baseline 2.0 to 2.3 ms: **p95 above twice the
+baseline, as reported at the top.** Reads stay under 2 ms. The barrier is a
+post-script `WAITFOR DELAY '00:00:45'`, because the restricted script login may
+not create databases, and the test detects it in `sys.dm_exec_requests`. An
+independent `branch create ind-1 --from shop` during the barrier took 2.0 s,
+the same as with no refresh running (1.9 to 2.0 s), and the branch read 100
+rows. The builds in this spike are builds of other names, so a lock on `shop`
+itself was not exercised (the catalog lock does not exist yet).
+
+Integrity: 63,494 acknowledged commits, **0 lost**, **0 session errors**
+(re-counted per writer from `dbo.Spike`).
+
+Lock test, on `sqlbranch:catalog:shop` in `master`, session-owned:
+
+- (a) a session holds `Shared`; a second session issues `Exclusive` with
+  `@LockTimeout = -1` (seen as one `WAIT` row in `sys.dm_tran_locks`); a third
+  requests `Shared` with a 3,000 ms timeout, five times: **return -1 after
+  3,004 to 3,016 ms every time**. So a waiting exclusive request **does queue
+  a new shared request**. When the holder released, the waiter got the lock
+  (return 1).
+- (b) the same holder; the second session instead polls `Exclusive` with
+  `@LockTimeout = 0` every 250 ms (15 polls, all -1); a third requests
+  `Shared` with `@LockTimeout = 0` twenty times at random moments: **return 0
+  (granted) every time, in 1 to 2 ms**. After the holder released, the poller
+  got the exclusive lock within the next poll (about 173 ms). No application
+  locks were left afterwards. D6's polling design holds.
+
+Prune's exclusive hold, simulated as one exec that reads every
+`/pool/branches/*/branch.json` (226 bytes each) plus one exec that rewrites
+the catalog by temp file, flush and rename, with fake records copied from a
+real one (five runs each; the hold is the sum):
+
+| Branch records | Per-record `base64` loop (ImageCatalog style), idle | Median / longest |
+|---|---|---|
+| 10 | 430 to 476 ms | 452 / 476 ms |
+| 100 | 2,100 to 2,192 ms | 2,114 / 2,192 ms |
+| 1,000 | 19,047 to 19,464 ms | 19,091 / 19,464 ms |
+| 1,000, workload running | 19,795 to 19,936 ms | 19,885 / **19,936 ms** |
+
+The 30-second retry of D6 minus 10 s is 20 s, and 19.9 s is under it by 0.1 s.
+The per-record process spawn costs about 19 ms under emulation. Reading the
+same 1,000 records with one process: `tail -n +1 */branch.json` 78 to 118 ms,
+`tar cf - | base64` 87 to 97 ms (thin); 100 records took 70 to 86 ms; on the
+copy pool the figures were 150 to 178 ms for 1,000 records. Task 6 or 7 should
+read records with a single process.
+
+### Spike 1.3: crash matrix (kill the writer and restart the engine)
+
+Method and limits. The writer is a shell script in the engine that kills
+itself with SIGKILL at a numbered step (the product's publication and prune do
+not exist yet); at the same time a test connection holds the exclusive
+`sqlbranch:image:shop` session lock as the writer would. After the kill the
+test ends that session with `KILL <spid>` (the engine's view of a client that
+died; a real `kill -9` of a client process was timed by F4a at 30 to 102 ms and
+is not repeated), then runs `docker restart -t 30` on the engine and waits for
+a login. **This is a process kill and a container restart. It is not power
+loss and the XFS or ext4 file system was not remounted.** The "next writer
+cleans" and "next prune finishes" rules are applied by the test as shell
+commands: the next replacement removes folders under `versions/` that the
+catalog does not list, `catalog.json.new` and its own build folder; the next
+prune removes the data files, `data/` and `manifest.json` of an unlisted first
+version. Neither rule is product code yet. Each point was run on the thin
+loop-xfs pool and on the plain directory pool (copy); the results were
+identical except for the rows noted. Setup: `shop` (first version at `.`),
+a sealed copy to publish, branch `bt` (clone of the pool) and `bc`
+(`--copy`).
+
+- Dead client's lock free: 26 to 56 ms after its session ended, at all 23
+  points on both pools (zero application locks remained).
+- Engine restart to the first login: 34.4 to 36.5 s (emulated engine).
+- At every point: exactly one complete current version (checksums of the
+  manifest and data files match the expected set), `image list` exit 0, and
+  both branches online and reading 100 rows.
+
+Publication (`V1` is the existing first version, `V2` the new one at
+`versions/<id>/`):
+
+| Kill point (step number) | Current after restart | Leftovers a probe sees |
+|---|---|---|
+| 1 before the folder move | V1 | build folder `bx` |
+| 2 after the move, before its flush | V1 | unlisted `versions/V2`, `bx` |
+| 3 after the folder flush, before the catalog temp file | V1 | unlisted `versions/V2`, `bx` |
+| 4 catalog temp file written, not flushed | V1 | + `catalog.json.new`, unlisted `versions/V2`, `bx` |
+| 5 temp file flushed, before the rename | V1 | same as 4 |
+| 6 after the catalog rename, before the directory flush | **V2** | `bx` |
+| 7 after the directory flush, before build cleanup | V2 | `bx` |
+| 8 control: after cleanup | V2 | none |
+
+The existing `status` lists the leftover build folder (`kind` `build_folder`,
+exit 1) at points 1 to 7; it knows nothing of unlisted version folders or
+`catalog.json.new` (task 4.4 adds those kinds). After the simulated next
+writer's cleanup every row ended with the one complete current version and no
+unlisted folder, no temporary file and no build folder. The catalog rename
+was atomic at every point: there was never a torn or empty catalog.
+
+Prune of the first version (`dir` "."), current is V2 at `versions/<id>/`:
+
+| Kill point | Catalog after restart | What is left at the top of the image folder |
+|---|---|---|
+| 1 before the rewrite | V1 and V2 listed | nothing new |
+| 2 temp catalog written | V1, V2 | `catalog.json.new` |
+| 3 temp catalog flushed, before rename | V1, V2 | `catalog.json.new` |
+| 4 after the rename, before any unlink | V2 only | `manifest.json`, `data/` with 2 files: a first-version leftover |
+| 5 after the first data file removed | V2 only | `manifest.json`, `data/` with 1 file |
+| 6 data files and `data/` removed | V2 only | `manifest.json` |
+| 7 and 8 complete | V2 only | nothing |
+
+A probe tells these apart: a top-level `manifest.json` in a directory whose
+catalog has no `.` entry. The simulated next prune finished each of 4 to 6 and
+left V2 complete; a simulated replacement leaves them alone (no rule of its
+touches the top level). Prune of a nested version: killed before or at the
+catalog rewrite the catalog still lists it (a temp file in one case); killed
+after the rename and during the unlink the folder `versions/<id>/` is
+unlisted with its files partly gone, and the next writer's rule removes it;
+killed at the end nothing is left. Branches `bt` and `bc` read their 100 rows
+after each of these kills and after the whole first version was deleted
+(thin clones keep their blocks, copies are independent).
+
+The thin run finished its last check (both branches read 100 rows and `bt` took a write after the whole first version was deleted). On the copy pool the 23 points all ran and passed; the test's closing write used a column that the Shop table does not have, so it stopped there, and it was fixed and rerun on thin only. The deletion-then-read of the branches on copy was covered by the prune points before it (kill 8, a full prune followed by a restart, read both branches).
+
+Not verified here: power loss and write ordering across a host crash
+(file-system flush semantics were not tested), a dead network connection to the
+engine, and behavior of the product's own publication code.
+
+### Spike 1.4: schedulers
+
+A stub nightly job (`spike/refresh-1-4/stub-job.sh`) stands in for
+`sqlbranch image build shop --replace --from-bak <url> --post-script mask.sql`.
+Modes: `ok` and `fail` call a stub `sqlbranch` (success; a masking failure
+printing `script_failed`, exit 1); `real` calls the 0.2.2 tool installed with
+`dotnet tool install` from this branch's package, with an invalid image name
+(exit 2 before any Docker call). A sentinel `SENTINEL-<random>` is the Azure
+SAS token in the environment. The job logs user, working directory, `PATH`,
+tool and `dotnet` discovery, the length (never the value) of the secret, and
+its own `ps` argument line.
+
+| Scheduler | Result |
+|---|---|
+| launchd (user LaunchAgent, `run-launchd.sh`) | verified 2026-11-28. Runs as the user (uid 501). **Working directory** is the plist's `WorkingDirectory`. **Tool discovery**: the default `PATH` is `/usr/bin:/bin`, so `sqlbranch` and `dotnet` are not found (job exit 127); with `PATH` in `EnvironmentVariables` the stub (exit 0), the failing stub (exit 1) and the real tool (`0.2.2`; exit 2 for the invalid name; `dotnet` found at `/usr/local/share/dotnet`) ran. **Exit propagation**: launchd's `last exit code` was 127, 0, 1, 2. **Secret injection**: via `EnvironmentVariables` the job saw the secret (length 25) in its environment. **No secret in argv or logs**: the sentinel is in no job log and no launchd stdout or stderr file; the job's `ps` line and the stub's argv hold only the state folder and mode. But the sentinel is in clear text in the plist and in `launchctl print` of the job: a launchd example must say so (or source a mode-600 file inside the job instead, as the cron half of the script does). |
+| cron on this Mac | **not verified**. `crontab -` (and `crontab -e` with an editor command) hung without installing anything and the user crontab stayed empty (`crontab -l`: no crontab); `com.vix.cron` was not running. The setuid helper most likely waits for a macOS privacy prompt that needs the maintainer to answer. `run-cron.sh` is written but has not run to completion. |
+| cron on Linux | not verified on Linux (no Linux machine in this run) |
+| scheduled CI job (GitHub Actions `schedule`) | not verified (needs a push) |
+| Windows Task Scheduler | not verified (no machine) |
+
+Per task 1.4's wording, launchd and Task Scheduler examples ship with the
+"not verified" mark where they were not run; here launchd was run, the rest were
+not, so task 9.1's examples for cron, scheduled CI and Task Scheduler ship
+marked "not verified". The launchd result also shows what a cron example must
+set explicitly: `PATH` (cron's default is just as small), the working
+directory, and a secret source that is not the crontab line or the job's
+argument list.
