@@ -152,7 +152,8 @@ internal sealed class CliApp
                 return _renderer.Render(refusal, DetectFormat(args), quiet: false, _clock.ElapsedMilliseconds, stdout, stderr);
             }
 
-            var problems = parse.Errors.Select(e => e.Message).Where(m => !m.StartsWith(UnrecognizedPrefix, StringComparison.Ordinal))
+            var problems = BooleanFlagValues(args)
+                .Concat(parse.Errors.Select(e => e.Message).Where(m => !m.StartsWith(UnrecognizedPrefix, StringComparison.Ordinal)))
                 .Concat(DescribeUnmatched(args, parse.UnmatchedTokens))
                 .Distinct(StringComparer.Ordinal);
             var message = string.Join(" ", problems) + " Run 'sqlbranch --help' for usage.";
@@ -176,6 +177,41 @@ internal sealed class CliApp
             EnableDefaultExceptionHandler = false,
         });
     }
+
+    /// <summary>Reject values and repetitions that System.CommandLine accepts for boolean options.</summary>
+    internal static bool CheckBooleanFlag(ParseResult parse, string flag)
+    {
+        var count = 0;
+        for (var i = 0; i < parse.Tokens.Count; i++)
+        {
+            if (parse.Tokens[i].Type != TokenType.Option || parse.Tokens[i].Value != flag)
+            {
+                continue;
+            }
+
+            count++;
+            if (i + 1 < parse.Tokens.Count && parse.Tokens[i + 1].Type == TokenType.Argument)
+            {
+                throw new SqlBranchException(ErrorCodes.UsageError, $"{flag} takes no value.");
+            }
+        }
+
+        if (count > 1)
+        {
+            throw new SqlBranchException(ErrorCodes.UsageError, $"{flag} was given more than once: write it once.");
+        }
+        return count == 1;
+    }
+
+    internal static void RefreshNotImplemented(string operation) =>
+        throw new SqlBranchException(ErrorCodes.OperationFailed, $"{operation} is not implemented yet. Nothing was changed.");
+
+    private static readonly string[] RefreshFlags = ["--replace", "--versions", "--latest"];
+
+    /// <summary>A refresh flag written as <c>--flag=value</c> is named, because the parser itself only reports the stray value.</summary>
+    private static IEnumerable<string> BooleanFlagValues(IReadOnlyList<string> args) =>
+        RefreshFlags.Where(flag => args.Any(a => a.StartsWith(flag + "=", StringComparison.Ordinal) || a.StartsWith(flag + ":", StringComparison.Ordinal)))
+            .Select(flag => $"{flag} takes no value.");
 
     private const string UnrecognizedPrefix = "Unrecognized command or argument";
 
@@ -251,7 +287,7 @@ internal sealed class CliApp
         return null;
     }
 
-    private int Execute(ParseResult parse, Func<CommandResult> handler)
+    internal int Execute(ParseResult parse, Func<CommandResult> handler)
     {
         var format = parse.GetValue(FormatOption);
         var quiet = parse.GetValue(QuietOption);

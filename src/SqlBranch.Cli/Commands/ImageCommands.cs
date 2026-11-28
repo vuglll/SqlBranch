@@ -45,6 +45,8 @@ internal static partial class ImageCommands
         build.Options.Add(timeout);
         build.Options.Add(backupSet);
         build.Options.Add(keep);
+        var replace = new Option<bool>("--replace") { Description = "Publish a replacement image version. Takes no value; BACPAC replacement is unsupported." };
+        build.Options.Add(replace);
         app.AddCommand(image, build, new CommandMetadata
         {
             Purpose = "Build a sealed image from a backup file, a backup URL (https:// Azure Blob or s3://) or SQL scripts.",
@@ -53,6 +55,7 @@ internal static partial class ImageCommands
             Destroys = "nothing",
         }, parse =>
         {
+            var replacing = CliApp.CheckBooleanFlag(parse, replace.Name);
             var services = getServices();
             var config = parse.GetValue(CliApp.ConfigOption)?.FullName;
             var imageName = parse.GetValue(name)!;
@@ -72,6 +75,11 @@ internal static partial class ImageCommands
                     throw new SqlBranchException(ErrorCodes.UsageError, "--backup-set cannot be used with --from-bacpac.");
                 }
 
+                if (replacing)
+                {
+                    throw new SqlBranchException(ErrorCodes.UsageError, "--from-bacpac cannot be used with --replace; BACPAC replacement is unsupported.");
+                }
+
                 return BuildBacpac(services, redactor, config, imageName, parse.GetValue(fromBacpac),
                     parse.GetValue(sqlPackage), post, scriptTimeout, region, parse.GetValue(keep), app.WriteProgress);
             }
@@ -81,18 +89,52 @@ internal static partial class ImageCommands
             }
 
             return Build(services, redactor, config, imageName, parse.GetValue(fromBak), parse.GetValue(backupSet), parse.GetValue(keep),
-                parse.GetValue(fromScripts), post, scriptTimeout, region, app.WriteProgress);
+                parse.GetValue(fromScripts), post, scriptTimeout, region, app.WriteProgress, replacing);
         },
             ["shop", "--from-bak", "shop.bak"]);
 
         var list = new Command("list", "List the images with their source database, size, build time and the number of branches created from each.");
+        var versions = new Option<bool>("--versions") { Description = "List every retained image version. Takes no value." };
+        list.Options.Add(versions);
         app.AddCommand(image, list, new CommandMetadata
         {
             Purpose = "List available images and their provenance.",
             WhenToUse = "Choose the baseline required by the project.",
             Example = "sqlbranch image list --format json",
             Destroys = "nothing",
-        }, parse => List(getServices(), redactor, parse.GetValue(CliApp.ConfigOption)?.FullName));
+        }, parse =>
+        {
+            if (CliApp.CheckBooleanFlag(parse, versions.Name))
+            {
+                _ = getServices().LoadSettings(parse.GetValue(CliApp.ConfigOption)?.FullName);
+                CliApp.RefreshNotImplemented("image list --versions");
+            }
+            return List(getServices(), redactor, parse.GetValue(CliApp.ConfigOption)?.FullName);
+        });
+
+        var prune = new Command("prune", "Delete older image versions that no branch uses, keeping the newest count per name.");
+        var pruneKeep = new Option<string?>("--keep") { Description = "Number of newest versions to keep per image (1 to 2147483647).", Required = true };
+        prune.Options.Add(pruneKeep);
+        // The prune guardrail and reference entries are added with the format-2 gate (task 2.3).
+        app.AddCommand(image, prune, new CommandMetadata
+        {
+            Purpose = "Delete older image versions that no branch uses, keeping the newest count per name.",
+            WhenToUse = "Free disk space after image refreshes. --keep is required and counts versions per image name.",
+            Example = "sqlbranch image prune --keep 2",
+            Destroys = "Older image versions that no branch uses.",
+        }, parse =>
+        {
+            var value = parse.GetValue(pruneKeep);
+            if (parse.Tokens.Count(t => t.Type == TokenType.Option && t.Value == pruneKeep.Name) != 1 ||
+                string.IsNullOrEmpty(value) || !value.All(char.IsAsciiDigit) ||
+                !int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var count) || count < 1)
+            {
+                throw new SqlBranchException(ErrorCodes.UsageError, "--keep requires one integer from 1 to 2147483647, using ASCII digits only.");
+            }
+            _ = getServices().LoadSettings(parse.GetValue(CliApp.ConfigOption)?.FullName);
+            CliApp.RefreshNotImplemented("image prune");
+            return CommandResult.Success("image prune");
+        }, ["--keep", "2"]);
 
         var exportName = new Argument<string>("name") { Description = "The image to export." };
         var exportTo = new Option<string?>("--to") { Description = "Where to write the archive: a file, an https:// Azure Blob URL or an s3:// URL. A file ends in .sbimg by convention." };
@@ -121,15 +163,21 @@ internal static partial class ImageCommands
         import.Arguments.Add(importSource);
         import.Options.Add(importAs);
         import.Options.Add(importRegion);
+        var importReplace = new Option<bool>("--replace") { Description = "Publish the archive as a replacement image version. Takes no value." };
+        import.Options.Add(importReplace);
         app.AddCommand(image, import, new CommandMetadata
         {
             Purpose = "Import an image archive written by 'image export' as a new, sealed image.",
             WhenToUse = "Bring an image from another machine or a nightly baseline into this pool. The archive's engine must be as new as this engine (the same major version or older). An existing image is never replaced; use --as to pick another name. A URL (https:// Azure Blob or s3://) needs its secret in SQLBRANCH_AZURE_SAS_TOKEN or SQLBRANCH_S3_ACCESS_KEY_ID and SQLBRANCH_S3_SECRET_ACCESS_KEY, never in an argument.",
             Example = "sqlbranch image import shop.sbimg --as shop2",
             Destroys = "nothing; a failed import removes only what it made.",
-        }, parse => Import(
+        }, parse =>
+        {
+            var replacing = CliApp.CheckBooleanFlag(parse, importReplace.Name);
+            return Import(
             getServices(), redactor, parse.GetValue(CliApp.ConfigOption)?.FullName,
-            parse.GetValue(importSource)!, parse.GetValue(importAs), parse.GetValue(importRegion), app.WriteProgress),
+            parse.GetValue(importSource)!, parse.GetValue(importAs), parse.GetValue(importRegion), app.WriteProgress, replacing);
+        },
             ["shop.sbimg"]);
 
         var rmName = new Argument<string>("name") { Description = "The image to remove." };
@@ -321,7 +369,7 @@ internal static partial class ImageCommands
     private const string ImportSource = "the archive source";
 
     private static CommandResult Import(CliServices services, SecretRedactor redactor, string? configFile, string source, string? asName,
-        string? s3Region, Action<string>? progress)
+        string? s3Region, Action<string>? progress, bool replace)
     {
         // Every exit-2 check runs before the archive is read and the pool is looked for, so no docker command runs on bad input.
         if (asName is not null)
@@ -357,6 +405,11 @@ internal static partial class ImageCommands
                     ? $"The archive {source} cannot be read. Check its permissions."
                     : $"The archive {source} does not exist.");
             }
+        }
+
+        if (replace)
+        {
+            CliApp.RefreshNotImplemented("image import --replace");
         }
 
         using var cancel = new CancellationTokenSource();
@@ -540,7 +593,7 @@ internal static partial class ImageCommands
     private const string SourceChoices = "Specify exactly one of --from-bak, --from-scripts and --from-bacpac.";
 
     private static CommandResult Build(CliServices services, SecretRedactor redactor, string? configFile, string name, string? fromBak, int backupSet, bool keepRecoveryModel,
-        string? fromScripts, string[] postPaths, string? timeout, string? s3Region = null, Action<string>? progress = null)
+        string? fromScripts, string[] postPaths, string? timeout, string? s3Region = null, Action<string>? progress = null, bool replace = false)
     {
         // Before the pool is looked for, so a bad name exits 2 even before init, and before any SQL runs or file is touched.
         NameRules.ValidateImage(name);
@@ -565,6 +618,21 @@ internal static partial class ImageCommands
         string Full(string path) => Path.GetFullPath(path, services.WorkingDirectory);
         var scripts = fromScripts is null ? [] : ImageScript.ReadFolder(Full(fromScripts));
         var post = postPaths.Select(p => ImageScript.Read(Full(p))).ToArray();
+        if (replace)
+        {
+            _ = services.LoadSettings(configFile);
+            if (fromBak is not null && url is null)
+            {
+                var file = services.ProbeFile(Full(fromBak));
+                if (!file.Exists || !file.Readable)
+                {
+                    throw new SqlBranchException(ErrorCodes.UsageError, file.Exists
+                        ? $"The backup file {fromBak} cannot be read. Check its permissions."
+                        : $"The backup file {fromBak} does not exist.");
+                }
+            }
+            CliApp.RefreshNotImplemented("image build --replace");
+        }
         var context = CommandContext.RequireAsync(services, redactor, configFile, CancellationToken.None).GetAwaiter().GetResult();
         if (url is not null)
         {

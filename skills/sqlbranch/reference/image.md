@@ -24,6 +24,18 @@ sqlbranch image list --format json
 
 **Destroys** nothing
 
+## sqlbranch image prune
+
+Delete older image versions that no branch uses, keeping the newest count per name.
+
+Free disk space after image refreshes. --keep is required and counts versions per image name.
+
+```sh
+sqlbranch image prune --keep 2
+```
+
+**Destroys** Older image versions that no branch uses.
+
 ## sqlbranch image export
 
 Export a sealed image as one archive file that 'image import' can add to any SqlBranch pool.

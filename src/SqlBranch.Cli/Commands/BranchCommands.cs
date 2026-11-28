@@ -78,13 +78,26 @@ internal static class BranchCommands
         var reset = new Command("reset", "Return a branch to the exact state of its image, keeping its name and connection string.");
         var resetName = new Argument<string>("name") { Description = "The branch name." };
         reset.Arguments.Add(resetName);
+        var latest = new Option<bool>("--latest") { Description = "Reset to the current image version, discarding local edits. Takes no value." };
+        reset.Options.Add(latest);
         app.AddCommand(branch, reset, new CommandMetadata
         {
             Purpose = "Restore a branch from its image.",
             WhenToUse = "Repeat a test on a clean copy of the baseline.",
             Example = "sqlbranch branch reset agent-run42",
             Destroys = "All database changes in the named branch.",
-        }, parse => Reset(getServices(), redactor, parse.GetValue(CliApp.ConfigOption)?.FullName, parse.GetValue(resetName)!), ["pr-142"]);
+        }, parse =>
+        {
+            var useLatest = CliApp.CheckBooleanFlag(parse, latest.Name);
+            var branchName = parse.GetValue(resetName)!;
+            if (useLatest)
+            {
+                NameRules.ValidateBranch(branchName);
+                _ = getServices().LoadSettings(parse.GetValue(CliApp.ConfigOption)?.FullName);
+                CliApp.RefreshNotImplemented("branch reset --latest");
+            }
+            return Reset(getServices(), redactor, parse.GetValue(CliApp.ConfigOption)?.FullName, branchName);
+        }, ["pr-142"]);
 
         var rm = new Command("rm", "Remove a branch: close its connections, drop its database and delete its files.");
         var rmName = new Argument<string>("name") { Description = "The branch name." };
