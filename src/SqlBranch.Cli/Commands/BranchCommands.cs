@@ -302,7 +302,7 @@ internal static class BranchCommands
             var rows = listing.Branches.Select(b => new[]
             {
                 b.Name,
-                b.Image is null ? "-" : b.ImageRemoved ? $"{b.ImageVersion ?? b.Image} (removed)" : b.ImageVersion ?? b.Image,
+                (b.Image is null ? "-" : b.ImageRemoved ? $"{b.ImageVersion ?? b.Image} (removed)" : b.ImageVersion ?? b.Image) + (b.Outdated == true ? " (behind)" : ""),
                 b.CloneMode,
                 b.CreatedAt is { } at ? at.UtcDateTime.ToString("yyyy-MM-dd HH:mm 'UTC'", CultureInfo.InvariantCulture) : "-",
                 b.State,
@@ -327,6 +327,7 @@ internal static class BranchCommands
                 ["image"] = b.Image,
                 ["imageVersion"] = b.ImageVersion,
                 ["imageRemoved"] = b.ImageRemoved,
+                ["outdated"] = b.Outdated,
                 ["cloneMode"] = b.CloneMode,
                 ["createdAt"] = b.CreatedAt?.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture),
                 ["state"] = b.State,

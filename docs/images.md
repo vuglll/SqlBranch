@@ -301,9 +301,13 @@ has the fields above and `branches` (the count) and `branchNames`. A pool with
 no images lists none and exits 0. A manifest that cannot be read is reported as
 a warning and that image is not listed.
 
+`--versions` (format 2 only) lists one row per retained version instead, newest first within a name, with `current`, the
+logical size and the number of branches whose recorded base it is. It reads a snapshot without locks and changes nothing.
+The JSON shape is in `docs/cli-output.md`.
+
 ## Pruning older image versions
 
-```sh
+```text
 sqlbranch image prune --keep <n>
 ```
 
@@ -914,3 +918,197 @@ cross-authority redirect, and Ctrl+C during a slow GET. Verify that the
 redirect target receives no credentials and that failed builds leave no
 publication marker or scratch. On Windows, inspect the scratch DACL and
 its inheritance on the staged file before release.
+
+## Nightly image refresh
+
+### Producer setup and job
+
+Use a dedicated build pool with a running engine and one scheduled writer per
+image name. Before the first run, upgrade an existing format-1 pool once with
+`sqlbranch pool upgrade --yes`. Run the upgrade outside the job. If two
+replacements for `shop` overlap, the second exits 1 with `image_exists`.
+`image build --replace` also works on the first night, when the image name does
+not exist yet.
+
+Put a trusted `mask.sql` beside `nightly-refresh.sh` in the job directory.
+Replace the example URLs with your backup and archive locations. Supply
+`SQLBRANCH_AZURE_SAS_TOKEN` in the job's environment with access to both
+locations. For a local scheduler, the script can load assignments from
+`storage.env` in the job directory. Give that file mode `600` on Unix or an
+ACL granting access only to the task account on Windows. Keep the file out of
+version control. Use URLs without SAS query strings and keep secrets out of
+arguments and logs. For S3 URLs, inject `SQLBRANCH_S3_ACCESS_KEY_ID` and
+`SQLBRANCH_S3_SECRET_ACCESS_KEY` using the same environment approach and adapt
+the credential check in the script. See [backup URL credentials](#building-from-a-backup-url)
+and [archive storage permissions](#cloud-storage-for-archives).
+
+Save this script as `nightly-refresh.sh`. All four schedulers run it with
+the job directory as the working directory.
+
+```bash
+#!/bin/sh
+set -eu
+if [ "${SQLBRANCH_AZURE_SAS_TOKEN:+set}" != set ]; then
+    set -a
+    . ./storage.env
+    set +a
+fi
+
+sqlbranch image build shop --replace --from-bak https://acme.blob.core.windows.net/backups/shop.bak --post-script mask.sql
+sqlbranch image export shop --to https://acme.blob.core.windows.net/images/shop.sbimg --force
+```
+
+If restore, masking or publication fails, the job exits before export.
+Export selects the version current when it starts. With one writer for
+`shop`, that is the version this job just published. If export fails, the
+previous archive stays available. The real Azure Blob and S3 release gates
+remain open until this workflow runs against real storage. [Release roadmap](roadmap.md#releases).
+
+### Schedule the job
+
+The examples run daily at 02:00. Set the working directory and executable
+paths for the scheduler account, including access to its SqlBranch engine.
+
+#### macOS launchd (scheduler verified)
+
+The user LaunchAgent spike verified the working directory, tool discovery and
+exit status. The default `PATH` was `/usr/bin:/bin`, so the job exited 127 when
+it could not find `sqlbranch`. Set `PATH` explicitly to include the directories
+for `sqlbranch`, `dotnet` and the container runtime. Secrets set in
+`EnvironmentVariables` appear in clear text in the plist and in
+`launchctl print`. This example uses `storage.env` for the secret.
+[Scheduler spike results](research/2026-11-19-image-refresh-facts.md#spike-14-schedulers).
+
+Save as `~/Library/LaunchAgents/com.sqlbranch.nightly-refresh.plist`, with
+the absolute paths adjusted for your account.
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.sqlbranch.nightly-refresh</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/sh</string>
+        <string>/Users/build/sqlbranch-nightly/nightly-refresh.sh</string>
+    </array>
+    <key>WorkingDirectory</key><string>/Users/build/sqlbranch-nightly</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/Users/build/.dotnet/tools:/usr/local/share/dotnet:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin</string>
+    </dict>
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key><integer>2</integer>
+        <key>Minute</key><integer>0</integer>
+    </dict>
+    <key>StandardOutPath</key><string>/Users/build/sqlbranch-nightly/refresh.out</string>
+    <key>StandardErrorPath</key><string>/Users/build/sqlbranch-nightly/refresh.err</string>
+</dict>
+</plist>
+```
+
+```sh
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.sqlbranch.nightly-refresh.plist"
+```
+
+#### Cron (macOS and Linux, not verified)
+
+On macOS, crontab installation stalled at a likely privacy prompt. Linux cron
+was also **not verified**. Add this to the build user's crontab with
+`crontab -e`. Adjust `/home/build` to the account's home directory (for
+example, `/Users/build` on macOS) and include the actual `dotnet` and container
+runtime directories in `PATH`. The job loads the secret from `storage.env`
+and appends output to `refresh.log`.
+
+```cron
+PATH=/home/build/.dotnet/tools:/usr/local/share/dotnet:/usr/local/bin:/usr/bin:/bin
+0 2 * * * cd /home/build/sqlbranch-nightly && /bin/sh ./nightly-refresh.sh >>refresh.log 2>&1
+```
+
+#### Scheduled CI (GitHub Actions, not verified)
+
+Save as `.github/workflows/nightly-refresh.yml`. The schedule is in UTC.
+Use a dedicated self-hosted Linux runner labelled `sqlbranch-builder`, with
+the script and `mask.sql` in the indicated directory and `sqlbranch`, `dotnet`
+and the container runtime on the runner's `PATH`. Set the repository secret
+`SQLBRANCH_AZURE_SAS_TOKEN` so the step receives it as an environment variable.
+
+```yaml
+name: Nightly image refresh
+on:
+  schedule:
+    - cron: '0 2 * * *'
+jobs:
+  refresh:
+    runs-on: [self-hosted, linux, sqlbranch-builder]
+    steps:
+      - name: Refresh shop
+        working-directory: /home/build/sqlbranch-nightly
+        env:
+          SQLBRANCH_AZURE_SAS_TOKEN: ${{ secrets.SQLBRANCH_AZURE_SAS_TOKEN }}
+        run: /bin/sh ./nightly-refresh.sh
+```
+
+#### Windows Task Scheduler (not verified)
+
+Create a daily task for 02:00 under the build account. The action below uses
+Git for Windows Bash to run the same script. Put `nightly-refresh.sh`,
+`mask.sql` and the ACL-protected `storage.env` in `C:\sqlbranch-nightly`, with
+LF line endings in the shell script and environment file. Ensure the task
+account's `PATH` includes the directories for `sqlbranch.exe`, `dotnet.exe`
+and the container runtime.
+
+| Action field | Value |
+|---|---|
+| Program/script | `C:\Program Files\Git\bin\bash.exe` |
+| Add arguments | `./nightly-refresh.sh` |
+| Start in | `C:\sqlbranch-nightly` |
+
+### Use the refreshed archive
+
+On the developer machine, use a format-2 pool and place the published archive
+in your working directory as `shop.sbimg`. Use `--replace` for the first import
+and every refresh, whether or not the name already exists. Then list the
+retained versions to see which is current.
+
+```bash
+sqlbranch image import shop.sbimg --replace
+sqlbranch image list --versions
+```
+
+New branches use the current version. Existing branches keep their data and
+stay pinned to their own version. A plain `sqlbranch branch reset dev1`
+discards edits and resets to that pinned version. To opt in to the new
+baseline, run the following when you're ready to discard local edits in `dev1`.
+
+```bash
+sqlbranch branch reset dev1 --latest
+```
+
+Choose retention separately on each pool. For example, this keeps the two
+newest versions per image name. Prune also keeps every pinned version, even
+if it falls outside that count.
+
+```bash
+sqlbranch image prune --keep 2
+```
+
+### Branch use during a refresh
+
+Attached branches keep reading and committing during restore, masking and
+publication. The build can run while branches are created or reset; how
+publication waits for them is described under [Waits](#waits).
+A copy-mode create or reset holds the shared catalog lock for the whole copy.
+If that copy takes longer than `publishWait` and still holds the lock when the
+publication wait expires, the nightly build exits 1 with `catalog_busy` and
+skips export. [Wait settings](configuration.md#settings).
+
+On one Mac running SQL Server under x86-64 emulation on a thin pool, commit
+p95 rose from 2.3 ms to 20.7 ms during restore (15.7–23.4 ms across six runs),
+read p95 rose from 0.6 ms to 1.4 ms, and throughput fell from 240 to 177 commits
+per second. During masking, commit p95 was 2.4 ms. The workload lost zero
+acknowledged commits. These measurements are specific to that test setup.
+[Workload spike results](research/2026-11-19-image-refresh-facts.md#spike-12-workload-lock-fairness-and-prune-hold-thin-pool).

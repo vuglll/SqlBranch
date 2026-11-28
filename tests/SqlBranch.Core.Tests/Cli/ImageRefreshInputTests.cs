@@ -94,10 +94,8 @@ public sealed class ImageRefreshInputTests
     }
 
     [Theory]
-    [InlineData("image list --versions")]
     [InlineData("image prune --keep 007")]
     [InlineData("image prune --keep 2147483647")]
-    [InlineData("branch reset dev1 --latest")]
     public void Valid_new_options_stop_at_the_explicit_placeholder(string args)
     {
         var pool = new UpgradeWorld();

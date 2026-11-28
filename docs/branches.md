@@ -190,7 +190,7 @@ pr-142  shop (removed)  thin        2026-11-17 09:10 UTC  online  3.4 MiB   no  
 ```
 
 In JSON, `branches` is an array of objects with `name`, `image`,
-`imageRemoved`, `cloneMode`, `createdAt` (UTC), `state`, `ownBytes`, `ephemeral`, `expiresAt`, `expired` and `labels`. An empty
+`imageRemoved`, `outdated`, `cloneMode`, `createdAt` (UTC), `state`, `ownBytes`, `ephemeral`, `expiresAt`, `expired` and `labels`. An empty
 pool gives an empty array and exit 0.
 
 The state comes from the engine and the pool:
@@ -294,7 +294,52 @@ exits 1, keeps the branch's record, and `branch list` shows the branch as
 `broken`. Run `sqlbranch branch reset <name>` again: it retries from the
 image. The same retry repairs a branch that a killed reset left without a
 database. A branch whose image was removed with `image rm --force` cannot be
-repaired by a reset; remove it and create a new one from another image.
+repaired by a plain reset; on a format-2 pool use `--latest` once the name has a
+current version again, or remove the branch and create a new one.
+
+### Reset to the latest version
+
+On a format-2 pool `sqlbranch branch reset <name> --latest` returns the branch
+to the image's current version and records that version as its new base. It
+runs the same steps as above against the current version, which it reads once
+under the image's shared catalog lock and keeps until the record is written, so
+a publication or prune cannot change the target meanwhile. The name, connection
+details, explicit copy policy, labels and expiry stay as they were. A copy
+branch checks the free space for the size of the target version.
+
+`--latest` also works when the old base was removed or is unknown, as long as
+the name has a current version. With no current version (for example after
+`image rm --force` and a failed import) it exits 1 `image_not_found` before it
+closes any connection, and the branch stays online with its data.
+
+The record keeps the old base until the new files are attached and the record
+is written. If the attach fails, the branch is `broken` on its old base and
+the old version stays retained. Retry with `sqlbranch branch reset <name>` to
+restore that old base, or with `--latest` to restore the version that is
+current at the time of the retry.
+
+## The behind marker
+
+On a format-2 pool `branch list` shows `(behind)` after the image of a branch whose base is a retained version that is not
+the current one, and `outdated` is true in JSON. `outdated` is false for a branch on the current version, and null when the
+base was removed, is unknown or was not recorded yet, and on a format-1 pool. It is independent of `imageRemoved`.
+
+Before a refresh both branches use the first version:
+
+```
+NAME  IMAGE                      CLONE MODE  ...
+dev1  shop@20261201T020000000Z   thin        ...
+```
+
+After `image build shop --replace` published `shop@20261202T020000000Z`, `dev1` keeps its base and `dev2` is created from the new one:
+
+```
+NAME  IMAGE                             CLONE MODE  ...
+dev1  shop@20261201T020000000Z (behind) thin        ...
+dev2  shop@20261202T020000000Z          thin        ...
+```
+
+A plain `branch reset dev1` keeps the old base; `image list --versions` shows which versions exist and how many branches use each.
 
 ## The branch base on a format-2 pool
 
@@ -308,12 +353,18 @@ it, also after the name was built again. Format 1 records and shows no version (
 | a version ID | the ID | true when the catalog does not list it | restores that version |
 | none, image removed before the upgrade | null | true | refused |
 | unknown | null | false while the name exists | refused |
-| no base fields (written before the upgrade) | null | by name, as in 0.2.2 | restores the current version and records it |
+| no base fields (written by an older client after the upgrade) | null | by name, as in 0.2.2 | binds to the image's first version (see below), or is refused as unknown |
 
 A reset restores the recorded base, so a branch keeps the data it was made from even when the name now holds a newer
 version. For a removed or unknown base `branch reset` exits 1 with `image_not_found` before it closes any connection, leaves
-the branch as it was, and tells you to remove it with `sqlbranch branch rm <name>` and create a new one with
+the branch as it was, and names both fixes: `sqlbranch branch reset <name> --latest`, and `sqlbranch branch rm <name>` plus
 `sqlbranch branch create`. A broken branch that is retried gets the same checks.
+
+A record written by an older client after the upgrade has no base fields. The first command that needs its base binds it to
+the image's first version, the catalog entry whose files are at the top of the image folder, when the branch was created at
+or after that version's build time. It is never bound to a newer version, so a reset after a refresh restores the data
+the branch was made from. If that entry has been pruned or the branch is older than it, the base is unknown and the
+refusal above applies.
 
 ## branch rm
 

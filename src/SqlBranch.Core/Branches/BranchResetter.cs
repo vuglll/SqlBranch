@@ -44,10 +44,6 @@ public sealed class BranchResetter
         _newId = newId ?? (() => Guid.NewGuid().ToString("N")[..12]);
     }
 
-    public Task<BranchCreateResult> ResetAsync(
-        FoundPool pool, int fallbackPort, string name, CancellationToken cancellationToken, bool requireThin = false) =>
-        ResetAsync(pool, fallbackPort, name, requireThin, latest: false, cancellationToken);
-
     /// <summary>Resets the branch to its recorded base or, with <paramref name="latest"/>, to the current image version on a format-2 pool.</summary>
     public async Task<BranchCreateResult> ResetAsync(
         FoundPool pool, int fallbackPort, string name, bool requireThin, bool latest, CancellationToken cancellationToken)
@@ -75,15 +71,15 @@ public sealed class BranchResetter
 
         var image = record.Image;
         var catalogLocks = new CatalogLocks(_time);
-        await engine.TakeImageReadLockAsync(image, record.BaseKnown is null, catalogLocks, cancellationToken).ConfigureAwait(false);
+        await engine.TakeImageReadLockAsync(image, latest || record.BaseKnown is null, catalogLocks, cancellationToken).ConfigureAwait(false);
 
         if (latest)
         {
             engine.RequireFormat2();
-            throw PoolUpgradeGuard.RefreshNotImplemented("branch reset --latest");
         }
 
-        // On format 2 the base is the version recorded at create (design D5); a removed or unknown base is refused here, before
+        // On format 2 the base is the version recorded at create (design D5), or with --latest the current version, read once under
+        // the shared catalog lock that is held until the record is written (D10). A removed or unknown base is refused here, before
         // any connection is closed. On format 1 the base is the image.
         string imageDirectory = ".";
         string? version = null;
@@ -91,7 +87,9 @@ public sealed class BranchResetter
         ImageManifest manifest;
         if (engine.PoolFormat >= 2)
         {
-            found = await ReadBaseAsync(engine, name, record, cancellationToken).ConfigureAwait(false);
+            found = latest
+                ? await ReadCurrentAsync(name, image, cancellationToken).ConfigureAwait(false)
+                : await ReadBaseAsync(engine, name, record, cancellationToken).ConfigureAwait(false);
             manifest = found.Manifest;
             imageDirectory = found.Directory;
             version = found.Id;
@@ -126,7 +124,7 @@ public sealed class BranchResetter
         // An image an older client wrote after the upgrade gets its first version now (design D7): after every refusal above, so a
         // refused command writes nothing, and before the first file is made. The base was bound against the version read earlier;
         // adoption refuses when the image is no longer that one.
-        if (engine.PoolFormat >= 2 && version is null && record.BaseKnown is null)
+        if (engine.PoolFormat >= 2 && version is null)
         {
             var adopted = await ImageAdoption.AdoptAsync(_runtime, _engineName, engine.Session, image, found!, commandStart, catalogLocks, cancellationToken).ConfigureAwait(false);
             manifest = adopted.Manifest;
@@ -170,7 +168,9 @@ public sealed class BranchResetter
         {
             throw new SqlBranchException(ErrorCodes.OperationFailed,
                 $"The old database of branch '{name}' is dropped, but the new files could not be attached: {ex.Message} " +
-                $"The branch is marked broken. Run 'sqlbranch branch reset {name}' again to retry it from the image '{image}'.");
+                (engine.PoolFormat >= 2
+                    ? $"The branch is marked broken and keeps its old base. Run 'sqlbranch branch reset {name}' again to retry it from that base, or 'sqlbranch branch reset {name} --latest' to use the current version of the image '{image}'."
+                    : $"The branch is marked broken. Run 'sqlbranch branch reset {name}' again to retry it from the image '{image}'."));
         }
 
         // The branch is attached. A record that cannot be updated is a different failure from an attach that failed.
@@ -182,7 +182,7 @@ public sealed class BranchResetter
         {
             throw new SqlBranchException(ErrorCodes.OperationFailed,
                 $"Branch '{name}' is reset and its database is attached, but its record {BranchPaths.Json(name)} could not be updated: {ex.Message} " +
-                $"'sqlbranch branch list' shows it as broken until the record is written. Run 'sqlbranch branch reset {name}' again to finish.");
+                $"'sqlbranch branch list' shows it as broken until the record is written. Run 'sqlbranch branch reset {name}{(latest ? " --latest" : string.Empty)}' again to finish.");
         }
 
         return new BranchCreateResult(name, image, mode, engine.Server, name, BranchCreator.LoginName) { ImageVersion = version ?? record.ImageVersion };
@@ -197,22 +197,30 @@ public sealed class BranchResetter
     {
         var image = record.Image;
         string Refusal(string what) =>
-            $"{what} Branch '{name}' is unchanged. Remove it with 'sqlbranch branch rm {name}' and create a new one with 'sqlbranch branch create {name} --from {image}'.";
+            $"{what} Branch '{name}' is unchanged. Reset it to the image's current version with 'sqlbranch branch reset {name} --latest', " +
+            $"or remove it with 'sqlbranch branch rm {name}' and create a new one with 'sqlbranch branch create {name} --from {image}'.";
 
         if (record.BaseKnown is null)
         {
-            var current = await ImageCatalog.ReadVersionAsync(_runtime, _engineName, image, null, cancellationToken).ConfigureAwait(false)
-                ?? throw new SqlBranchException(ErrorCodes.ImageNotFound,
-                    Refusal($"The image '{image}' that branch '{name}' was created from no longer exists, so the branch cannot be reset."));
+            // A record written by an older client after the upgrade: it can only mean the first version, the one whose files are at
+            // the top of the image folder (design D10). While that entry is listed and the branch was created at or after its builtAt
+            // the base is bound to it, never to a newer version; otherwise the base is unknown.
+            var catalog = await ImageCatalog.ReadVersionAsync(_runtime, _engineName, image, null, firstVersion: true, cancellationToken).ConfigureAwait(false);
+            if (catalog is null)
+            {
+                var anyVersion = await ImageCatalog.ReadVersionAsync(_runtime, _engineName, image, null, cancellationToken).ConfigureAwait(false);
+                throw new SqlBranchException(ErrorCodes.ImageNotFound, anyVersion is null
+                    ? Refusal($"The image '{image}' that branch '{name}' was created from no longer exists, so the branch cannot be reset.")
+                    : Refusal($"The version of the image '{image}' that branch '{name}' was created from is not known, so that version no longer exists for this branch and the branch cannot be reset."));
+            }
 
-            // The version whose files are at the top of the image folder is the one a 0.2.2 record can mean.
-            if (current.Directory != "." || record.CreatedAt < current.Manifest.BuiltAt)
+            if (record.CreatedAt < catalog.Manifest.BuiltAt)
             {
                 throw new SqlBranchException(ErrorCodes.ImageNotFound,
                     Refusal($"The version of the image '{image}' that branch '{name}' was created from is not known, so that version no longer exists for this branch and the branch cannot be reset."));
             }
 
-            return current;
+            return catalog;
         }
 
         if (record.BaseKnown == false)
@@ -231,6 +239,13 @@ public sealed class BranchResetter
             ?? throw new SqlBranchException(ErrorCodes.ImageNotFound,
                 Refusal($"The version {record.ImageVersion} of the image '{image}' that branch '{name}' was created from no longer exists, so the branch cannot be reset."));
     }
+
+    /// <summary>The image's current version for <c>--latest</c>; a name with no current version is <c>image_not_found</c> before anything changes.</summary>
+    private async Task<ImageVersionData> ReadCurrentAsync(string name, string image, CancellationToken cancellationToken) =>
+        await ImageCatalog.ReadVersionAsync(_runtime, _engineName, image, null, cancellationToken).ConfigureAwait(false)
+            ?? throw new SqlBranchException(ErrorCodes.ImageNotFound,
+                $"The image '{image}' has no current version, so branch '{name}' cannot be reset to the latest. Branch '{name}' is unchanged. " +
+                $"Build or import the image '{image}' again with 'sqlbranch image build' or 'sqlbranch image import', then run 'sqlbranch branch reset {name} --latest'.");
 
     private static async Task RemoveNextAsync(BranchEngine engine, string next)
     {

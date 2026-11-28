@@ -170,6 +170,9 @@ Tips:
 
 Images can also be built from SQL scripts (`--from-scripts`) and from a BACPAC (`--from-bacpac`, preview); see [docs/images.md](docs/images.md).
 
+For a recurring masked baseline under one image name, see the
+[nightly image refresh guide](docs/images.md#nightly-image-refresh).
+
 ## Use it in tests
 
 ```sh

@@ -197,47 +197,54 @@ internal static partial class ImageCommands
         if (versions)
         {
             var versionsListing = catalog.ListVersionsAsync(context.Pool, CancellationToken.None).GetAwaiter().GetResult();
-            return DescribeVersionsDuringUpgrade(versionsListing);
+            return DescribeVersions(versionsListing);
         }
 
         ImageCatalog.RequireRunningEngine(context.Pool);
         return DescribeList(catalog.ListAsync(CancellationToken.None, context.Pool.Location).GetAwaiter().GetResult());
     }
 
-    // An unfinished upgrade can have at most one retained version per image.
-    private static CommandResult DescribeVersionsDuringUpgrade(ImageListing listing)
+    private static CommandResult DescribeVersions(ImageListing listing)
     {
         var text = new List<string>();
         var rows = new JsonArray();
-        if (listing.Images.Count > 0)
+        foreach (var row in listing.VersionRows)
         {
-            text.Add("NAME  VERSION  CURRENT  SIZE BYTES  BRANCHES");
+            rows.Add(new JsonObject
+            {
+                ["name"] = row.Name,
+                ["version"] = row.Version,
+                ["current"] = row.Current,
+                ["sizeBytes"] = row.SizeBytes,
+                ["branches"] = row.Branches,
+                ["catalogReadable"] = row.CatalogReadable,
+            });
         }
-        else
+
+        if (listing.VersionRows.Count == 0)
         {
             text.Add("No image versions.");
         }
-
-        foreach (var image in listing.Images)
+        else
         {
-            // An uncatalogued legacy image is still current. Only an unreadable catalog has no known current version.
-            var current = image.CatalogReadable == true;
-            var bytes = image.Manifest?.TotalBytes ?? 0;
-            rows.Add(new JsonObject
+            string[] header = ["NAME", "VERSION", "CURRENT", "SIZE", "BRANCHES", "CATALOG"];
+            var cells = listing.VersionRows.Select(r => new[]
             {
-                ["name"] = image.Name,
-                ["version"] = image.Version,
-                ["current"] = current,
-                ["sizeBytes"] = bytes,
-                ["branches"] = image.VersionBranchCount,
-                ["catalogReadable"] = image.CatalogReadable,
-            });
-            text.Add(string.Create(CultureInfo.InvariantCulture,
-                $"{image.Name}  {image.Version ?? "-"}  {(current ? "yes" : "no")}  {bytes}  {image.VersionBranchCount}"));
+                r.Name,
+                r.Version ?? "-",
+                r.Current ? "yes" : "no",
+                new ByteSize(r.SizeBytes).ToBinary(),
+                r.Branches.ToString(CultureInfo.InvariantCulture),
+                r.CatalogReadable ? "ok" : "unreadable",
+            }).ToList();
+            var widths = header.Select((h, c) => Math.Max(h.Length, cells.Max(r => r[c].Length))).ToArray();
+            string Line(string[] values) => string.Join("  ", values.Select((v, c) => v.PadRight(widths[c]))).TrimEnd();
+            text.Add(Line(header));
+            text.AddRange(cells.Select(Line));
         }
 
         return CommandResult.Success("image list", new JsonObject { ["versions"] = rows }, text,
-            [.. listing.Images.Select(i => i.Version ?? i.Name)], listing.Warnings);
+            [.. listing.VersionRows.Select(r => r.Version ?? r.Name)], listing.Warnings);
     }
 
     private static CommandResult Remove(CliServices services, SecretRedactor redactor, string? configFile, string name, bool force, Action<string>? progress)

@@ -34,11 +34,23 @@ public sealed record ImageEntry(string Name, ImageManifest? Manifest, IReadOnlyL
 /// <summary>A version read from the pool: its ID (null for an image no command adopted yet), its folder relative to the image folder, and its manifest.</summary>
 public sealed record ImageVersionData(string? Id, string Directory, ImageManifest Manifest);
 
+/// <summary>One row of <c>image list --versions</c> (design D11).</summary>
+/// <param name="Name">The image name.</param>
+/// <param name="Version">The version ID; null for an image not catalogued yet or with an unreadable catalog.</param>
+/// <param name="Current">Whether it is the current version. An image not catalogued yet is current; an unreadable catalog has no known current version.</param>
+/// <param name="SizeBytes">The sum of the sealed file lengths in the version's manifest (a logical size).</param>
+/// <param name="Branches">Records whose <c>imageVersion</c> is this ID, any state, plus legacy records that bind to the first version.</param>
+/// <param name="CatalogReadable">False when the name's catalog cannot be parsed.</param>
+public sealed record ImageVersionRow(string Name, string? Version, bool Current, long SizeBytes, int Branches, bool CatalogReadable);
+
 /// <summary>What the pool holds: the images, and a note for each folder that looked like one but could not be read.</summary>
 public sealed record ImageListing(IReadOnlyList<ImageEntry> Images, IReadOnlyList<string> Warnings)
 {
     /// <summary>The pool format the listing was read under: 1 or 2.</summary>
     public int PoolFormat { get; init; } = 1;
+
+    /// <summary>One row per retained version on a format-2 pool, names in ordinal order and newest first within a name; empty on format 1.</summary>
+    public IReadOnlyList<ImageVersionRow> VersionRows { get; init; } = [];
 }
 
 /// <summary>
@@ -107,17 +119,15 @@ public sealed class ImageCatalog
         return engine;
     }
 
-    /// <summary>Lists image versions during an unfinished format-2 upgrade.</summary>
+    /// <summary>
+    /// The data of <c>image list --versions</c> (design D11): every retained version of every name on a format-2 pool, finished or not.
+    /// It reads one snapshot of the pool, takes no lock, writes nothing and adopts nothing. A format-1 pool is refused with <c>pool_upgrade_required</c>.
+    /// </summary>
     public async Task<ImageListing> ListVersionsAsync(FoundPool pool, CancellationToken cancellationToken)
     {
         var engine = RequireRunningEngine(pool);
         var credentials = await EngineCredentials.ReadRequiredFileAsync(_runtime, engine.Image, pool.Location, cancellationToken).ConfigureAwait(false);
         PoolUpgradeGuard.RequireFormat2(credentials);
-        if (credentials.Upgrade is not { State: UpgradeRecord.Running })
-        {
-            throw PoolUpgradeGuard.RefreshNotImplemented("image list --versions");
-        }
-
         return await ListAsync(cancellationToken, pool.Location, credentials).ConfigureAwait(false);
     }
 
@@ -213,6 +223,7 @@ public sealed class ImageCatalog
         }
 
         var entries = new List<ImageEntry>();
+        var rows = new List<ImageVersionRow>();
         if (format < 2)
         {
             entries.AddRange(manifests.Select(m => new ImageEntry(m.Key, m.Value, BranchesOf(branchImages, m.Key))));
@@ -231,7 +242,9 @@ public sealed class ImageCatalog
                     // Written by an older client after the upgrade and not adopted yet (D3a): no version ID.
                     if (manifests.TryGetValue(name, out var legacy))
                     {
-                        entries.Add(new ImageEntry(name, legacy, BranchesOf(branchImages, name)) { CatalogReadable = true });
+                        var legacyCount = LegacyBranchCount(branchImages, name, legacy);
+                        entries.Add(new ImageEntry(name, legacy, BranchesOf(branchImages, name)) { CatalogReadable = true, VersionBranchCount = legacyCount });
+                        rows.Add(new ImageVersionRow(name, null, true, legacy.TotalBytes, legacyCount, true));
                     }
 
                     continue;
@@ -241,7 +254,25 @@ public sealed class ImageCatalog
                 if (catalog is null)
                 {
                     entries.Add(new ImageEntry(name, manifests.GetValueOrDefault(name), BranchesOf(branchImages, name)) { CatalogReadable = false });
+                    rows.Add(new ImageVersionRow(name, null, false, manifests.GetValueOrDefault(name)?.TotalBytes ?? 0, 0, false));
                     continue;
+                }
+
+                foreach (var version in catalog.Versions.OrderByDescending(v => v.Id, StringComparer.Ordinal))
+                {
+                    var versionManifest = version.Dir switch
+                    {
+                        "." => manifests.GetValueOrDefault(name),
+                        _ => versionManifests.TryGetValue((name, version.Dir), out var versionText) ? TryParseManifest(versionText) : null,
+                    };
+                    if (versionManifest is null)
+                    {
+                        warnings.Add($"The version {version.Id} of the image {name} has no readable manifest, so its size is shown as 0.");
+                    }
+
+                    var count = branchImages.Count(b => b.Image == name && (b.Version == version.Id ||
+                        (version.Dir == "." && versionManifest is not null && b.LegacyCreatedAt >= versionManifest.BuiltAt)));
+                    rows.Add(new ImageVersionRow(name, version.Id, version.Id == catalog.Current, versionManifest?.TotalBytes ?? 0, count, true));
                 }
 
                 if (catalog.Current is null)
@@ -264,13 +295,15 @@ public sealed class ImageCatalog
 
                 entries.Add(new ImageEntry(name, manifest, BranchesOf(branchImages, name)) { CatalogReadable = true, Version = catalog.Current, Directory = directory!,
                     Versions = [.. catalog.Versions.Select(v => v.Id)],
-                    VersionBranchCount = branchImages.Count(b => b.Image == name &&
-                        (b.Version == catalog.Current || (directory == "." && b.LegacyCreatedAt >= manifest.BuiltAt))) });
+                    VersionBranchCount = rows.First(r => r.Name == name && r.Current).Branches });
             }
         }
 
-        return new ImageListing(entries, warnings) { PoolFormat = format };
+        return new ImageListing(entries, warnings) { PoolFormat = format, VersionRows = rows };
     }
+
+    private static int LegacyBranchCount(List<BranchBase> branchImages, string image, ImageManifest manifest) =>
+        branchImages.Count(b => b.Image == image && b.LegacyCreatedAt >= manifest.BuiltAt);
 
     private static string[] BranchesOf(List<BranchBase> branchImages, string image) =>
         [.. branchImages.Where(b => b.Image == image).Select(b => b.Name).Order(StringComparer.Ordinal)];
@@ -360,7 +393,14 @@ public sealed class ImageCatalog
     /// (a manifest and no catalog, D3a) is the current version with a null <see cref="ImageVersionData.Id"/>. The folder and the
     /// manifest come from the same catalog entry.
     /// </summary>
-    public static async Task<ImageVersionData?> ReadVersionAsync(IContainerRuntime runtime, string engineName, string name, string? versionId, CancellationToken cancellationToken)
+    public static Task<ImageVersionData?> ReadVersionAsync(IContainerRuntime runtime, string engineName, string name, string? versionId, CancellationToken cancellationToken) =>
+        ReadVersionAsync(runtime, engineName, name, versionId, firstVersion: false, cancellationToken);
+
+    /// <summary>
+    /// As above, and with <paramref name="firstVersion"/> the catalog entry whose <c>dir</c> is "." (the version whose files are at the
+    /// top of the image folder), null when no entry has it. Without a catalog that entry is the image an older client wrote.
+    /// </summary>
+    internal static async Task<ImageVersionData?> ReadVersionAsync(IContainerRuntime runtime, string engineName, string name, string? versionId, bool firstVersion, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(runtime);
         var catalogPath = Quoting.Shell(ImageCatalogFile.Path(name));
@@ -384,12 +424,15 @@ public sealed class ImageCatalog
         {
             var catalog = TryParseCatalog(value)
                 ?? throw InvalidCatalog(name);
-            id = versionId ?? catalog.Current;
-            var entry = id is null ? null : catalog.Versions.FirstOrDefault(v => v.Id == id);
+            var entry = firstVersion
+                ? catalog.Versions.FirstOrDefault(v => v.Dir == ".")
+                : (versionId ?? catalog.Current) is { } wanted ? catalog.Versions.FirstOrDefault(v => v.Id == wanted) : null;
             if (entry is null)
             {
                 return null;
             }
+
+            id = entry.Id;
 
             directory = entry.Dir;
         }
