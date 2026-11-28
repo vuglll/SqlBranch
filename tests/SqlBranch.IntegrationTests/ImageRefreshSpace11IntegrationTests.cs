@@ -16,7 +16,7 @@ public sealed class ImageRefreshSpace11IntegrationTests(CloudSourceFixture fixtu
 {
     private static readonly TimeSpan Period = TimeSpan.FromMilliseconds(400);
 
-    [IntegrationFact]
+    [IntegrationFormat2Fact]
     public async Task Spike_1_1_phase_table_and_pool_exhaustion()
     {
         var world = fixture.World;

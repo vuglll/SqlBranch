@@ -128,7 +128,7 @@ public sealed class ImageRefreshWorkload12IntegrationTests(CloudSourceFixture fi
         }
     }
 
-    [IntegrationFact]
+    [IntegrationFormat2Fact]
     public async Task Spike_1_2_workload_locks_and_prune_hold()
     {
         var world = fixture.World;

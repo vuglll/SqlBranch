@@ -48,7 +48,7 @@ public sealed class ImageRefreshCrash13IntegrationTests(CloudSourceFixture fixtu
         return new Probe(current, complete, unlisted, map["NEW"].Length > 0, topUnlisted, map["BUILD"].Trim(), text);
     }
 
-    [IntegrationFact]
+    [IntegrationFormat2Fact]
     public async Task Spike_1_3_crash_matrix()
     {
         var world = fixture.World;
