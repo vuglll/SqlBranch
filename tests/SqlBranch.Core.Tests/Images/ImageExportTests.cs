@@ -9,6 +9,7 @@ using SqlBranch.Core.Images;
 using SqlBranch.Core.Images.Archive;
 using SqlBranch.Core.Output;
 using SqlBranch.Core.Pools;
+using SqlBranch.Core.Storage;
 using SqlBranch.Core.Tests.Fakes;
 using ZstdSharp;
 
@@ -29,6 +30,7 @@ public sealed class ImageExportTests : IDisposable
     private string? _credentialsJson;
     private string? _catalogJson;
     private string? _versionDirectory;
+    private bool _hasIdDirectory;
 
     /// <summary>Scripts what the engine's tar delivers.</summary>
     private Func<CancellationToken, FakeStreamingProcess> _tar;
@@ -73,6 +75,7 @@ public sealed class ImageExportTests : IDisposable
                 {
                     _credentialsJson is null ? null : $"SQLBRANCH_POOLCRED|{JsonDocument.Parse(_credentialsJson).RootElement.GetProperty("format").GetInt32()}",
                     _catalogJson is null ? null : $"SQLBRANCH_CATALOG|shop|{Convert.ToBase64String(Encoding.UTF8.GetBytes(_catalogJson))}",
+                    _hasIdDirectory ? "SQLBRANCH_FORMAT2CONTENT" : null,
                     _versionDirectory is null ? null : $"SQLBRANCH_VMANIFEST|shop|{_versionDirectory}|{manifest}",
                     _imageExists ? $"SQLBRANCH_IMAGE|shop|{manifest}" : null,
                 }.Where(l => l is not null)))
@@ -319,6 +322,32 @@ public sealed class ImageExportTests : IDisposable
         Assert.Equal(1, locks.SessionsDisposed);
         Assert.All(locks.Statements.Where(s => s.Contains("sp_getapplock", StringComparison.Ordinal)),
             sql => Assert.Equal(EngineLocks.TakeSharedSql, sql));
+    }
+
+    [Fact]
+    public async Task Export_holds_the_version_lock_through_the_store_commit()
+    {
+        _credentialsJson = _world.Host.CredentialsJson = Format2Pool.Credentials();
+        var id = Format2Pool.VersionId("shop");
+        _catalogJson = Format2Pool.Catalog("shop", id);
+        var locks = _world.Connector;
+        var store = new AzureArchiveStore(BackupUrl.Parse(StorageScenario.BlobUrl), StorageScenario.Sas,
+            new StorageOptions { Handler = _world.Azure, PartSize = 100_000 }, _world.Redactor);
+        _world.Azure.OnRequest = request =>
+        {
+            if (request.Query.Contains("comp=blocklist", StringComparison.Ordinal))
+            {
+                Assert.Equal([CatalogLocks.Export(id)], locks.HeldLocks);
+                Assert.Equal(0, locks.SessionsDisposed);
+            }
+        };
+
+        await Exporter().ExportToStoreAsync(Pool(), "shop", store, force: false, CancellationToken.None);
+
+        Assert.Single(_world.Azure.Commits);
+        Assert.Contains(StorageScenario.BlobKey, _world.Azure.Objects.Keys);
+        Assert.Empty(locks.HeldLocks);
+        Assert.Equal(1, locks.SessionsDisposed);
     }
 
     [Fact]
@@ -750,6 +779,47 @@ public sealed class ImageExportTests : IDisposable
         var result = await Export(Dest());
         Assert.Equal("shop", result.Image);
         Assert.True(File.Exists(Dest()));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Unreadable_credentials_with_format_2_content_refuse_export(bool idDirectoryOnly)
+    {
+        _world.Host.CredentialsJson = "{not json";
+        _hasIdDirectory = idDirectoryOnly;
+        _catalogJson = idDirectoryOnly ? null : Format2Pool.Catalog("shop", Format2Pool.VersionId("shop"));
+
+        var run = Command("shop", "--to", "shop.sbimg");
+
+        Assert.Equal(1, run.Exit);
+        var error = run.Json.GetProperty("error");
+        Assert.Equal("operation_failed", error.GetProperty("code").GetString());
+        Assert.Contains($"The engine credentials file in {FakeInitHost.PoolDir} is not valid.", error.GetProperty("message").GetString(), StringComparison.Ordinal);
+        Assert.Empty(_world.Connector.TakenLocks);
+        Assert.Empty(_world.Runtime.StreamExecs);
+        Assert.Empty(Directory.GetFiles(_folder));
+    }
+
+    [Fact]
+    public async Task A_failed_credentials_read_cannot_fall_back_to_exporting_a_format_2_image_unlocked()
+    {
+        _credentialsJson = _world.Host.CredentialsJson = Format2Pool.Credentials();
+        _catalogJson = Format2Pool.Catalog("shop", Format2Pool.VersionId("shop"));
+        var exec = _world.Runtime.ExecHandler;
+        _world.Runtime.ExecHandler = (container, command) => command.Count >= 3 && command[2] == EngineCredentials.RereadScript
+            ? FakeContainerRuntime.Fail(1, "credentials read failed") : exec(container, command);
+        var run = _world.Runtime.RunHandler;
+        var reads = 0;
+        _world.Runtime.RunHandler = spec => FakeContainerRuntime.ScriptOf(spec).Contains("SQLBRANCH_CREDENTIALS=", StringComparison.Ordinal) && ++reads == 1
+            ? FakeContainerRuntime.Fail(1, "credentials read failed") : run(spec);
+
+        var error = await Assert.ThrowsAsync<SqlBranchException>(() => Export(Dest()));
+
+        Assert.Equal(ErrorCodes.OperationFailed, error.Code);
+        Assert.Contains("credentials file", error.Message, StringComparison.Ordinal);
+        Assert.Empty(_world.Runtime.StreamExecs);
+        Assert.Empty(Directory.GetFiles(_folder));
     }
 
 }

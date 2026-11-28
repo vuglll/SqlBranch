@@ -158,7 +158,10 @@ public sealed class ImageExporter
 
         if (!PoolUpgradeGuard.IsFinishedFormat2(credentials))
         {
-            var listing = await new ImageCatalog(_runtime, _engineName).ListAsync(cancellationToken, pool.Location, credentials).ConfigureAwait(false);
+            // A listing can read format-2 metadata without an engine session. Export needs
+            // validated credentials before selecting a version it must protect with locks.
+            var listing = await new ImageCatalog(_runtime, _engineName).ListAsync(pool.Location, credentials, batchBranches: false,
+                cancellationToken, requireValidatedCredentials: true).ConfigureAwait(false);
             var entry = listing.Images.FirstOrDefault(i => i.Name == name) ?? throw ImageNotFound(name);
             if (entry.CatalogReadable == false)
             {

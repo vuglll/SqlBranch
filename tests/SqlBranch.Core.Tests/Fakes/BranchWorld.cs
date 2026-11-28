@@ -59,7 +59,8 @@ internal sealed partial class BranchWorld
 
             if (script.Contains("SQLBRANCH_MANIFEST=", StringComparison.Ordinal))
             {
-                return FakeContainerRuntime.Ok("SQLBRANCH_MANIFEST=" + (ImageExists ? Convert.ToBase64String(Encoding.UTF8.GetBytes(Manifest.ToJson())) : "none"));
+                var manifest = script.Contains("/versions/", StringComparison.Ordinal) ? VersionManifest ?? Manifest : Manifest;
+                return FakeContainerRuntime.Ok("SQLBRANCH_MANIFEST=" + (ImageExists ? Convert.ToBase64String(Encoding.UTF8.GetBytes(manifest.ToJson())) : "none"));
             }
 
             if (script.Contains("SQLBRANCH_FREE=", StringComparison.Ordinal))
@@ -174,6 +175,8 @@ internal sealed partial class BranchWorld
         [new ImageFile("Shop", "Shop.mdf", "data", 8L << 20), new ImageFile("Shop_log", "Shop_log.ldf", "log", 524_288)],
         "FULL", "SIMPLE", 268_435_456, LogRebuilt: true, new DateTimeOffset(2026, 11, 16, 10, 30, 0, TimeSpan.Zero),
         "shop.bak", new string('a', 64), new Dictionary<string, string>(), CliWorld.EngineImage);
+
+    public ImageManifest? VersionManifest { get; set; }
 
     /// <summary>The image's file sizes, which the free-space check of a copy reads.</summary>
     public void ImageOf(long bytes) =>

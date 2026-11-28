@@ -20,7 +20,7 @@ public sealed class BranchOutdatedTests
         return pool;
     }
 
-    private static Dictionary<string, (bool? Outdated, bool Removed, string Text)> List(UpgradeWorld pool, out string text)
+    private static Dictionary<string, (bool? Outdated, bool Removed, string? State, string? Version)> List(UpgradeWorld pool, out string text)
     {
         var run = pool.Run("branch", "list", "--format", "json");
         Assert.True(run.Exit == 0, run.Out + run.Err);
@@ -28,7 +28,7 @@ public sealed class BranchOutdatedTests
         var result = doc.RootElement.GetProperty("branches").EnumerateArray().ToDictionary(
             b => b.GetProperty("name").GetString()!,
             b => (b.GetProperty("outdated").ValueKind == JsonValueKind.Null ? (bool?)null : b.GetProperty("outdated").GetBoolean(),
-                b.GetProperty("imageRemoved").GetBoolean(), string.Empty));
+                b.GetProperty("imageRemoved").GetBoolean(), b.GetProperty("state").GetString(), b.GetProperty("imageVersion").GetString()));
         text = pool.Run("branch", "list").Out;
         return result;
     }
@@ -65,18 +65,40 @@ public sealed class BranchOutdatedTests
     [Fact]
     public void Branch_created_before_an_upgrade_after_the_first_refresh()
     {
-        var pool = Pool();
+        var pool = Pool(format2: false);
         pool.AddBranch("dev1");
-        pool.AddBranch("dev2");
-        pool.SetVersions("shop", V2, (V1, 8192), (V2, 4096));
-        pool.SetBase("dev1", V1, true);
-        pool.SetBase("dev2", V2, true);
+        pool.World.Connector.RowsHandler = (_, _) =>
+        [
+            new Dictionary<string, object?>
+            {
+                ["name"] = "dev1",
+                ["state"] = "ONLINE",
+                ["file_name"] = "/pool/branches/dev1/data/shop.mdf",
+            },
+        ];
+        pool.World.Clock = new UpgradeClock();
+        var upgrade = pool.Run("pool", "upgrade", "--yes");
+        Assert.True(upgrade.Exit == 0, upgrade.Out + upgrade.Err);
+        const string pinned = "shop@20261201T090000000Z";
+        Assert.Equal(pinned, pool.RecordOf("dev1").ImageVersion);
+
+        pool.SetVersions("shop", V2, (pinned, 8192), (V2, 4096));
+        var create = pool.Run("branch", "create", "dev2", "--from", "shop");
+        Assert.True(create.Exit == 0, create.Out + create.Err);
 
         var rows = List(pool, out _);
 
         Assert.True(rows["dev1"].Outdated);
         Assert.False(rows["dev1"].Removed);
+        Assert.Equal("online", rows["dev1"].State);
+        Assert.Equal(pinned, rows["dev1"].Version);
         Assert.False(rows["dev2"].Outdated);
+        Assert.Equal(V2, rows["dev2"].Version);
+    }
+
+    private sealed class UpgradeClock : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => new(2026, 12, 1, 9, 0, 0, TimeSpan.Zero);
     }
 
     [Fact]

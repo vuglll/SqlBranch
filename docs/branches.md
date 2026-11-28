@@ -324,7 +324,7 @@ On a format-2 pool `branch list` shows `(behind)` after the image of a branch wh
 the current one, and `outdated` is true in JSON. `outdated` is false for a branch on the current version, and null when the
 base was removed, is unknown or was not recorded yet, and on a format-1 pool. It is independent of `imageRemoved`.
 
-Before a refresh both branches use the first version:
+Before the refresh, `dev1` uses the first version:
 
 ```
 NAME  IMAGE                      CLONE MODE  ...
