@@ -303,7 +303,7 @@ a warning and that image is not listed.
 
 ## Pruning older image versions
 
-```sh
+```text
 sqlbranch image prune --keep <n>
 ```
 
