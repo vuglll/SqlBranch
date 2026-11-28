@@ -114,24 +114,8 @@ public sealed class BranchCreator
                 $"Another command is creating or changing the branch '{name}'. Wait for it to finish, or choose another name.");
         }
 
-        // Shared: other creates from this image run together, while 'image rm' and 'image build' of it wait.
-        if (!await EngineLocks.TryTakeSharedAsync(session, EngineLocks.Image(image), cancellationToken).ConfigureAwait(false))
-        {
-            // An upgrade holds every existing image's lock while it waits (design D8): say so, not "being built or removed".
-            await engine.RecheckFormatAsync(cancellationToken).ConfigureAwait(false);
-            // An image an older client wrote has to be adopted by this command, which does not wait for the lock (design D7).
-            if (engine.PoolFormat >= 2 &&
-                await ImageAdoption.BusyIfUnadoptedAsync(_runtime, _engineName, image, cancellationToken).ConfigureAwait(false) is { } busy)
-            {
-                throw busy;
-            }
-
-            throw new SqlBranchException(ErrorCodes.OperationFailed,
-                $"Another command is building or removing the image '{image}'. Wait for it to finish, then run the command again.");
-        }
-
-        // The format may have changed since the first read (design D8); nothing has been written yet.
-        await engine.RecheckFormatAsync(cancellationToken).ConfigureAwait(false);
+        var catalogLocks = new CatalogLocks(_time);
+        await engine.TakeImageReadLockAsync(image, mayAdopt: true, catalogLocks, cancellationToken).ConfigureAwait(false);
 
         var createdAt = _time.GetUtcNow();
         var record = new BranchRecord(image, CloneModeNames.Of(CloneMode.Copy), createdAt, labels ?? new Dictionary<string, string>(),
@@ -141,7 +125,7 @@ public sealed class BranchCreator
         CloneMode mode = CloneMode.Copy;
         try
         {
-            mode = await RunStepsAsync(session, state, record, copy, requireThin, engine.PoolFormat, cancellationToken).ConfigureAwait(false);
+            mode = await RunStepsAsync(session, state, record, copy, requireThin, engine.PoolFormat, catalogLocks, cancellationToken).ConfigureAwait(false);
         }
 #pragma warning disable CA1031 // Whatever failed, the create undoes what it did and then reports the failure itself.
         catch (Exception ex)
@@ -166,7 +150,7 @@ public sealed class BranchCreator
         { ExpiresAt = record.ExpiresAt, Labels = record.Labels, ImageVersion = state.Version };
     }
 
-    private async Task<CloneMode> RunStepsAsync(IEngineSession session, State state, BranchRecord record, bool copy, bool requireThin, int poolFormat, CancellationToken cancellationToken)
+    private async Task<CloneMode> RunStepsAsync(IEngineSession session, State state, BranchRecord record, bool copy, bool requireThin, int poolFormat, CatalogLocks catalogLocks, CancellationToken cancellationToken)
     {
         var name = state.Name;
 
@@ -174,6 +158,12 @@ public sealed class BranchCreator
 
         // 1. The image exists and the name is free. Both are read under the locks, so neither can change meanwhile.
         var source = await ReadImageAsync(image, poolFormat, cancellationToken).ConfigureAwait(false);
+        if (poolFormat >= 2 && source.Id is null &&
+            await EngineLocks.IsHeldWithoutTakingAsync(session, EngineLocks.Image(image), cancellationToken).ConfigureAwait(false))
+        {
+            throw ImageAdoption.Busy(image);
+        }
+
         var manifest = source.Manifest;
         state.Version = source.Id;
         await RequireFreeNameAsync(session, name, cancellationToken).ConfigureAwait(false);
@@ -190,7 +180,7 @@ public sealed class BranchCreator
         {
             // An image an older client wrote after the upgrade: give it its first version before the base is recorded (design D7).
             // After every refusal above, so a refused command writes nothing, and before the first file of the branch.
-            source = await ImageAdoption.AdoptAsync(_runtime, _engineName, session, image, source, record.CreatedAt, cancellationToken).ConfigureAwait(false);
+            source = await ImageAdoption.AdoptAsync(_runtime, _engineName, session, image, source, record.CreatedAt, catalogLocks, cancellationToken).ConfigureAwait(false);
             state.Version = source.Id;
             manifest = source.Manifest;
         }

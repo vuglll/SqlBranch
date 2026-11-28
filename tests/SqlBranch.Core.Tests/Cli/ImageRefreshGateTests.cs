@@ -120,11 +120,12 @@ public sealed class ImageRefreshGateTests
             pool.World.Files[Path.GetFullPath("next.bak", pool.World.Services().WorkingDirectory)] = 100;
             pool.World.Files[archive] = new FileInfo(archive).Length;
             Format2Pool.Apply(pool.World, afterLock ? UpgradeRecord.Done : UpgradeRecord.Running);
+            var imageLock = command[0] == "branch" ? CatalogLocks.Catalog("shop") : EngineLocks.Image("shop");
             if (afterLock)
             {
                 pool.World.Connector.OnTakeLock = resource =>
                 {
-                    if (resource == EngineLocks.Image("shop"))
+                    if (resource == imageLock)
                     {
                         Format2Pool.Apply(pool.World, UpgradeRecord.Running);
                     }
@@ -141,7 +142,7 @@ public sealed class ImageRefreshGateTests
 
             if (afterLock)
             {
-                Assert.Contains(EngineLocks.Image("shop"), pool.World.Connector.TakenLocks);
+                Assert.Contains(imageLock, pool.World.Connector.TakenLocks);
                 Assert.Contains(EngineCredentials.RereadScript, pool.Scripts);
             }
             else

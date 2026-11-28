@@ -1,3 +1,4 @@
+using System.Formats.Tar;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -48,6 +49,7 @@ public sealed record ImageListing(IReadOnlyList<ImageEntry> Images, IReadOnlyLis
 public sealed class ImageCatalog
 {
     private const string ImageTag = "SQLBRANCH_IMAGE";
+    private const string BranchArchiveTag = "SQLBRANCH_BRANCHTAR";
     private const string BranchTag = "SQLBRANCH_BRANCHJSON";
     private const string CatalogTag = "SQLBRANCH_CATALOG";
     private const string VersionManifestTag = "SQLBRANCH_VMANIFEST";
@@ -55,11 +57,24 @@ public sealed class ImageCatalog
 
     private readonly record struct BranchBase(string Name, string? Image, string? Version, DateTimeOffset? LegacyCreatedAt);
 
+    /// <summary>Reads the image metadata and emits one tagged, base64-encoded record per branch.</summary>
+    public const string ListingScript = ImageListingScript +
+        "for d in /pool/branches/*/; do [ -f \"${d}branch.json\" ] || continue; " +
+        "echo \"SQLBRANCH_BRANCHJSON|$(basename \"$d\")|$(base64 -w0 \"${d}branch.json\")\"; done; true";
+
+    // Read the records with one tar while a catalog lock is exclusive. Branch removal may unlink a
+    // record during the scan. Ignore vanished files, and keep the same read rules as the ordinary listing.
+    internal const string ListingWithBranchBatchScript = ImageListingScript +
+        "if [ -d /pool/branches ]; then printf 'SQLBRANCH_BRANCHTAR|'; " +
+        "(cd /pool/branches && find . -mindepth 2 -maxdepth 2 ! -path './.*/*' -name branch.json " +
+        "\\( -type f -o -xtype f \\) -print0 | tar --null --dereference --ignore-failed-read --hard-dereference --no-recursion -cf - -T - | base64 -w0); " +
+        "printf '\\n'; fi; true";
+
     /// <summary>
-    /// Prints one tagged line per image (name and manifest as base64) and one per branch (name and
-    /// <c>branch.json</c> as base64). The glob skips folders that start with a dot, such as <c>.removing-*</c>.
+    /// Prints one tagged line per image (name and manifest as base64). The glob skips folders
+    /// that start with a dot, such as <c>.removing-*</c>.
     /// </summary>
-    public const string ListingScript =
+    private const string ImageListingScript =
         "if [ -f /pool/engine/credentials.json ]; then g=$(grep -m1 -o '\"format\"[[:space:]]*:[[:space:]]*[0-9]*' /pool/engine/credentials.json 2>/dev/null); " +
         "if [ $? -ge 2 ]; then echo \"SQLBRANCH_POOLCRED|unreadable\"; else n=$(printf %s \"$g\" | tr -cd 0-9); echo \"SQLBRANCH_POOLCRED|${n:-1}\"; fi; fi; " +
         "[ -d /pool/images/.ids ] && echo SQLBRANCH_FORMAT2CONTENT; " +
@@ -67,9 +82,7 @@ public sealed class ImageCatalog
         "[ -f \"${d}catalog.json\" ] && echo \"SQLBRANCH_CATALOG|$n|$(base64 -w0 \"${d}catalog.json\")\"; " +
         "for v in \"${d}\"versions/*/; do [ -f \"${v}manifest.json\" ] && echo \"SQLBRANCH_VMANIFEST|$n|versions/$(basename \"$v\")|$(base64 -w0 \"${v}manifest.json\")\"; done; " +
         "[ -f \"${d}manifest.json\" ] || continue; " +
-        "echo \"SQLBRANCH_IMAGE|$n|$(base64 -w0 \"${d}manifest.json\")\"; done; " +
-        "for d in /pool/branches/*/; do [ -f \"${d}branch.json\" ] || continue; " +
-        "echo \"SQLBRANCH_BRANCHJSON|$(basename \"$d\")|$(base64 -w0 \"${d}branch.json\")\"; done; true";
+        "echo \"SQLBRANCH_IMAGE|$n|$(base64 -w0 \"${d}manifest.json\")\"; done; ";
 
     private readonly IContainerRuntime _runtime;
     private readonly string _engineName;
@@ -113,9 +126,13 @@ public sealed class ImageCatalog
     /// the one of 0.2.2. The format comes from the credentials file the same exec reads, and only its number is kept.
     /// A format above 2 is refused with <c>operation_failed</c>. A caller that already holds the parsed credentials passes them in, so the file is read once per command.
     /// </summary>
-    public async Task<ImageListing> ListAsync(CancellationToken cancellationToken, PoolLocation? pool = null, CredentialsFile? credentials = null)
+    public Task<ImageListing> ListAsync(CancellationToken cancellationToken, PoolLocation? pool = null, CredentialsFile? credentials = null) =>
+        ListAsync(pool, credentials, batchBranches: false, cancellationToken);
+
+    internal async Task<ImageListing> ListAsync(PoolLocation? pool, CredentialsFile? credentials, bool batchBranches, CancellationToken cancellationToken)
     {
-        var result = await _runtime.ExecAsync(_engineName, ["sh", "-c", ListingScript], cancellationToken).ConfigureAwait(false);
+        var script = batchBranches ? ListingWithBranchBatchScript : ListingScript;
+        var result = await _runtime.ExecAsync(_engineName, ["sh", "-c", script], cancellationToken).ConfigureAwait(false);
         if (!result.Succeeded)
         {
             throw new SqlBranchException(ErrorCodes.OperationFailed, $"Could not list the images in the pool (exit code {result.ExitCode.ToString(CultureInfo.InvariantCulture)}).");
@@ -163,6 +180,9 @@ public sealed class ImageCatalog
                         warnings.Add($"The manifest of the image folder {ImagePaths.Image(parts[1])} cannot be read, so the image is not listed.");
                     }
 
+                    break;
+                case BranchArchiveTag:
+                    ReadBranchBatch(parts[1], branchImages);
                     break;
                 case BranchTag when parts.Length >= 3:
                     branchImages.Add(BaseOfBranch(parts[1], parts[2]));
@@ -397,32 +417,67 @@ public sealed class ImageCatalog
         }
     }
 
+    private static void ReadBranchBatch(string base64, List<BranchBase> branches)
+    {
+        try
+        {
+            using var stream = new MemoryStream(Convert.FromBase64String(base64));
+            using var archive = new TarReader(stream);
+            while (archive.GetNextEntry(copyData: false) is { } entry)
+            {
+                var parts = entry.Name.Split('/');
+                if (entry.DataStream is not { } data || parts.Length < 2 || parts[^1] != "branch.json")
+                {
+                    continue;
+                }
+
+                var name = parts[^2];
+                try
+                {
+                    using var document = JsonDocument.Parse(data);
+                    branches.Add(BaseOfBranch(name, document.RootElement));
+                }
+                catch (JsonException)
+                {
+                    // As in the ordinary listing, an unreadable branch record contributes no reference.
+                }
+            }
+        }
+        catch (Exception ex) when (ex is FormatException or IOException or InvalidDataException)
+        {
+            throw new SqlBranchException(ErrorCodes.OperationFailed, "Could not read the batch of branch records. Nothing was deleted.");
+        }
+    }
+
     /// <summary>The image a <c>branch.json</c> names, or null when the file is not readable JSON or has no <c>image</c>.</summary>
     private static BranchBase BaseOfBranch(string name, string base64)
     {
         try
         {
             using var document = JsonDocument.Parse(Convert.FromBase64String(base64));
-            string? ReadString(string field) =>
-                document.RootElement.ValueKind == JsonValueKind.Object &&
-                document.RootElement.TryGetProperty(field, out var value) &&
-                value.ValueKind == JsonValueKind.String ? value.GetString() : null;
-
-            var root = document.RootElement;
-            DateTimeOffset? legacyCreatedAt = null;
-            if (root.ValueKind == JsonValueKind.Object &&
-                !root.TryGetProperty("imageVersion", out _) && !root.TryGetProperty("baseKnown", out _) &&
-                root.TryGetProperty("createdAt", out var createdAt) && createdAt.ValueKind == JsonValueKind.String &&
-                createdAt.TryGetDateTimeOffset(out var date))
-            {
-                legacyCreatedAt = date;
-            }
-
-            return new BranchBase(name, ReadString("image"), ReadString("imageVersion"), legacyCreatedAt);
+            return BaseOfBranch(name, document.RootElement);
         }
         catch (Exception ex) when (ex is JsonException or FormatException)
         {
             return new BranchBase(name, null, null, null);
         }
+    }
+
+    private static BranchBase BaseOfBranch(string name, JsonElement root)
+    {
+        string? ReadString(string field) =>
+            root.ValueKind == JsonValueKind.Object && root.TryGetProperty(field, out var value) &&
+            value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+
+        DateTimeOffset? legacyCreatedAt = null;
+        if (root.ValueKind == JsonValueKind.Object &&
+            !root.TryGetProperty("imageVersion", out _) && !root.TryGetProperty("baseKnown", out _) &&
+            root.TryGetProperty("createdAt", out var createdAt) && createdAt.ValueKind == JsonValueKind.String &&
+            createdAt.TryGetDateTimeOffset(out var date))
+        {
+            legacyCreatedAt = date;
+        }
+
+        return new BranchBase(name, ReadString("image"), ReadString("imageVersion"), legacyCreatedAt);
     }
 }

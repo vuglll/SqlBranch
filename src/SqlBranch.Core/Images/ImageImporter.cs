@@ -211,6 +211,11 @@ public sealed class ImageImporter
             throw PoolUpgradeGuard.RefreshNotImplemented("image import --replace");
         }
 
+        if (credentials.Format >= 2)
+        {
+            await ImageWriterLocks.MarkAsync(session, targetName, ImageWriterKind.Import, cancellationToken).ConfigureAwait(false);
+        }
+
         var state = new State(_newId(), targetName, archive) { PoolFormat = credentials.Format, Pool = pool.Location, EngineImage = engine.Image };
         // The build lock is what lets status tell a running import from a dead one: an import uses the build folder.
         if (!await EngineLocks.TryTakeAsync(session, EngineLocks.Build(state.Id), cancellationToken).ConfigureAwait(false))

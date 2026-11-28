@@ -186,7 +186,7 @@ internal static partial class ImageCommands
             Example = "sqlbranch image rm shop",
             Destroys = "The named image. With --force, existing branches lose their reset source.",
         }, parse => Remove(
-            getServices(), redactor, parse.GetValue(CliApp.ConfigOption)?.FullName, parse.GetValue(rmName)!, parse.GetValue(force)),
+            getServices(), redactor, parse.GetValue(CliApp.ConfigOption)?.FullName, parse.GetValue(rmName)!, parse.GetValue(force), app.WriteProgress),
             ["shop"]);
     }
 
@@ -240,12 +240,12 @@ internal static partial class ImageCommands
             [.. listing.Images.Select(i => i.Version ?? i.Name)], listing.Warnings);
     }
 
-    private static CommandResult Remove(CliServices services, SecretRedactor redactor, string? configFile, string name, bool force)
+    private static CommandResult Remove(CliServices services, SecretRedactor redactor, string? configFile, string name, bool force, Action<string>? progress)
     {
         NameRules.ValidateImage(name);
         var context = CommandContext.RequireAsync(services, redactor, configFile, CancellationToken.None).GetAwaiter().GetResult();
         var removal = new ImageRemover(services.Runtime, services.Connector, redactor, services.EngineName)
-            .RemoveAsync(context.Pool, context.Settings.Port, name, force, CancellationToken.None).GetAwaiter().GetResult();
+            .RemoveAsync(context.Pool, context.Settings.Port, name, force, context.Settings.PublishWait, progress, CancellationToken.None).GetAwaiter().GetResult();
 
         var text = new List<string> { $"Image {removal.Name} removed." };
         if (removal.Branches.Count > 0)
@@ -330,8 +330,8 @@ internal static partial class ImageCommands
         Console.CancelKeyPress += OnCancel;
         try
         {
-            var exported = new ImageExporter(services.Runtime, services.EngineName) { Progress = progress }
-                .ExportAsync(context.Pool, name, full, force, cancel.Token).GetAwaiter().GetResult();
+            var exported = new ImageExporter(services.Runtime, services.Connector, redactor, services.EngineName) { Progress = progress }
+                .ExportAsync(context.Pool, name, full, force, context.Settings.Port, cancel.Token).GetAwaiter().GetResult();
             return DescribeExport(exported, to);
         }
         catch (OperationCanceledException)
@@ -364,8 +364,8 @@ internal static partial class ImageCommands
         var store = services.StoreOf(url, secrets, redactor);
         try
         {
-            var exported = new ImageExporter(services.Runtime, services.EngineName) { Progress = progress }
-                .ExportToStoreAsync(context.Pool, name, store, force, cancel.Token).GetAwaiter().GetResult();
+            var exported = new ImageExporter(services.Runtime, services.Connector, redactor, services.EngineName) { Progress = progress }
+                .ExportToStoreAsync(context.Pool, name, store, force, context.Settings.Port, cancel.Token).GetAwaiter().GetResult();
             return DescribeExport(exported, url.Url);
         }
         catch (OperationCanceledException)

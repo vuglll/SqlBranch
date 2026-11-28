@@ -372,3 +372,24 @@ allowed to remove that image during the unfinished upgrade; use `--force` if it
 has branches. Then rerun the upgrade. `teardown --force` also works during an
 unfinished upgrade and on format 2, removing the temporary files and `.ids`
 along with the rest of SqlBranch's pool contents.
+
+### Image locks on finished format-2 pools
+
+Commands take locks in this order when they need more than one: branch,
+writer reservation (`sqlbranch:image:<name>`), catalog
+(`sqlbranch:catalog:<name>`), then export (`sqlbranch:export:<versionId>`).
+
+Creates and resets hold the catalog lock shared from version selection
+through the branch record write. An exclusive catalog hold makes create,
+reset and export retry every 250 ms for up to 30 seconds, then exit 1 with
+`catalog_busy` naming the image. Format 1 uses the image lock for create and
+reset. The upgrade fence continues to govern writes during an unfinished
+upgrade.
+
+Publication and removal poll for the exclusive catalog lock without
+queueing, so new creates and resets can proceed while a writer waits. Each
+wait has its own `publishWait` deadline and reports progress to stderr when
+the wait starts and every 30 seconds. The writer keeps the exclusive catalog
+lock for its final check and rename, then releases it before cleanup. Any
+branch records needed under the hold are read in one batch. Adoption tries the
+writer reservation without waiting.

@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using SqlBranch.Core.Images;
 using SqlBranch.Core.Tests.Fakes;
 
 namespace SqlBranch.Core.Tests.Images;
@@ -117,7 +118,7 @@ public sealed partial class ImageBuildTests
         _world.Runtime.ExecHandler = (container, command) =>
         {
             var script = command.Count >= 3 ? command[2] : "";
-            if (script == SqlBranch.Core.Images.ImageCatalog.ListingScript)
+            if (script is ImageCatalog.ListingScript or ImageCatalog.ListingWithBranchBatchScript)
             {
                 return FakeContainerRuntime.Ok(_catalogFile == "none" ? "SQLBRANCH_POOLCRED|2"
                     : $"SQLBRANCH_POOLCRED|2\nSQLBRANCH_CATALOG|shop|{_catalogFile}");

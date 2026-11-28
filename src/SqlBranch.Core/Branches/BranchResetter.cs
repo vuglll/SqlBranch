@@ -73,25 +73,9 @@ public sealed class BranchResetter
                 $"The record of branch '{name}' ({BranchPaths.Json(name)}) cannot be read, so SqlBranch does not know which image to reset it from. Remove the branch with 'sqlbranch branch rm {name}'.");
         }
 
-        // 1. The image exists. Shared: other creates and resets from it run together, while 'image rm' waits.
         var image = record.Image;
-        if (!await EngineLocks.TryTakeSharedAsync(engine.Session, EngineLocks.Image(image), cancellationToken).ConfigureAwait(false))
-        {
-            // An upgrade holds every existing image's lock while it waits (design D8): say so, not "being built or removed".
-            await engine.RecheckFormatAsync(cancellationToken).ConfigureAwait(false);
-            // An image an older client wrote may have to be adopted by this command, which does not wait for the lock (design D7).
-            if (engine.PoolFormat >= 2 && record.BaseKnown is null &&
-                await ImageAdoption.BusyIfUnadoptedAsync(_runtime, _engineName, image, cancellationToken).ConfigureAwait(false) is { } busy)
-            {
-                throw busy;
-            }
-
-            throw new SqlBranchException(ErrorCodes.OperationFailed,
-                $"Another command is building or removing the image '{image}'. Wait for it to finish, then run the command again.");
-        }
-
-        // The format may have changed since the first read (design D8); nothing has been changed yet.
-        await engine.RecheckFormatAsync(cancellationToken).ConfigureAwait(false);
+        var catalogLocks = new CatalogLocks(_time);
+        await engine.TakeImageReadLockAsync(image, record.BaseKnown is null, catalogLocks, cancellationToken).ConfigureAwait(false);
 
         if (latest)
         {
@@ -144,7 +128,7 @@ public sealed class BranchResetter
         // adoption refuses when the image is no longer that one.
         if (engine.PoolFormat >= 2 && version is null && record.BaseKnown is null)
         {
-            var adopted = await ImageAdoption.AdoptAsync(_runtime, _engineName, engine.Session, image, found!, commandStart, cancellationToken).ConfigureAwait(false);
+            var adopted = await ImageAdoption.AdoptAsync(_runtime, _engineName, engine.Session, image, found!, commandStart, catalogLocks, cancellationToken).ConfigureAwait(false);
             manifest = adopted.Manifest;
             imageDirectory = adopted.Directory;
             version = adopted.Id;

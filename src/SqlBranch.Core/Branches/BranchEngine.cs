@@ -53,6 +53,45 @@ internal sealed class BranchEngine : IAsyncDisposable
         PoolFormat = Credentials.Format;
     }
 
+    /// <summary>Takes the image read lock after the branch lock and keeps it through the record write.</summary>
+    internal async Task TakeImageReadLockAsync(string image, bool mayAdopt, CatalogLocks locks, CancellationToken cancellationToken)
+    {
+        if (PoolFormat >= 2)
+        {
+            await locks.TakeSharedAsync(Session, image, cancellationToken).ConfigureAwait(false);
+            await RecheckFormatAsync(cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        var imageLock = EngineLocks.Image(image);
+        var tookImageLock = await EngineLocks.TryTakeSharedAsync(Session, imageLock, cancellationToken).ConfigureAwait(false);
+        // An upgrade holds the format-1 image lock while it waits. Re-read before reporting a conflict.
+        await RecheckFormatAsync(cancellationToken).ConfigureAwait(false);
+        if (PoolFormat < 2)
+        {
+            if (!tookImageLock)
+            {
+                throw new SqlBranchException(ErrorCodes.OperationFailed,
+                    $"Another command is building or removing the image '{image}'. Wait for it to finish, then run the command again.");
+            }
+
+            return;
+        }
+
+        if (tookImageLock)
+        {
+            await EngineLocks.ReleaseAsync(Session, imageLock, cancellationToken).ConfigureAwait(false);
+        }
+        else if (mayAdopt &&
+            await ImageAdoption.BusyIfUnadoptedAsync(_runtime, _engineName, image, cancellationToken).ConfigureAwait(false) is { } busy)
+        {
+            throw busy;
+        }
+
+        // The upgrade finished between the first read and the lock attempt.
+        await locks.TakeSharedAsync(Session, image, cancellationToken).ConfigureAwait(false);
+    }
+
     internal void RequireFormat2() => PoolUpgradeGuard.RequireFormat2(Credentials);
 
     public IContainerRuntime Runtime => _runtime;
