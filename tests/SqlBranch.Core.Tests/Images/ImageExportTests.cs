@@ -790,12 +790,39 @@ public sealed class ImageExportTests : IDisposable
         _hasIdDirectory = idDirectoryOnly;
         _catalogJson = idDirectoryOnly ? null : Format2Pool.Catalog("shop", Format2Pool.VersionId("shop"));
 
+        AssertExportCredentialError($"The engine credentials file in {FakeInitHost.PoolDir} is not valid.");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_newer_pool_format_refuses_export(bool hasCatalog)
+    {
+        _world.Host.CredentialsJson = new CredentialsFile(3, "sa", Format2Pool.Password).ToJson();
+        _catalogJson = hasCatalog ? Format2Pool.Catalog("shop", Format2Pool.VersionId("shop")) : null;
+
+        AssertExportCredentialError($"The pool {FakeInitHost.PoolDir} uses format 3, which this sqlbranch does not read. " +
+            "Update the sqlbranch tool and the SqlBranch.Testing package.");
+    }
+
+    [Fact]
+    public void Missing_credentials_with_format_2_content_refuse_export()
+    {
+        _world.Host.CredentialsJson = null;
+        _catalogJson = Format2Pool.Catalog("shop", Format2Pool.VersionId("shop"));
+
+        AssertExportCredentialError($"The engine credentials are missing from {FakeInitHost.PoolDir}. " +
+            "Run 'sqlbranch teardown --force' and 'sqlbranch init' to start again.");
+    }
+
+    private void AssertExportCredentialError(string message)
+    {
         var run = Command("shop", "--to", "shop.sbimg");
 
         Assert.Equal(1, run.Exit);
         var error = run.Json.GetProperty("error");
         Assert.Equal("operation_failed", error.GetProperty("code").GetString());
-        Assert.Contains($"The engine credentials file in {FakeInitHost.PoolDir} is not valid.", error.GetProperty("message").GetString(), StringComparison.Ordinal);
+        Assert.Equal(message, error.GetProperty("message").GetString());
         Assert.Empty(_world.Connector.TakenLocks);
         Assert.Empty(_world.Runtime.StreamExecs);
         Assert.Empty(Directory.GetFiles(_folder));
@@ -808,16 +835,17 @@ public sealed class ImageExportTests : IDisposable
         _catalogJson = Format2Pool.Catalog("shop", Format2Pool.VersionId("shop"));
         var exec = _world.Runtime.ExecHandler;
         _world.Runtime.ExecHandler = (container, command) => command.Count >= 3 && command[2] == EngineCredentials.RereadScript
-            ? FakeContainerRuntime.Fail(1, "credentials read failed") : exec(container, command);
+            ? FakeContainerRuntime.Fail(1, "credentials exec failed") : exec(container, command);
         var run = _world.Runtime.RunHandler;
         var reads = 0;
         _world.Runtime.RunHandler = spec => FakeContainerRuntime.ScriptOf(spec).Contains("SQLBRANCH_CREDENTIALS=", StringComparison.Ordinal) && ++reads == 1
-            ? FakeContainerRuntime.Fail(1, "credentials read failed") : run(spec);
+            ? FakeContainerRuntime.Fail(7, "credentials read failed") : run(spec);
 
         var error = await Assert.ThrowsAsync<SqlBranchException>(() => Export(Dest()));
 
         Assert.Equal(ErrorCodes.OperationFailed, error.Code);
-        Assert.Contains("credentials file", error.Message, StringComparison.Ordinal);
+        Assert.Equal($"Could not read the engine credentials from {FakeInitHost.PoolDir} (exit code 7). " +
+            "The read through the engine failed too: exit code 1: credentials exec failed", error.Message);
         Assert.Empty(_world.Runtime.StreamExecs);
         Assert.Empty(Directory.GetFiles(_folder));
     }

@@ -145,15 +145,17 @@ public sealed class ImageExporter
     {
         NameRules.ValidateImage(name);
         var engine = ImageCatalog.RequireRunningEngine(pool);
-        CredentialsFile? credentials;
+        CredentialsFile? credentials = null;
+        SqlBranchException? credentialsReadError = null;
         try
         {
-            credentials = await EngineCredentials.ReadThroughEngineAsync(_runtime, _engineName, engine.Image, pool.Location, cancellationToken).ConfigureAwait(false);
+            credentials = await EngineCredentials.ReadThroughEngineAsync(_runtime, _engineName, engine.Image, pool.Location, cancellationToken).ConfigureAwait(false)
+                ?? throw EngineCredentials.MissingFile(pool.Location);
         }
-        catch (SqlBranchException ex) when (ex.Code == ErrorCodes.OperationFailed)
+        catch (SqlBranchException ex) when (ex.Code == ErrorCodes.OperationFailed && !ex.IsUnsupportedPoolFormat)
         {
             // The legacy listing accepts unreadable credentials when there is no format-2 metadata.
-            credentials = null;
+            credentialsReadError = ex;
         }
 
         if (!PoolUpgradeGuard.IsFinishedFormat2(credentials))
@@ -161,7 +163,7 @@ public sealed class ImageExporter
             // A listing can read format-2 metadata without an engine session. Export needs
             // validated credentials before selecting a version it must protect with locks.
             var listing = await new ImageCatalog(_runtime, _engineName).ListAsync(pool.Location, credentials, batchBranches: false,
-                cancellationToken, requireValidatedCredentials: true).ConfigureAwait(false);
+                cancellationToken, credentialsReadError: credentialsReadError).ConfigureAwait(false);
             var entry = listing.Images.FirstOrDefault(i => i.Name == name) ?? throw ImageNotFound(name);
             if (entry.CatalogReadable == false)
             {

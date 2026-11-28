@@ -53,7 +53,10 @@ public static class EngineCredentials
     internal static async Task<CredentialsFile> ReadRequiredFileAsync(
         IContainerRuntime runtime, string image, PoolLocation pool, CancellationToken cancellationToken) =>
         await ReadFileAsync(runtime, image, pool, cancellationToken).ConfigureAwait(false)
-        ?? throw new SqlBranchException(ErrorCodes.OperationFailed,
+        ?? throw MissingFile(pool);
+
+    internal static SqlBranchException MissingFile(PoolLocation pool) =>
+        new(ErrorCodes.OperationFailed,
             $"The engine credentials are missing from {pool}. Run 'sqlbranch teardown --force' and 'sqlbranch init' to start again.");
 
     private static async Task<CredentialsFile?> ReadFileCoreAsync(
@@ -279,7 +282,7 @@ public sealed record CredentialsFile(int Format, string User, string Password, U
             {
                 throw new SqlBranchException(ErrorCodes.OperationFailed,
                     $"The pool {pool} uses format {format.ToString(System.Globalization.CultureInfo.InvariantCulture)}, which this sqlbranch does not read. " +
-                    "Update the sqlbranch tool and the SqlBranch.Testing package.");
+                    "Update the sqlbranch tool and the SqlBranch.Testing package.") { IsUnsupportedPoolFormat = true };
             }
 
             if (format < 2)

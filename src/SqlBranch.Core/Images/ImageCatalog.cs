@@ -1,5 +1,6 @@
 using System.Formats.Tar;
 using System.Globalization;
+using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Text.Json;
 using SqlBranch.Core.Containers;
@@ -140,7 +141,7 @@ public sealed class ImageCatalog
         ListAsync(pool, credentials, batchBranches: false, cancellationToken);
 
     internal async Task<ImageListing> ListAsync(PoolLocation? pool, CredentialsFile? credentials, bool batchBranches,
-        CancellationToken cancellationToken, bool versionWarnings = false, bool requireValidatedCredentials = false)
+        CancellationToken cancellationToken, bool versionWarnings = false, SqlBranchException? credentialsReadError = null)
     {
         var script = batchBranches ? ListingWithBranchBatchScript : ListingScript;
         var result = await _runtime.ExecAsync(_engineName, ["sh", "-c", script], cancellationToken).ConfigureAwait(false);
@@ -213,9 +214,9 @@ public sealed class ImageCatalog
         }
         else if (pool is not null && (catalogs.Count > 0 || result.StdOut.Contains("SQLBRANCH_FORMAT2CONTENT", StringComparison.Ordinal)))
         {
-            if (requireValidatedCredentials)
+            if (credentialsReadError is not null)
             {
-                throw new SqlBranchException(ErrorCodes.OperationFailed, $"The engine credentials file in {pool} is not valid.");
+                ExceptionDispatchInfo.Throw(credentialsReadError);
             }
 
             var engine = await _runtime.InspectAsync(_engineName, cancellationToken).ConfigureAwait(false)

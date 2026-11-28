@@ -539,8 +539,10 @@ public sealed partial class ImageBuildTests
 
     private void AssertStatusIsClean()
     {
-        var status = _world.Run("status");
+        var status = _world.Run("status", "--format", "json");
         Assert.True(status.Exit == 0, status.Out + status.Err);
+        using var report = JsonDocument.Parse(status.Out);
+        Assert.Empty(report.RootElement.GetProperty("mismatches").EnumerateArray());
     }
 
     [Fact]
