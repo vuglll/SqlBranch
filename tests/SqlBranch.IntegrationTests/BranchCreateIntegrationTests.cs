@@ -283,7 +283,11 @@ public sealed partial class BranchCreateIntegrationTests(ImageEngineFixture fixt
                 Assert.True(await EngineLocks.TryTakeSharedAsync(running, EngineLocks.Image("shop"), cts.Token));
                 var remove = World.RunCli("image", "rm", "shop", "--force", "--format", "json");
                 Assert.Equal(1, remove.Exit);
-                Assert.Contains("Another command is working on the image", ErrorMessage(remove.Out), StringComparison.Ordinal);
+                // Format 1 keeps the 0.2.2 text. A finished format-2 pool reports catalog_busy, and a bare shared lock has no writer marker (design D9).
+                var expected = EngineWorld.RequestedPoolFormat == 2
+                    ? "The image 'shop' is busy: another operation of 'shop' is running."
+                    : "Another command is working on the image";
+                Assert.Contains(expected, ErrorMessage(remove.Out), StringComparison.Ordinal);
                 Assert.Equal("1", await InPoolAsync("ls /pool/images/shop/manifest.json | wc -l"));
             }
 
@@ -292,9 +296,19 @@ public sealed partial class BranchCreateIntegrationTests(ImageEngineFixture fixt
             {
                 Assert.True(await EngineLocks.TryTakeAsync(exclusiveHolder, EngineLocks.Image("shop"), cts.Token));
                 var refused = World.RunCli("branch", "create", "pr-c", "--from", "shop", "--format", "json");
-                Assert.Equal(1, refused.Exit);
-                Assert.Contains("building or removing the image 'shop'", ErrorMessage(refused.Out), StringComparison.Ordinal);
-                Assert.Equal(string.Empty, await InPoolAsync("ls /pool/branches/pr-c 2>/dev/null"));
+                if (EngineWorld.RequestedPoolFormat == 2)
+                {
+                    // On a finished format-2 pool a create takes the catalog lock shared instead of the image lock (design D6/D9 lock table),
+                    // so a writer that holds the image lock does not keep a create out.
+                    Assert.Equal(0, refused.Exit);
+                    await DropBranchAsync("pr-c");
+                }
+                else
+                {
+                    Assert.Equal(1, refused.Exit);
+                    Assert.Contains("building or removing the image 'shop'", ErrorMessage(refused.Out), StringComparison.Ordinal);
+                    Assert.Equal(string.Empty, await InPoolAsync("ls /pool/branches/pr-c 2>/dev/null"));
+                }
             }
         }
         finally

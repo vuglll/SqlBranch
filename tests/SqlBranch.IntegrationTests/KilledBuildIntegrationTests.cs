@@ -117,7 +117,21 @@ public sealed class KilledBuildIntegrationTests(ImageEngineFixture fixture, ITes
             Assert.Equal(mismatches.Count, 1 + listed.Count);
             // No image: a manifest is what makes one. (A kill that lands after the seal started leaves an empty
             // image folder; see docs/feature-drafts.md.)
-            Assert.Equal(string.Empty, await InPoolAsync("ls /pool/images/*/manifest.json 2>/dev/null"));
+            var manifest = await InPoolAsync("ls /pool/images/*/manifest.json 2>/dev/null");
+            if (EngineWorld.RequestedPoolFormat == 2 && manifest.Length > 0)
+            {
+                // A format-2 first version is published by one rename (D5), so a top-level manifest means the commit point was passed:
+                // the kill landed after the restore on a loaded machine. That is a published image with a leftover staging folder, never
+                // a manifest without its catalog and data.
+                output.WriteLine("The kill landed after the commit point; checking the image is whole.");
+                Assert.Equal("/pool/images/killed/manifest.json", manifest);
+                Assert.Equal("1", await InPoolAsync("ls /pool/images/killed/catalog.json | wc -l"));
+                Assert.Equal("1", await InPoolAsync("ls /pool/images/killed/data 2>/dev/null | head -1 | wc -l"));
+            }
+            else
+            {
+                Assert.Equal(string.Empty, manifest);
+            }
         }
         finally
         {
