@@ -418,3 +418,125 @@ disappears from list and export fails with `image_not_found`.
 Cleanup: `NEW teardown --force` (exit 0) removed the engine container, the
 databases and the pool file. `docker ps -a` and `docker volume ls` were empty
 and `/var/lib/sqlbranch` was gone. No `sqlbranch-it-*` container was touched.
+
+## Integration checks, task group 10 (run 2026-11-29)
+
+Environment for `add-image-refresh` was macOS aarch64 with Docker Desktop.
+Each matrix leg ran `dotnet test` on the whole solution at `c671ca8` with
+`SQLBRANCH_IT=1`, `SQLBRANCH_IT_IMAGE=ubuntu:24.04` and
+`SQLBRANCH_IT_POOL_FORMAT=1` or `2`. The default backend was managed loop-xfs
+(thin). The copy legs set `SQLBRANCH_IT_POOL_BACKEND=plain`.
+
+### 10.2 Full-suite matrix at `c671ca8`
+
+| Pool format | Backend (clone mode) | Integration passed | Skipped | Failed | Integration duration | Log |
+|---|---|---:|---:|---:|---|---|
+| 1 | loop-xfs (thin) | 198 | 10 | 0 | 1 h 20 m | `matrix-f1-default.log` |
+| 1 | plain (copy) | 175 | 32 | 1 | 54 m 1 s | `matrix-f1-plain.log` |
+| 2 | loop-xfs (thin) | 197 | 8 | 3 | 1 h 47 m | `matrix-f2-default.log` |
+| 2 | plain (copy) | 175 | 30 | 3 | 1 h 29 m | `matrix-f2-plain.log` |
+
+In every leg `SqlBranch.Core.Tests` passed 1,809 with 1 skipped, and
+`SqlBranch.Testing.Tests` passed all 15. The three sample projects
+(`XunitSample`, `MSTestSample`, `NUnitSample`) failed in the suite because they
+need a default engine with a `shop` image.
+
+**Task 10.3 sample results (separate runs): pending.**
+
+#### Failures and fixes
+
+The integration failures came from test expectations, timing and fixtures.
+
+- Both copy legs failed `Spike_1_1_outer_disk_exhaustion_under_a_loop_xfs_pool_file`
+  because `[IntegrationFact]` reported its `SkipTestException` as a failure.
+  `[IntegrationThinFact]` lets the test report the managed-pool requirement
+  as a skip (`2f392e2`).
+- Both format-2 legs hit the legacy busy-text assertion in
+  `BranchCreateIntegrationTests`. The revised test expects `catalog_busy` and
+  the format-2 message from `image rm`, and checks that `branch create` can
+  take the shared catalog lock while the image lock is held exclusively and
+  records the current `imageVersion` (D6/D9, `b019d47`, `9ded863`).
+- On format-2 thin, the `KilledBuildIntegrationTests` kill landed after
+  publication under load. The test uses a larger restore, checks the whole
+  image after a late attempt (including the catalog on format 2), retries
+  once and skips if both attempts are late (`9ded863`, `34eefc5`).
+- On both format-2 legs, `AzuriteSourceIntegrationTests` failed the Blob
+  build. `ImageRefreshCrash13IntegrationTests` restarts the shared engine
+  container, which regenerates `/etc/hosts`. The crash probe now restores the
+  Azurite host entry after each restart (`c0ac69b`).
+- The earlier full run at `bcb11e9` also had refresh probes asserting format 2
+  in a format-1 run (gated with `IntegrationFormat2Fact` in `2c94816`) and a
+  `ManagedPoolIntegrationTests` no-helper-container failure caused by a
+  container from a parallel run. Matrix runs must be serial.
+
+#### Format-specific tests
+
+The four logs' `[SKIP]` lines match the format gates below. The skip reasons
+come from the test attributes and helpers. The four real-cloud opt-in cases
+were skipped in every leg.
+
+| Required starting format | Tests | Reason |
+|---|---|---|
+| 1 | `PoolUpgradeIntegrationTests.A_format_1_pool_with_images_and_branches_upgrades_without_touching_data_and_reports_format_2` | Verifies the upgrade of existing images and branches. The format-2 fixture would already be upgraded. |
+| 1 | `Walk_other_commands_do_not_upgrade_then_throughput_then_list_and_export_on_format_2` in `PoolFormatRecheckThinIntegrationTests` and `PoolFormatRecheckCopyIntegrationTests` | Checks that ordinary commands leave format 1 intact, measures throughput before and after the upgrade, then checks list and export on format 2. |
+| 2 | `NightlyRoundTripIntegrationTests.MinIO_nightly_round_trip` and `Azurite_nightly_round_trip` | Both pools must already support versioned replacement, prune and `reset --latest`. |
+| 2 | `ImageRefreshSpace11IntegrationTests.Spike_1_1_phase_table_and_pool_exhaustion` | Measures space and exhaustion for the refresh phases on an upgraded pool. |
+| 2 | `ImageRefreshWorkload12IntegrationTests.Spike_1_2_workload_locks_and_prune_hold` | Exercises the refresh workload, catalog locking and prune hold on an upgraded pool. |
+| 2 | `ImageRefreshCrash13IntegrationTests.Spike_1_3_crash_matrix` | Exercises version publication and prune crash points on an upgraded pool. |
+
+`ReplaceBuildIntegrationTests`, `ResetLatestIntegrationTests` and
+`ImagePruneIntegrationTests` call `RequireFormat2` to upgrade in the test, so
+they run in both requested formats. `CatalogLockIntegrationTests`,
+`Format2BuildIntegrationTests`, `FixtureFormat2IntegrationTests`,
+`PoolAdoptionIntegrationTests` and `UnreadableCatalogIntegrationTests` also
+prepare format 2 when needed. `RefreshGateIntegrationTests` and the unfinished
+upgrade case in `PoolUpgradeTeardownIntegrationTests` use dedicated format-1
+pools. The `RequestedPoolFormat` branches in `BranchCreateIntegrationTests`
+and `KilledBuildIntegrationTests` select assertions for each format.
+
+#### Thin-only and managed-pool skips in copy mode
+
+- `BranchCreateIntegrationTests` (12 in `BranchThinIntegrationTests.cs`)
+  covers thin clone isolation and growth, branch list/connect/remove/reset
+  and prune, survival after image removal, `DBCC CHECKDB`, and copy branches
+  on a thin pool.
+- `BranchCopyModeIntegrationTests` deliberately reports the thin growth
+  assertion as skipped in its own copy fixture in all four legs.
+- `EngineInitIntegrationTests` (4) checks managed init and doctor output,
+  the 8 KiB copy-on-write hint and ownership, and remount on engine start.
+- `ManagedPoolIntegrationTests` checks thin mode and helper cleanup.
+  `LargePoolIntegrationTests` checks 100 GB managed pool sizing on Docker
+  Desktop.
+- `TeardownIntegrationTests` (2), `TeardownWithImagesIntegrationTests` and
+  `PoolUpgradeTeardownIntegrationTests` check managed-pool teardown,
+  including unmounted pools, images and an interrupted upgrade.
+- `ImageRefreshExhaust11IntegrationTests` needs managed loop-xfs for the
+  outer-disk exhaustion probe. Both copy legs recorded it as a failure at
+  `c671ca8`. The skip fix is `2f392e2`.
+
+#### Targeted rerun at c0ac69b
+
+Results for the changed classes are pending.
+
+| Pool format | Backend (clone mode) | Result |
+|---|---|---|
+| 1 | loop-xfs (thin) | Pending |
+| 1 | plain (copy) | Pending |
+| 2 | loop-xfs (thin) | Pending |
+| 2 | plain (copy) | Pending |
+
+### 10.1 Nightly round trip at `c671ca8`
+
+`NightlyRoundTripIntegrationTests` passed both MinIO and Azurite cases on
+format 2 thin (2/2, 2 m 22 s) and format 2 copy (2/2, 1 m 43 s).
+Each case builds and masks a cloud backup, exports and imports with
+`--replace` into a second pool, and checks prune and masked consumer rows.
+The branch keeps its edits until reset. Plain reset restores the pinned
+version and `reset --latest` restores the refreshed version. The wrong-secret
+cases check cleanup and preservation of the published version.
+
+The tests checked text and JSON output, errors, manifests, logs and child
+argv for sentinel secrets. They also scanned both pools for every sentinel
+using `grep -rlF -f - /pool` as root with patterns on stdin, and searched
+the exported archive bytes. The real Azure Blob and S3 release gates stay
+open.
