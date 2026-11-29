@@ -441,7 +441,25 @@ In every leg `SqlBranch.Core.Tests` passed 1,809 with 1 skipped, and
 (`XunitSample`, `MSTestSample`, `NUnitSample`) failed in the suite because they
 need a default engine with a `shop` image.
 
-**Task 10.3 sample results (separate runs): pending.**
+**Task 10.3 (run 2026-11-29 at `f6d43fe`, from a clean tree).** `git clean -xfd`
+left no untracked file; `dotnet clean`, then `dotnet build -warnaserror` gave
+0 warnings and 0 errors; `dotnet test` without Docker passed Core.Tests 1809
+(1 skipped) and Testing.Tests 15. A Release publish of this build ran `init` on
+the default managed loop-xfs pool (thin, 60 GB pool file) and built `shop` from a
+one-script folder. With `SQLBRANCH_IT=1` the three samples passed 1 of 1 each
+(`XunitSample`, `MSTestSample`, `NUnitSample`). Bench, `tools/bench/clone-bench.sh
+shop 5` with `SQLBRANCH` pointing at the published binary, thin mode, engine
+under emulation on aarch64:
+
+| Pool format | Creates | Average | Pool growth |
+|---|---|---|---|
+| 1 | 5 | 1.52 s (1.46-1.64 s) | 1.3 MiB, 260 KiB per branch |
+| 2 (after `pool upgrade --yes`) | 5 | 1.55 s (1.40-1.71 s) | 1.2 MiB, 248 KiB per branch |
+
+`XunitSample` passed again on the upgraded pool. `teardown --force` exited 0, and
+no SqlBranch container or volume remained. The full integration suite with
+`SQLBRANCH_IT=1` was not run a fifth time for 10.3: the four matrix legs above and
+the targeted rerun at `c0ac69b` cover it.
 
 #### Failures and fixes
 
