@@ -516,14 +516,19 @@ and `KilledBuildIntegrationTests` select assertions for each format.
 
 #### Targeted rerun at c0ac69b
 
-Results for the changed classes are pending.
+The classes changed after `c671ca8` and every class that shares the cloud
+source fixture, run serially with nothing else on Docker (filter: BranchCreate,
+KilledBuild, ImageRefreshExhaust11, ImageRefreshCrash13, ImageRefreshSpace11,
+ImageRefreshWorkload12, AzuriteSource, MinioSource, MinioSecretLeak,
+BacpacProvider, ImageArchive*, ImageCloudArchive, ImageFileArchive,
+NightlyRoundTrip). No SqlBranch container was left afterwards.
 
 | Pool format | Backend (clone mode) | Result |
 |---|---|---|
-| 1 | loop-xfs (thin) | Pending |
-| 1 | plain (copy) | Pending |
-| 2 | loop-xfs (thin) | Pending |
-| 2 | plain (copy) | Pending |
+| 1 | loop-xfs (thin) | 55 passed, 7 skipped, 0 failed (15 m 6 s) |
+| 1 | plain (copy) | 42 passed, 20 skipped, 0 failed (10 m 6 s) |
+| 2 | loop-xfs (thin) | 60 passed, 2 skipped, 0 failed (44 m 16 s) |
+| 2 | plain (copy) | 47 passed, 15 skipped, 0 failed (37 m 53 s) |
 
 ### 10.1 Nightly round trip at `c671ca8`
 
