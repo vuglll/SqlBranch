@@ -68,8 +68,14 @@ public sealed class KilledBuildIntegrationTests(ImageEngineFixture fixture, ITes
     }
 
     /// <summary>Kills the client, then waits for the engine to notice (the locks go with the session) and returns what status then says.</summary>
-    private async Task<(JsonElement Root, List<JsonElement> Mismatches)> KillAndReadStatusAsync(CliProcess build)
+    private async Task<(JsonElement Root, List<JsonElement> Mismatches)?> KillAndReadStatusAsync(CliProcess build, string name)
     {
+        if (build.HasExited)
+        {
+            // The build finished by itself before the kill: late.
+            return null;
+        }
+
         build.Kill();
         var clock = Stopwatch.StartNew();
         (int Exit, string Out) after;
@@ -79,6 +85,11 @@ public sealed class KilledBuildIntegrationTests(ImageEngineFixture fixture, ITes
             await Task.Delay(1000);
             var run = World.RunCli("status", "--format", "json");
             after = (run.Exit, run.Out);
+            if (after.Exit == 0 && (await InPoolAsync($"ls /pool/images/{name}/manifest.json 2>/dev/null")).Length > 0)
+            {
+                // Status is clean and the image exists: the build had finished, so the kill hit nothing. Late.
+                return null;
+            }
         }
         while (after.Exit == 0);
 
@@ -123,14 +134,15 @@ public sealed class KilledBuildIntegrationTests(ImageEngineFixture fixture, ITes
 
             // The restore of the big file has to outlast this status run (about two seconds), or the kill lands late.
             AssertStatusSeesARunningBuild();
-            var (_, mismatches) = await KillAndReadStatusAsync(build);
+            var killed = await KillAndReadStatusAsync(build, name);
             var manifest = await InPoolAsync($"ls /pool/images/{name}/manifest.json 2>/dev/null");
-            if (EngineWorld.RequestedPoolFormat == 2 && manifest.Length > 0)
+            if (killed is null || manifest.Length > 0)
             {
                 await AssertPublishedWholeAsync(name);
                 return false;
             }
 
+            var mismatches = killed.Value.Mismatches;
             // The staging folder is always left. The engine drops a half-restored database when its client goes away
             // during the RESTORE statement, so that case leaves no database; whatever database is there is listed.
             var folder = Assert.Single(mismatches, m => m.GetProperty("kind").GetString() == "build_folder");
@@ -150,17 +162,22 @@ public sealed class KilledBuildIntegrationTests(ImageEngineFixture fixture, ITes
         }
     }
 
-    /// <summary>A kill after the commit point leaves a whole image: manifest, data and a catalog whose current version is its only one.</summary>
+    /// <summary>A kill after the commit point leaves a whole image: manifest, data and (format 2) a catalog whose current version is its only one.</summary>
     private async Task AssertPublishedWholeAsync(string name)
     {
         // The build may still be finishing when it is killed; give the rename a moment to be either done or never done.
         await Task.Delay(1000);
-        Assert.Equal($"/pool/images/{name}/manifest.json", await InPoolAsync($"ls /pool/images/{name}/manifest.json"));
+        Assert.Equal($"/pool/images/{name}/manifest.json", await InPoolAsync($"ls /pool/images/{name}/manifest.json 2>/dev/null"));
         Assert.Equal("1", await InPoolAsync($"ls /pool/images/{name}/data | head -1 | wc -l"));
-        var catalog = JsonDocument.Parse(await InPoolAsync($"cat /pool/images/{name}/catalog.json")).RootElement;
-        var current = catalog.GetProperty("current").GetString();
-        Assert.StartsWith(name + "@", current, StringComparison.Ordinal);
-        Assert.Equal(current, Assert.Single(catalog.GetProperty("versions").EnumerateArray()).GetProperty("id").GetString());
+        if (EngineWorld.RequestedPoolFormat == 2)
+        {
+            // Format 1 writes no catalog.json.
+            var catalog = JsonDocument.Parse(await InPoolAsync($"cat /pool/images/{name}/catalog.json")).RootElement;
+            var current = catalog.GetProperty("current").GetString();
+            Assert.StartsWith(name + "@", current, StringComparison.Ordinal);
+            Assert.Equal(current, Assert.Single(catalog.GetProperty("versions").EnumerateArray()).GetProperty("id").GetString());
+        }
+
         Assert.Equal(name, JsonDocument.Parse(await InPoolAsync($"cat /pool/images/{name}/manifest.json")).RootElement.GetProperty("name").GetString());
     }
 
