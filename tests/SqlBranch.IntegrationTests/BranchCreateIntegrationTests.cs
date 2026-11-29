@@ -288,6 +288,11 @@ public sealed partial class BranchCreateIntegrationTests(ImageEngineFixture fixt
                     ? "The image 'shop' is busy: another operation of 'shop' is running."
                     : "Another command is working on the image";
                 Assert.Contains(expected, ErrorMessage(remove.Out), StringComparison.Ordinal);
+                if (EngineWorld.RequestedPoolFormat == 2)
+                {
+                    Assert.Equal("catalog_busy", ErrorCode(remove.Out));
+                }
+
                 Assert.Equal("1", await InPoolAsync("ls /pool/images/shop/manifest.json | wc -l"));
             }
 
@@ -301,6 +306,10 @@ public sealed partial class BranchCreateIntegrationTests(ImageEngineFixture fixt
                     // On a finished format-2 pool a create takes the catalog lock shared instead of the image lock (design D6/D9 lock table),
                     // so a writer that holds the image lock does not keep a create out.
                     Assert.Equal(0, refused.Exit);
+                    Assert.Equal("1", await InPoolAsync("ls /pool/branches/pr-c/branch.json | wc -l"));
+                    var current = Parse(await InPoolAsync("cat /pool/images/shop/catalog.json")).GetProperty("current").GetString();
+                    Assert.StartsWith("shop@", current, StringComparison.Ordinal);
+                    Assert.Equal(current, Parse(await InPoolAsync("cat /pool/branches/pr-c/branch.json")).GetProperty("imageVersion").GetString());
                     await DropBranchAsync("pr-c");
                 }
                 else

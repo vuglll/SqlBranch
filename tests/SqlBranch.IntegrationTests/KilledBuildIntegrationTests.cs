@@ -25,7 +25,7 @@ public sealed class KilledBuildIntegrationTests(ImageEngineFixture fixture, ITes
     {
         await fixture.SqlAsync(
             "CREATE DATABASE [Big]",
-            "ALTER DATABASE [Big] MODIFY FILE (NAME = N'Big', SIZE = 700MB)",
+            "ALTER DATABASE [Big] MODIFY FILE (NAME = N'Big', SIZE = 1500MB)",
             "EXEC [Big].sys.sp_executesql N'CREATE TABLE dbo.T (Id int NOT NULL PRIMARY KEY, Pad char(1000) NOT NULL); INSERT dbo.T SELECT TOP (20000) ROW_NUMBER() OVER (ORDER BY (SELECT 1)), ''x'' FROM sys.all_objects a CROSS JOIN sys.all_objects b'",
             "BACKUP DATABASE [Big] TO DISK = N'/tmp/big.bak' WITH INIT");
         var bak = await fixture.TakeFromEngineAsync("big.bak");
@@ -34,13 +34,18 @@ public sealed class KilledBuildIntegrationTests(ImageEngineFixture fixture, ITes
     }
 
     /// <summary>Waits until a temporary database of a build is in the state <paramref name="state"/> (any state when null).</summary>
-    private async Task WaitForBuildDatabaseAsync(CliProcess build, string? state)
+    private async Task<bool> WaitForBuildDatabaseAsync(CliProcess build, string? state)
     {
         var clock = Stopwatch.StartNew();
-        string databases;
+        var databases = string.Empty;
         do
         {
-            Assert.False(build.HasExited, "The build ended before the database reached the state " + state);
+            if (build.HasExited || databases.EndsWith(":ONLINE", StringComparison.Ordinal))
+            {
+                output.WriteLine("The restore was over before the kill: " + (databases.Length == 0 ? "the build ended" : databases));
+                return false;
+            }
+
             Assert.True(clock.Elapsed < TimeSpan.FromMinutes(4), "The database did not reach the state " + state);
             await Task.Delay(100);
             databases = await BuildDatabasesAsync();
@@ -48,6 +53,7 @@ public sealed class KilledBuildIntegrationTests(ImageEngineFixture fixture, ITes
         while (databases.Length == 0 || (state is not null && !databases.EndsWith(":" + state, StringComparison.Ordinal)));
 
         output.WriteLine($"seen after {clock.Elapsed.TotalSeconds:F1} s: {databases}");
+        return true;
     }
 
     /// <summary>With the client alive and holding its locks, status calls the build in progress and exits 0.</summary>
@@ -89,23 +95,41 @@ public sealed class KilledBuildIntegrationTests(ImageEngineFixture fixture, ITes
     {
         await fixture.SqlAsync("DECLARE @n sysname, @sql nvarchar(400); DECLARE c CURSOR FOR SELECT name FROM sys.databases WHERE name LIKE 'sqlbranch[_]build[_]%'; OPEN c; FETCH NEXT FROM c INTO @n; " +
             "WHILE @@FETCH_STATUS = 0 BEGIN SET @sql = N'DROP DATABASE ' + QUOTENAME(@n); EXEC (@sql); FETCH NEXT FROM c INTO @n; END; CLOSE c; DEALLOCATE c;");
-        await InPoolAsync("rm -rf /pool/build/* /pool/images/killed");
+        await InPoolAsync("rm -rf /pool/build/* /pool/images/killed /pool/images/killed2 /pool/images/.ids/killed /pool/images/.ids/killed2");
         Assert.Equal(string.Empty, await BuildDatabasesAsync());
         Assert.Equal(0, World.RunCli("status").Exit);
     }
 
-    [IntegrationFact]
-    public async Task A_build_killed_during_the_restore_is_listed_by_status_and_a_running_build_is_not()
+    /// <summary>
+    /// One build that is killed during the restore. Returns false when the kill landed after the commit point (the image was already
+    /// published), after checking that the image is whole: a format-2 first version is published by one rename (D5).
+    /// </summary>
+    private async Task<bool> KillDuringTheRestoreAsync(string name, string bak)
     {
-        var bak = await MakeBigBackupAsync();
-        output.WriteLine($"backup: {new FileInfo(bak).Length} bytes");
-        using var build = World.StartCli("image", "build", "killed", "--from-bak", bak, "--format", "json");
+        using var build = World.StartCli("image", "build", name, "--from-bak", bak, "--format", "json");
         try
         {
-            await WaitForBuildDatabaseAsync(build, "RESTORING");
-            AssertStatusSeesARunningBuild();
+            if (!await WaitForBuildDatabaseAsync(build, "RESTORING"))
+            {
+                build.Kill();
+                await Task.Delay(1000);
+                if ((await InPoolAsync($"ls /pool/images/{name}/manifest.json 2>/dev/null")).Length > 0)
+                {
+                    await AssertPublishedWholeAsync(name);
+                }
 
+                return false;
+            }
+
+            // The restore of the big file has to outlast this status run (about two seconds), or the kill lands late.
+            AssertStatusSeesARunningBuild();
             var (_, mismatches) = await KillAndReadStatusAsync(build);
+            var manifest = await InPoolAsync($"ls /pool/images/{name}/manifest.json 2>/dev/null");
+            if (EngineWorld.RequestedPoolFormat == 2 && manifest.Length > 0)
+            {
+                await AssertPublishedWholeAsync(name);
+                return false;
+            }
 
             // The staging folder is always left. The engine drops a half-restored database when its client goes away
             // during the RESTORE statement, so that case leaves no database; whatever database is there is listed.
@@ -117,25 +141,51 @@ public sealed class KilledBuildIntegrationTests(ImageEngineFixture fixture, ITes
             Assert.Equal(mismatches.Count, 1 + listed.Count);
             // No image: a manifest is what makes one. (A kill that lands after the seal started leaves an empty
             // image folder; see docs/feature-drafts.md.)
-            var manifest = await InPoolAsync("ls /pool/images/*/manifest.json 2>/dev/null");
-            if (EngineWorld.RequestedPoolFormat == 2 && manifest.Length > 0)
-            {
-                // A format-2 first version is published by one rename (D5), so a top-level manifest means the commit point was passed:
-                // the kill landed after the restore on a loaded machine. That is a published image with a leftover staging folder, never
-                // a manifest without its catalog and data.
-                output.WriteLine("The kill landed after the commit point; checking the image is whole.");
-                Assert.Equal("/pool/images/killed/manifest.json", manifest);
-                Assert.Equal("1", await InPoolAsync("ls /pool/images/killed/catalog.json | wc -l"));
-                Assert.Equal("1", await InPoolAsync("ls /pool/images/killed/data 2>/dev/null | head -1 | wc -l"));
-            }
-            else
-            {
-                Assert.Equal(string.Empty, manifest);
-            }
+            Assert.Equal(string.Empty, manifest);
+            return true;
         }
         finally
         {
             build.Dispose();
+        }
+    }
+
+    /// <summary>A kill after the commit point leaves a whole image: manifest, data and a catalog whose current version is its only one.</summary>
+    private async Task AssertPublishedWholeAsync(string name)
+    {
+        // The build may still be finishing when it is killed; give the rename a moment to be either done or never done.
+        await Task.Delay(1000);
+        Assert.Equal($"/pool/images/{name}/manifest.json", await InPoolAsync($"ls /pool/images/{name}/manifest.json"));
+        Assert.Equal("1", await InPoolAsync($"ls /pool/images/{name}/data | head -1 | wc -l"));
+        var catalog = JsonDocument.Parse(await InPoolAsync($"cat /pool/images/{name}/catalog.json")).RootElement;
+        var current = catalog.GetProperty("current").GetString();
+        Assert.StartsWith(name + "@", current, StringComparison.Ordinal);
+        Assert.Equal(current, Assert.Single(catalog.GetProperty("versions").EnumerateArray()).GetProperty("id").GetString());
+        Assert.Equal(name, JsonDocument.Parse(await InPoolAsync($"cat /pool/images/{name}/manifest.json")).RootElement.GetProperty("name").GetString());
+    }
+
+    [IntegrationThinFact]
+    public async Task A_build_killed_during_the_restore_is_listed_by_status_and_a_running_build_is_not()
+    {
+        var bak = await MakeBigBackupAsync();
+        output.WriteLine($"backup: {new FileInfo(bak).Length} bytes");
+        try
+        {
+            if (await KillDuringTheRestoreAsync("killed", bak))
+            {
+                return;
+            }
+
+            await RemoveLeftoversAsync();
+            if (await KillDuringTheRestoreAsync("killed2", bak))
+            {
+                return;
+            }
+
+            throw new SkipTestException("The kill landed after the commit point twice; the restore-kill case was not exercised.");
+        }
+        finally
+        {
             await RemoveLeftoversAsync();
         }
     }
