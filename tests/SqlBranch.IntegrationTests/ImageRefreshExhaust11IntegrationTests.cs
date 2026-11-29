@@ -125,7 +125,7 @@ public sealed class ImageRefreshExhaust11IntegrationTests(ITestOutputHelper outp
         }
     }
 
-    [IntegrationFact]
+    [IntegrationThinFact]
     public async Task Spike_1_1_outer_disk_exhaustion_under_a_loop_xfs_pool_file()
     {
         SkipTestException.UnlessManagedRequested();
