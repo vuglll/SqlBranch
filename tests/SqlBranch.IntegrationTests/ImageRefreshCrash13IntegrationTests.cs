@@ -90,6 +90,8 @@ public sealed class ImageRefreshCrash13IntegrationTests(CloudSourceFixture fixtu
             var restart = await EngineWorld.DockerAsync("restart", "-t", "30", world.EngineName);
             Assert.Equal(0, restart.ExitCode);
             await k.WaitForLoginAsync();
+            // The restart drops the Blob host entry the later Azurite tests of this shared engine rely on.
+            await fixture.EnsureBlobHostAsync();
             _ = exit;
             return (lockMs, sw.ElapsedMilliseconds);
         }
