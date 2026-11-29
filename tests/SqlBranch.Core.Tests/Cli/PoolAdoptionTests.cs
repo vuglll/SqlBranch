@@ -232,13 +232,15 @@ public sealed class PoolAdoptionTests
         Format2("thin");
         _pool.World.Connector.TrackSessionLocks = false;
         _pool.AddImage("crm");
-        // Another session takes the image in shared mode right after this command did: the exclusive try must fail at once.
-        _pool.World.Connector.OnTakeLock = taken =>
+        // The reservation is free at the legacy preflight, then another session takes it during the name check.
+        _pool.World.Connector.ParameterizedScalarHandler = (sql, _) =>
         {
-            if (taken == EngineLocks.Image("crm"))
+            if (sql.Contains("sys.databases", StringComparison.Ordinal))
             {
-                _pool.World.Connector.HeldLocks.Add(taken);
+                _pool.World.Connector.HeldLocks.Add(EngineLocks.Image("crm"));
             }
+
+            return 0;
         };
 
         var run = Run("branch", "create", "dev7", "--from", "crm");
@@ -247,9 +249,9 @@ public sealed class PoolAdoptionTests
         Assert.Equal("catalog_busy", Code(run.Json));
         var attempts = _pool.World.Connector.Statements.Where(s => s.Contains("sp_getapplock", StringComparison.Ordinal)).ToList();
         Assert.All(attempts, s => Assert.Contains("@LockTimeout = 0", s, StringComparison.Ordinal));
-        // Shared first, then the shared lock is given back and the exclusive one is tried.
+        // Release the shared catalog lock before trying the writer reservation.
         Assert.Contains("'Shared'", attempts.First(s => s.Contains("Shared", StringComparison.Ordinal)), StringComparison.Ordinal);
-        Assert.Contains(EngineLocks.Image("crm"), _pool.World.Connector.ReleasedLocks);
+        Assert.Contains(CatalogLocks.Catalog("crm"), _pool.World.Connector.ReleasedLocks);
         Assert.Empty(_pool.Writes);
         Assert.DoesNotContain("dev7", _pool.Records.Keys);
     }
@@ -260,13 +262,13 @@ public sealed class PoolAdoptionTests
         Format2("thin");
         _pool.World.Connector.TrackSessionLocks = false;
         _pool.AddImage("crm");
-        // Takes: 1 shared (create), 2 exclusive (adoption). Another command holds the image right after, so the shared retake fails.
-        var takes = 0;
+        // Another command takes the catalog while adoption holds the reservation. It outlasts the shared retake's retry.
+        _pool.World.Clock = new AdvancingClock();
         _pool.World.Connector.OnTakeLock = taken =>
         {
-            if (taken == EngineLocks.Image("crm") && ++takes == 2)
+            if (taken == EngineLocks.Image("crm"))
             {
-                _pool.World.Connector.HeldLocks.Add(taken);
+                _pool.World.Connector.HeldLocks.Add(CatalogLocks.Catalog("crm"));
             }
         };
 
@@ -377,11 +379,10 @@ public sealed class PoolAdoptionTests
         _pool.World.Connector.TrackSessionLocks = false;
         var record = _pool.Records["dev8"];
         // 'image rm --force' and a rebuild by an older client land between the shared lock and the exclusive one.
-        var takes = 0;
         _pool.World.Connector.OnTakeLock = taken =>
         {
-            // The first take is the shared one of the reset, the second the adoption's exclusive one.
-            if (taken == EngineLocks.Image("shop") && ++takes == 2)
+            // The first acquisition of the reservation is the exclusive adoption attempt.
+            if (taken == EngineLocks.Image("shop"))
             {
                 _pool.Images["shop"] = new UpgradeWorld.FakeImage("shop", true, null, null) { BuiltAt = new DateTimeOffset(2026, 12, 1, 9, 30, 0, TimeSpan.Zero) };
             }

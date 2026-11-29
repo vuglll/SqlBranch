@@ -49,9 +49,14 @@ Details:
   later. When the image tag names an older release (`2022-latest`), the
   setting is refused at once; when the tag names none, it is checked after
   the engine starts.
-- **`publishWait`**: how long a command that must wait for running image
-  and branch operations (`sqlbranch pool upgrade` today) waits before it
-  exits 1 with `error.code` `catalog_busy`. A value is a whole number
+- **`publishWait`** sets the time limit for each wait phase. Pool upgrade
+  uses it to wait for running image and branch operations. On a finished
+  format-2 pool, replacement uses it once to wait for a prune before staging
+  and again to wait for creates and resets before publishing. Image removal
+  uses it to wait for creates and resets before unlisting the name. Each
+  phase starts its own deadline and exits 1 with `catalog_busy` on expiry.
+  Create, reset and export have a separate fixed 30-second catalog retry.
+  A value is a whole number
   followed by `m` (1 to 1440) or `h` (1 to 24); `10m` and `007m` are fine,
   `0m`, `10`, `10s`, `1.5h`, `25h` and `1441m` are not. A bad value makes
   every command exit 2 with `config_error`, naming `publishWait` and where

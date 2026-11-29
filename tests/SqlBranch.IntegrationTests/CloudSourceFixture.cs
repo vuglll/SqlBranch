@@ -94,11 +94,11 @@ public sealed class CloudSourceFixture : IAsyncLifetime, IDisposable
         Azurite = await AzuriteServer.StartAsync(RunId, _trusted);
 
         await TrustCaAsync(_trusted.CaPem);
-        // The engine learns the Blob host name only here: a restart of the engine container would drop the entry.
-        await EngineWorld.DockerAsync("exec", "-u", "0", World.EngineName, "sh", "-c", $"echo '{Azurite.Address} {Azurite.Host}' >> /etc/hosts");
+        await EnsureBlobHostAsync();
 
         (SasToken, SasSignature) = Azurite.ContainerSas(BlobContainer);
-        WrongSasToken = SasToken.Replace(Uri.EscapeDataString(SasSignature), Uri.EscapeDataString(Convert.ToBase64String(new byte[32])), StringComparison.Ordinal);
+        // Random, not zero bytes: a run of "A" would also match the base64 of an empty tar, and the redactor would mask it there.
+        WrongSasToken = SasToken.Replace(Uri.EscapeDataString(SasSignature), Uri.EscapeDataString(Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32))), StringComparison.Ordinal);
         World.Environment["SQLBRANCH_S3_ACCESS_KEY_ID"] = S3KeyId;
         World.Environment["SQLBRANCH_S3_SECRET_ACCESS_KEY"] = S3Secret;
         World.Environment["SQLBRANCH_AZURE_SAS_TOKEN"] = SasToken;
@@ -114,6 +114,18 @@ public sealed class CloudSourceFixture : IAsyncLifetime, IDisposable
         await Minio.PutAsync($"/{Bucket}/big.bak", await File.ReadAllBytesAsync(BigBackup));
         await Azurite.CreateContainerAsync(BlobContainer);
         await Azurite.PutBlobAsync(BlobContainer, "shop.bak", await File.ReadAllBytesAsync(ShopBackup));
+    }
+
+    /// <summary>
+    /// The engine learns the Blob host name from an entry in its own <c>/etc/hosts</c>, and a restart of the engine container
+    /// (<c>docker restart</c>) drops it. A test that restarts the shared engine calls this afterwards; it adds the entry only when it is missing.
+    /// </summary>
+    public async Task EnsureBlobHostAsync()
+    {
+        var entry = $"{Azurite!.Address} {Azurite.Host}";
+        var run = await EngineWorld.DockerAsync("exec", "-u", "0", World.EngineName, "sh", "-c",
+            $"grep -qF '{entry}' /etc/hosts || echo '{entry}' >> /etc/hosts");
+        Assert.True(run.ExitCode == 0, run.StdErr);
     }
 
     /// <summary>

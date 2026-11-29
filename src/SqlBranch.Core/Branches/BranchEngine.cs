@@ -38,7 +38,7 @@ internal sealed class BranchEngine : IAsyncDisposable
     /// <summary>The pool format read with the credentials: 1 or 2.</summary>
     public int PoolFormat { get; private set; } = 1;
 
-    private CredentialsFile Credentials { get; set; } = null!;
+    internal CredentialsFile Credentials { get; private set; } = null!;
 
     internal Task RequireWritableAsync(CancellationToken cancellationToken) =>
         PoolUpgradeGuard.RequireWritableAsync(Credentials, Session, cancellationToken);
@@ -52,6 +52,47 @@ internal sealed class BranchEngine : IAsyncDisposable
         Credentials = await PoolUpgradeGuard.RecheckAsync(_runtime, _engineName, _engineImage, _pool, Session, cancellationToken).ConfigureAwait(false);
         PoolFormat = Credentials.Format;
     }
+
+    /// <summary>Takes the image read lock after the branch lock and keeps it through the record write.</summary>
+    internal async Task TakeImageReadLockAsync(string image, bool mayAdopt, CatalogLocks locks, CancellationToken cancellationToken)
+    {
+        if (PoolFormat >= 2)
+        {
+            await locks.TakeSharedAsync(Session, image, cancellationToken).ConfigureAwait(false);
+            await RecheckFormatAsync(cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        var imageLock = EngineLocks.Image(image);
+        var tookImageLock = await EngineLocks.TryTakeSharedAsync(Session, imageLock, cancellationToken).ConfigureAwait(false);
+        // An upgrade holds the format-1 image lock while it waits. Re-read before reporting a conflict.
+        await RecheckFormatAsync(cancellationToken).ConfigureAwait(false);
+        if (PoolFormat < 2)
+        {
+            if (!tookImageLock)
+            {
+                throw new SqlBranchException(ErrorCodes.OperationFailed,
+                    $"Another command is building or removing the image '{image}'. Wait for it to finish, then run the command again.");
+            }
+
+            return;
+        }
+
+        if (tookImageLock)
+        {
+            await EngineLocks.ReleaseAsync(Session, imageLock, cancellationToken).ConfigureAwait(false);
+        }
+        else if (mayAdopt &&
+            await ImageAdoption.BusyIfUnadoptedAsync(_runtime, _engineName, image, cancellationToken).ConfigureAwait(false) is { } busy)
+        {
+            throw busy;
+        }
+
+        // The upgrade finished between the first read and the lock attempt.
+        await locks.TakeSharedAsync(Session, image, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal void RequireFormat2() => PoolUpgradeGuard.RequireFormat2(Credentials);
 
     public IContainerRuntime Runtime => _runtime;
 
@@ -70,14 +111,21 @@ internal sealed class BranchEngine : IAsyncDisposable
     /// Finds the running engine, reads the password from the pool's credentials file (never from container output) and
     /// opens a session. The name has been checked by the caller already, so nothing here runs for a bad name.
     /// </summary>
-    public static async Task<BranchEngine> OpenAsync(
-        IContainerRuntime runtime, IEngineConnector connector, SecretRedactor redactor, string engineName, FoundPool pool, int fallbackPort, CancellationToken cancellationToken)
+    public static Task<BranchEngine> OpenAsync(
+        IContainerRuntime runtime, IEngineConnector connector, SecretRedactor redactor, string engineName, FoundPool pool, int fallbackPort, CancellationToken cancellationToken) =>
+        OpenAsync(runtime, connector, redactor, engineName, pool, fallbackPort, requireFormat2: false, cancellationToken);
+
+    internal static async Task<BranchEngine> OpenAsync(
+        IContainerRuntime runtime, IEngineConnector connector, SecretRedactor redactor, string engineName, FoundPool pool, int fallbackPort, bool requireFormat2, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(pool);
         var engine = ImageCatalog.RequireRunningEngine(pool);
-        var credentials = await EngineCredentials.ReadFileAsync(runtime, engine.Image, pool.Location, cancellationToken).ConfigureAwait(false)
-            ?? throw new SqlBranchException(ErrorCodes.OperationFailed,
-                $"The engine credentials are missing from {pool.Location}. Run 'sqlbranch teardown --force' and 'sqlbranch init' to start again.");
+        var credentials = await EngineCredentials.ReadRequiredFileAsync(runtime, engine.Image, pool.Location, cancellationToken).ConfigureAwait(false);
+        if (requireFormat2)
+        {
+            PoolUpgradeGuard.RequireFormat2(credentials);
+        }
+
         var password = credentials.Password;
         redactor.Register(password);
 

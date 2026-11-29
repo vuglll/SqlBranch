@@ -1,0 +1,10 @@
+#!/bin/sh
+# Stub of the sqlbranch tool: records its own argv and whether the secret is in
+# its environment, then succeeds or, in fail mode, reports a masking failure.
+echo "stub sqlbranch argv: $*"
+echo "stub sqlbranch sees secret in env: $([ -n "${SQLBRANCH_AZURE_SAS_TOKEN:-}" ] && echo yes || echo no)"
+if [ "${SPIKE_MODE:-ok}" = fail ]; then
+  echo "error: script_failed: mask.sql, batch at line 3: Invalid object name 'dbo.Missing'." >&2
+  exit 1
+fi
+echo "image shop built"

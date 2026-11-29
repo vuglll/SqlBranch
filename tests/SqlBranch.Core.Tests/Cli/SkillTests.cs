@@ -73,7 +73,7 @@ public sealed class SkillTests
     }
 
     [Fact]
-    public void The_guardrail_text_has_five_rules_and_the_fifth_names_pool_upgrade_and_says_it_cannot_be_undone()
+    public void Guardrail_text()
     {
         var guide = SkillGenerator.Generate(App.Registered)["SKILL.md"];
         var guardrails = guide[guide.IndexOf("## Guardrails\n", StringComparison.Ordinal)..];
@@ -81,14 +81,19 @@ public sealed class SkillTests
 
         var rules = guardrails.Split('\n').Where(l => l.StartsWith("- ", StringComparison.Ordinal)).ToArray();
 
-        Assert.Equal(5, rules.Length);
+        Assert.Equal(6, rules.Length);
+        Assert.Contains("only in branches", rules[0], StringComparison.Ordinal);
+        Assert.Contains("Never run destructive SQL", rules[1], StringComparison.Ordinal);
+        Assert.Contains("Reset or remove your branches", rules[2], StringComparison.Ordinal);
+        Assert.Contains("Never weaken a test", rules[3], StringComparison.Ordinal);
         Assert.Contains("`sqlbranch pool upgrade`", rules[4], StringComparison.Ordinal);
         Assert.Contains("cannot be undone", rules[4], StringComparison.Ordinal);
         Assert.Contains("0.2.x", rules[4], StringComparison.Ordinal);
+        Assert.Contains("Never run `sqlbranch image prune` unless the user asked for it", rules[5], StringComparison.Ordinal);
     }
 
     [Fact]
-    public void The_pool_upgrade_reference_entry_shows_the_command_and_says_it_destroys_compatibility_and_cannot_be_undone()
+    public void Pool_upgrade_reference_entry()
     {
         var files = SkillGenerator.Generate(App.Registered);
 
@@ -101,6 +106,29 @@ public sealed class SkillTests
         Assert.Contains("cannot be undone", destroys, StringComparison.Ordinal);
         Assert.Contains("(reference/pool.md)", files["SKILL.md"], StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void Prune_reference_entry()
+    {
+        var reference = SkillGenerator.Generate(App.Registered)["reference/image.md"];
+        var entry = CommandEntry(reference, "image prune");
+        Assert.Contains("sqlbranch image prune --keep 2", entry, StringComparison.Ordinal);
+        Assert.Contains("**Destroys** Older image versions that no branch uses.", entry, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Reset_to_latest_is_marked_as_discarding_edits()
+    {
+        var reference = SkillGenerator.Generate(App.Registered)["reference/branch.md"];
+        var entry = CommandEntry(reference, "branch reset");
+        Assert.Contains("\nsqlbranch branch reset agent-run42\n", entry, StringComparison.Ordinal);
+        Assert.Contains("sqlbranch branch reset <name> --latest", entry, StringComparison.Ordinal);
+        Assert.Contains("Reset with --latest discards the branch's local edits", entry, StringComparison.Ordinal);
+    }
+
+    private static string CommandEntry(string reference, string command) =>
+        Assert.Single(reference.Split("\n## ", StringSplitOptions.None),
+            section => section.StartsWith($"sqlbranch {command}\n", StringComparison.Ordinal));
 
     [Fact]
     public void Committed_skill_matches_generated_files()

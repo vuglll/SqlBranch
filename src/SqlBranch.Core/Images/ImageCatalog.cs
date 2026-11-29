@@ -1,6 +1,9 @@
+using System.Formats.Tar;
 using System.Globalization;
+using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Text.Json;
+using SqlBranch.Core.Branches;
 using SqlBranch.Core.Containers;
 using SqlBranch.Core.Engine;
 using SqlBranch.Core.Output;
@@ -25,16 +28,31 @@ public sealed record ImageEntry(string Name, ImageManifest? Manifest, IReadOnlyL
 
     /// <summary>Every version ID the catalog lists; empty on format 1 and for an image not adopted yet.</summary>
     public IReadOnlyList<string> Versions { get; init; } = [];
+
+    /// <summary>How many branches use the version in this row, including legacy branches that bind to it.</summary>
+    public int VersionBranchCount { get; init; }
 }
 
 /// <summary>A version read from the pool: its ID (null for an image no command adopted yet), its folder relative to the image folder, and its manifest.</summary>
 public sealed record ImageVersionData(string? Id, string Directory, ImageManifest Manifest);
+
+/// <summary>One row of <c>image list --versions</c> (design D11).</summary>
+/// <param name="Name">The image name.</param>
+/// <param name="Version">The version ID; null for an image not catalogued yet or with an unreadable catalog.</param>
+/// <param name="Current">Whether it is the current version. An image not catalogued yet is current; an unreadable catalog has no known current version.</param>
+/// <param name="SizeBytes">The sum of the sealed file lengths in the version's manifest (a logical size).</param>
+/// <param name="Branches">Records whose <c>imageVersion</c> is this ID, any state, plus legacy records that bind to the first version.</param>
+/// <param name="CatalogReadable">False when the name's catalog cannot be parsed.</param>
+public sealed record ImageVersionRow(string Name, string? Version, bool Current, long SizeBytes, int Branches, bool CatalogReadable);
 
 /// <summary>What the pool holds: the images, and a note for each folder that looked like one but could not be read.</summary>
 public sealed record ImageListing(IReadOnlyList<ImageEntry> Images, IReadOnlyList<string> Warnings)
 {
     /// <summary>The pool format the listing was read under: 1 or 2.</summary>
     public int PoolFormat { get; init; } = 1;
+
+    /// <summary>One row per retained version on a format-2 pool, names in ordinal order and newest first within a name; empty on format 1.</summary>
+    public IReadOnlyList<ImageVersionRow> VersionRows { get; init; } = [];
 }
 
 /// <summary>
@@ -45,16 +63,45 @@ public sealed record ImageListing(IReadOnlyList<ImageEntry> Images, IReadOnlyLis
 public sealed class ImageCatalog
 {
     private const string ImageTag = "SQLBRANCH_IMAGE";
+    private const string BranchArchiveTag = "SQLBRANCH_BRANCHTAR";
     private const string BranchTag = "SQLBRANCH_BRANCHJSON";
+    private const string BranchCountTag = "SQLBRANCH_BRANCHCOUNT";
     private const string CatalogTag = "SQLBRANCH_CATALOG";
     private const string VersionManifestTag = "SQLBRANCH_VMANIFEST";
     private const string CredentialsTag = "SQLBRANCH_POOLCRED";
 
+    /// <summary>What a branch record says about its base. <paramref name="Unreadable"/> is a record that is not a JSON object; <paramref name="Legacy"/> a record with neither <c>imageVersion</c> nor <c>baseKnown</c>.</summary>
+    internal readonly record struct BranchBase(
+        string Name, string? Image, string? Version, DateTimeOffset? LegacyCreatedAt, bool Legacy = false, bool Unreadable = false);
+
+    /// <summary>The records of one batched read of <c>/pool/branches</c>, and how many <c>branch.json</c> files the pool had when the read ended (null when the script did not say).</summary>
+    internal sealed record BranchRecords(IReadOnlyList<BranchBase> Records, int? Expected);
+
+    /// <summary>Reads the image metadata and emits one tagged, base64-encoded record per branch.</summary>
+    public const string ListingScript = ImageListingScript +
+        "for d in /pool/branches/*/; do [ -f \"${d}branch.json\" ] || continue; " +
+        "echo \"SQLBRANCH_BRANCHJSON|$(basename \"$d\")|$(base64 -w0 \"${d}branch.json\")\"; done; true";
+
+    // Read the records with one tar while a catalog lock is exclusive. Branch removal may unlink a
+    // record during the scan. Ignore vanished files, and keep the same read rules as the ordinary listing.
+    internal const string ListingWithBranchBatchScript = ImageListingScript + BranchBatchScript;
+
     /// <summary>
-    /// Prints one tagged line per image (name and manifest as base64) and one per branch (name and
-    /// <c>branch.json</c> as base64). The glob skips folders that start with a dot, such as <c>.removing-*</c>.
+    /// Every <c>branch.json</c> in one <c>tar</c>, then the number of such files left, so a read that dropped records is noticed.
+    /// One process reads all records, however many there are (design D6, D8).
     /// </summary>
-    public const string ListingScript =
+    internal const string BranchBatchScript =
+        "if [ -d /pool/branches ]; then printf 'SQLBRANCH_BRANCHTAR|'; " +
+        "(cd /pool/branches && find . -mindepth 2 -maxdepth 2 ! -path './.*/*' -name branch.json " +
+        "\\( -type f -o -xtype f \\) -print0 | tar --null --dereference --ignore-failed-read --hard-dereference --no-recursion -cf - -T - | base64 -w0); " +
+        "printf '\\n'; " +
+        "printf 'SQLBRANCH_BRANCHCOUNT|%s\\n' \"$(cd /pool/branches && find . -mindepth 2 -maxdepth 2 ! -path './.*/*' -name branch.json \\( -type f -o -xtype f \\) | wc -l | tr -d ' ')\"; fi; true";
+
+    /// <summary>
+    /// Prints one tagged line per image (name and manifest as base64). The glob skips folders
+    /// that start with a dot, such as <c>.removing-*</c>.
+    /// </summary>
+    private const string ImageListingScript =
         "if [ -f /pool/engine/credentials.json ]; then g=$(grep -m1 -o '\"format\"[[:space:]]*:[[:space:]]*[0-9]*' /pool/engine/credentials.json 2>/dev/null); " +
         "if [ $? -ge 2 ]; then echo \"SQLBRANCH_POOLCRED|unreadable\"; else n=$(printf %s \"$g\" | tr -cd 0-9); echo \"SQLBRANCH_POOLCRED|${n:-1}\"; fi; fi; " +
         "[ -d /pool/images/.ids ] && echo SQLBRANCH_FORMAT2CONTENT; " +
@@ -62,9 +109,7 @@ public sealed class ImageCatalog
         "[ -f \"${d}catalog.json\" ] && echo \"SQLBRANCH_CATALOG|$n|$(base64 -w0 \"${d}catalog.json\")\"; " +
         "for v in \"${d}\"versions/*/; do [ -f \"${v}manifest.json\" ] && echo \"SQLBRANCH_VMANIFEST|$n|versions/$(basename \"$v\")|$(base64 -w0 \"${v}manifest.json\")\"; done; " +
         "[ -f \"${d}manifest.json\" ] || continue; " +
-        "echo \"SQLBRANCH_IMAGE|$n|$(base64 -w0 \"${d}manifest.json\")\"; done; " +
-        "for d in /pool/branches/*/; do [ -f \"${d}branch.json\" ] || continue; " +
-        "echo \"SQLBRANCH_BRANCHJSON|$(basename \"$d\")|$(base64 -w0 \"${d}branch.json\")\"; done; true";
+        "echo \"SQLBRANCH_IMAGE|$n|$(base64 -w0 \"${d}manifest.json\")\"; done; ";
 
     private readonly IContainerRuntime _runtime;
     private readonly string _engineName;
@@ -90,13 +135,39 @@ public sealed class ImageCatalog
     }
 
     /// <summary>
+    /// The data of <c>image list --versions</c> (design D11): every retained version of every name on a format-2 pool, finished or not.
+    /// It reads one snapshot of the pool, takes no lock, writes nothing and adopts nothing. A format-1 pool is refused with <c>pool_upgrade_required</c>.
+    /// </summary>
+    public async Task<ImageListing> ListVersionsAsync(FoundPool pool, CancellationToken cancellationToken)
+    {
+        var engine = RequireRunningEngine(pool);
+        var credentials = await EngineCredentials.ReadRequiredFileAsync(_runtime, engine.Image, pool.Location, cancellationToken).ConfigureAwait(false);
+        PoolUpgradeGuard.RequireFormat2(credentials);
+        return await ListAsync(pool.Location, credentials, batchBranches: false, cancellationToken, versionWarnings: true).ConfigureAwait(false);
+    }
+
+    /// <summary>
     /// The images of the pool. On a format-2 pool each name is read from its catalog (design D3); on format 1 the code path is
     /// the one of 0.2.2. The format comes from the credentials file the same exec reads, and only its number is kept.
     /// A format above 2 is refused with <c>operation_failed</c>. A caller that already holds the parsed credentials passes them in, so the file is read once per command.
     /// </summary>
-    public async Task<ImageListing> ListAsync(CancellationToken cancellationToken, PoolLocation? pool = null, CredentialsFile? credentials = null)
+    public Task<ImageListing> ListAsync(CancellationToken cancellationToken, PoolLocation? pool = null, CredentialsFile? credentials = null) =>
+        ListAsync(pool, credentials, batchBranches: false, cancellationToken);
+
+    internal async Task<ImageListing> ListAsync(PoolLocation? pool, CredentialsFile? credentials, bool batchBranches,
+        CancellationToken cancellationToken, bool versionWarnings = false, SqlBranchException? credentialsReadError = null) =>
+        (await ReadAsync(pool, credentials, batchBranches, cancellationToken, versionWarnings, credentialsReadError).ConfigureAwait(false)).Listing;
+
+    /// <summary>
+    /// The pool's images and every branch record in one read (one exec, one <c>tar</c> for the records). Prune uses it for its initial
+    /// scan, which must see every record, whatever its state.
+    /// </summary>
+    internal async Task<(ImageListing Listing, BranchRecords Branches)> ReadAsync(
+        PoolLocation? pool, CredentialsFile? credentials, bool batchBranches, CancellationToken cancellationToken,
+        bool versionWarnings = false, SqlBranchException? credentialsReadError = null)
     {
-        var result = await _runtime.ExecAsync(_engineName, ["sh", "-c", ListingScript], cancellationToken).ConfigureAwait(false);
+        var script = batchBranches ? ListingWithBranchBatchScript : ListingScript;
+        var result = await _runtime.ExecAsync(_engineName, ["sh", "-c", script], cancellationToken).ConfigureAwait(false);
         if (!result.Succeeded)
         {
             throw new SqlBranchException(ErrorCodes.OperationFailed, $"Could not list the images in the pool (exit code {result.ExitCode.ToString(CultureInfo.InvariantCulture)}).");
@@ -104,10 +175,11 @@ public sealed class ImageCatalog
 
         var warnings = new List<string>();
         var manifests = new SortedDictionary<string, ImageManifest>(StringComparer.Ordinal);
-        var branchImages = new List<(string Branch, string? Image)>();
+        var branchImages = new List<BranchBase>();
         var catalogs = new Dictionary<string, string>(StringComparer.Ordinal);
         var versionManifests = new Dictionary<(string Name, string Dir), string>();
         var formatHint = "1";
+        int? expectedBranches = null;
 
         foreach (var line in result.StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
@@ -145,8 +217,14 @@ public sealed class ImageCatalog
                     }
 
                     break;
+                case BranchArchiveTag:
+                    ReadBranchBatch(parts[1], branchImages);
+                    break;
+                case BranchCountTag when int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var counted):
+                    expectedBranches = counted;
+                    break;
                 case BranchTag when parts.Length >= 3:
-                    branchImages.Add((parts[1], ImageOfBranch(parts[2])));
+                    branchImages.Add(BaseOfBranch(parts[1], parts[2]));
                     break;
                 default:
                     break;
@@ -163,6 +241,11 @@ public sealed class ImageCatalog
         }
         else if (pool is not null && (catalogs.Count > 0 || result.StdOut.Contains("SQLBRANCH_FORMAT2CONTENT", StringComparison.Ordinal)))
         {
+            if (credentialsReadError is not null)
+            {
+                ExceptionDispatchInfo.Throw(credentialsReadError);
+            }
+
             var engine = await _runtime.InspectAsync(_engineName, cancellationToken).ConfigureAwait(false)
                 ?? throw new SqlBranchException(ErrorCodes.OperationFailed, "The engine container could not be found.");
             var read = await EngineCredentials.ReadFileAsync(_runtime, engine.Image, pool, cancellationToken).ConfigureAwait(false);
@@ -174,6 +257,7 @@ public sealed class ImageCatalog
         }
 
         var entries = new List<ImageEntry>();
+        var rows = new List<ImageVersionRow>();
         if (format < 2)
         {
             entries.AddRange(manifests.Select(m => new ImageEntry(m.Key, m.Value, BranchesOf(branchImages, m.Key))));
@@ -192,7 +276,9 @@ public sealed class ImageCatalog
                     // Written by an older client after the upgrade and not adopted yet (D3a): no version ID.
                     if (manifests.TryGetValue(name, out var legacy))
                     {
-                        entries.Add(new ImageEntry(name, legacy, BranchesOf(branchImages, name)) { CatalogReadable = true });
+                        var legacyCount = LegacyBranchCount(branchImages, name, legacy);
+                        entries.Add(new ImageEntry(name, legacy, BranchesOf(branchImages, name)) { CatalogReadable = true, VersionBranchCount = legacyCount });
+                        rows.Add(new ImageVersionRow(name, null, true, legacy.TotalBytes, legacyCount, true));
                     }
 
                     continue;
@@ -202,7 +288,25 @@ public sealed class ImageCatalog
                 if (catalog is null)
                 {
                     entries.Add(new ImageEntry(name, manifests.GetValueOrDefault(name), BranchesOf(branchImages, name)) { CatalogReadable = false });
+                    rows.Add(new ImageVersionRow(name, null, false, manifests.GetValueOrDefault(name)?.TotalBytes ?? 0, 0, false));
                     continue;
+                }
+
+                foreach (var version in catalog.Versions.OrderByDescending(v => v.Id, StringComparer.Ordinal))
+                {
+                    var versionManifest = version.Dir switch
+                    {
+                        "." => manifests.GetValueOrDefault(name),
+                        _ => versionManifests.TryGetValue((name, version.Dir), out var versionText) ? TryParseManifest(versionText) : null,
+                    };
+                    if (versionWarnings && versionManifest is null)
+                    {
+                        warnings.Add($"The version {version.Id} of the image {name} has no readable manifest, so its size is shown as 0.");
+                    }
+
+                    var count = branchImages.Count(b => b.Image == name && (b.Version == version.Id ||
+                        (version.Dir == "." && versionManifest is not null && b.LegacyCreatedAt >= versionManifest.BuiltAt)));
+                    rows.Add(new ImageVersionRow(name, version.Id, version.Id == catalog.Current, versionManifest?.TotalBytes ?? 0, count, true));
                 }
 
                 if (catalog.Current is null)
@@ -223,15 +327,62 @@ public sealed class ImageCatalog
                     continue;
                 }
 
-                entries.Add(new ImageEntry(name, manifest, BranchesOf(branchImages, name)) { CatalogReadable = true, Version = catalog.Current, Directory = directory!, Versions = [.. catalog.Versions.Select(v => v.Id)] });
+                entries.Add(new ImageEntry(name, manifest, BranchesOf(branchImages, name)) { CatalogReadable = true, Version = catalog.Current, Directory = directory!,
+                    Versions = [.. catalog.Versions.Select(v => v.Id)],
+                    VersionBranchCount = rows.First(r => r.Name == name && r.Current).Branches });
             }
         }
 
-        return new ImageListing(entries, warnings) { PoolFormat = format };
+        return (new ImageListing(entries, warnings) { PoolFormat = format, VersionRows = rows }, new BranchRecords(branchImages, expectedBranches));
     }
 
-    private static string[] BranchesOf(List<(string Branch, string? Image)> branchImages, string image) =>
-        [.. branchImages.Where(b => b.Image == image).Select(b => b.Branch).Order(StringComparer.Ordinal)];
+    /// <summary>
+    /// Every branch record in one batched read, with no catalog or manifest work: what prune reads under an exclusive catalog hold.
+    /// The caller compares the count with the records it got, so a dropped record is never taken for an unused version.
+    /// </summary>
+    internal async Task<BranchRecords> ReadBranchRecordsAsync(CancellationToken cancellationToken)
+    {
+        var result = await _runtime.ExecAsync(_engineName, ["sh", "-c", BranchBatchScript], cancellationToken).ConfigureAwait(false);
+        if (!result.Succeeded)
+        {
+            throw new SqlBranchException(ErrorCodes.OperationFailed,
+                $"Could not read the branch records (exit code {result.ExitCode.ToString(CultureInfo.InvariantCulture)}). Nothing was deleted.");
+        }
+
+        var records = new List<BranchBase>();
+        int? expected = null;
+        foreach (var line in result.StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var parts = line.Split('|', 3);
+            if (parts.Length < 2)
+            {
+                continue;
+            }
+
+            switch (parts[0])
+            {
+                case BranchArchiveTag:
+                    ReadBranchBatch(parts[1], records);
+                    break;
+                case BranchCountTag when int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var counted):
+                    expected = counted;
+                    break;
+                case BranchTag when parts.Length >= 3:
+                    records.Add(BaseOfBranch(parts[1], parts[2]));
+                    break;
+                default:
+                    break;
+            }
+        }
+
+        return new BranchRecords(records, expected);
+    }
+
+    private static int LegacyBranchCount(List<BranchBase> branchImages, string image, ImageManifest manifest) =>
+        branchImages.Count(b => b.Image == image && b.LegacyCreatedAt >= manifest.BuiltAt);
+
+    private static string[] BranchesOf(List<BranchBase> branchImages, string image) =>
+        [.. branchImages.Where(b => b.Image == image).Select(b => b.Name).Order(StringComparer.Ordinal)];
 
     private static ImageCatalogFile? TryParseCatalog(string base64)
     {
@@ -282,6 +433,22 @@ public sealed class ImageCatalog
             return plain.Contains("SQLBRANCH_EXISTS=yes", StringComparison.Ordinal);
         }
 
+        var (catalog, legacy) = await ReadNameAsync(runtime, engineName, name, cancellationToken).ConfigureAwait(false);
+        return legacy || catalog?.Current is not null;
+    }
+
+    /// <summary>Reads the catalog or identifies a legacy image without reading any manifest. Throws for an unreadable catalog.</summary>
+    internal static async Task<(ImageCatalogFile? Catalog, bool Legacy)> ReadNameAsync(
+        IContainerRuntime runtime, string engineName, string name, CancellationToken cancellationToken)
+    {
+        var (catalog, legacy, readable) = await TryReadNameAsync(runtime, engineName, name, cancellationToken).ConfigureAwait(false);
+        return readable ? (catalog, legacy) : throw InvalidCatalog(name);
+    }
+
+    /// <summary>As <see cref="ReadNameAsync"/>, but an unreadable catalog is reported as <c>Readable</c> false instead of an exception; engine failures still throw.</summary>
+    internal static async Task<(ImageCatalogFile? Catalog, bool Legacy, bool Readable)> TryReadNameAsync(
+        IContainerRuntime runtime, string engineName, string name, CancellationToken cancellationToken)
+    {
         var catalogPath = Quoting.Shell(ImageCatalogFile.Path(name));
         var manifestPath = Quoting.Shell(ImagePaths.Manifest(name));
         var output = await EngineShell.RunAsync(runtime, engineName,
@@ -291,9 +458,9 @@ public sealed class ImageCatalog
             .FirstOrDefault(l => l.StartsWith("SQLBRANCH_CATALOGFILE=", StringComparison.Ordinal))?["SQLBRANCH_CATALOGFILE=".Length..];
         return value switch
         {
-            null or "none" => false,
-            "legacy" => true,
-            _ => (TryParseCatalog(value) ?? throw InvalidCatalog(name)).Current is not null,
+            null or "none" => (null, false, true),
+            "legacy" => (null, true, true),
+            _ => TryParseCatalog(value) is { } parsed ? (parsed, false, true) : (null, false, false),
         };
     }
 
@@ -310,7 +477,14 @@ public sealed class ImageCatalog
     /// (a manifest and no catalog, D3a) is the current version with a null <see cref="ImageVersionData.Id"/>. The folder and the
     /// manifest come from the same catalog entry.
     /// </summary>
-    public static async Task<ImageVersionData?> ReadVersionAsync(IContainerRuntime runtime, string engineName, string name, string? versionId, CancellationToken cancellationToken)
+    public static Task<ImageVersionData?> ReadVersionAsync(IContainerRuntime runtime, string engineName, string name, string? versionId, CancellationToken cancellationToken) =>
+        ReadVersionAsync(runtime, engineName, name, versionId, firstVersion: false, cancellationToken);
+
+    /// <summary>
+    /// As above, and with <paramref name="firstVersion"/> the catalog entry whose <c>dir</c> is "." (the version whose files are at the
+    /// top of the image folder), null when no entry has it. Without a catalog that entry is the image an older client wrote.
+    /// </summary>
+    internal static async Task<ImageVersionData?> ReadVersionAsync(IContainerRuntime runtime, string engineName, string name, string? versionId, bool firstVersion, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(runtime);
         var catalogPath = Quoting.Shell(ImageCatalogFile.Path(name));
@@ -334,12 +508,15 @@ public sealed class ImageCatalog
         {
             var catalog = TryParseCatalog(value)
                 ?? throw InvalidCatalog(name);
-            id = versionId ?? catalog.Current;
-            var entry = id is null ? null : catalog.Versions.FirstOrDefault(v => v.Id == id);
+            var entry = firstVersion
+                ? catalog.Versions.FirstOrDefault(v => v.Dir == ".")
+                : (versionId ?? catalog.Current) is { } wanted ? catalog.Versions.FirstOrDefault(v => v.Id == wanted) : null;
             if (entry is null)
             {
                 return null;
             }
+
+            id = entry.Id;
 
             directory = entry.Dir;
         }
@@ -375,21 +552,82 @@ public sealed class ImageCatalog
         }
     }
 
+    private static void ReadBranchBatch(string base64, List<BranchBase> branches)
+    {
+        try
+        {
+            using var stream = new MemoryStream(Convert.FromBase64String(base64));
+            using var archive = new TarReader(stream);
+            while (archive.GetNextEntry(copyData: false) is { } entry)
+            {
+                var parts = entry.Name.Split('/');
+                if (entry.DataStream is not { } data || parts.Length < 2 || parts[^1] != "branch.json")
+                {
+                    continue;
+                }
+
+                var name = parts[^2];
+                try
+                {
+                    using var document = JsonDocument.Parse(data);
+                    branches.Add(BaseOfBranch(name, document.RootElement));
+                }
+                catch (JsonException)
+                {
+                    // The ordinary listing counts no reference for it; prune reads the flag and refuses to go on.
+                    branches.Add(new BranchBase(name, null, null, null, Unreadable: true));
+                }
+            }
+        }
+        catch (Exception ex) when (ex is FormatException or IOException or InvalidDataException)
+        {
+            throw new SqlBranchException(ErrorCodes.OperationFailed, "Could not read the batch of branch records. Nothing was deleted.");
+        }
+    }
+
     /// <summary>The image a <c>branch.json</c> names, or null when the file is not readable JSON or has no <c>image</c>.</summary>
-    private static string? ImageOfBranch(string base64)
+    private static BranchBase BaseOfBranch(string name, string base64)
     {
         try
         {
             using var document = JsonDocument.Parse(Convert.FromBase64String(base64));
-            return document.RootElement.ValueKind == JsonValueKind.Object &&
-                document.RootElement.TryGetProperty("image", out var image) &&
-                image.ValueKind == JsonValueKind.String
-                ? image.GetString()
-                : null;
+            return BaseOfBranch(name, document.RootElement);
         }
         catch (Exception ex) when (ex is JsonException or FormatException)
         {
-            return null;
+            return new BranchBase(name, null, null, null, Unreadable: true);
         }
+    }
+
+    private static BranchBase BaseOfBranch(string name, JsonElement root)
+    {
+        string? ReadString(string field) =>
+            root.ValueKind == JsonValueKind.Object && root.TryGetProperty(field, out var value) &&
+            value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+
+        DateTimeOffset? legacyCreatedAt = null;
+        var legacy = root.ValueKind == JsonValueKind.Object && !root.TryGetProperty("imageVersion", out _) && !root.TryGetProperty("baseKnown", out _);
+        if (legacy &&
+            root.TryGetProperty("createdAt", out var createdAt) && createdAt.ValueKind == JsonValueKind.String &&
+            createdAt.TryGetDateTimeOffset(out var date))
+        {
+            legacyCreatedAt = date;
+        }
+
+        // Readable means what create and reset accept: a record BranchRecord cannot parse is unreadable here too.
+        var unreadable = root.ValueKind != JsonValueKind.Object;
+        if (!unreadable)
+        {
+            try
+            {
+                _ = BranchRecord.FromJson(root.GetRawText());
+            }
+            catch (JsonException)
+            {
+                unreadable = true;
+            }
+        }
+
+        return new BranchBase(name, ReadString("image"), ReadString("imageVersion"), legacyCreatedAt, legacy, unreadable);
     }
 }

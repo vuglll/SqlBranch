@@ -57,3 +57,19 @@ public sealed class IntegrationFormat1FactAttribute : FactAttribute
         }
     }
 }
+
+/// <summary>A scenario that needs a format-2 pool (SQLBRANCH_IT_POOL_FORMAT=2).</summary>
+public sealed class IntegrationFormat2FactAttribute : FactAttribute
+{
+    public IntegrationFormat2FactAttribute()
+    {
+        if (Environment.GetEnvironmentVariable(IntegrationFactAttribute.EnableVariable) != "1")
+        {
+            Skip = "Needs Docker. Set SQLBRANCH_IT=1 to run it.";
+        }
+        else if (EngineWorld.RequestedPoolFormat != 2)
+        {
+            Skip = "Needs a format-2 pool. Set SQLBRANCH_IT_POOL_FORMAT=2 to run it.";
+        }
+    }
+}

@@ -11,7 +11,7 @@ using SqlBranch.Core.Secrets;
 namespace SqlBranch.Core.Engine;
 
 /// <summary>One thing <c>status</c> found that does not match.</summary>
-/// <param name="Kind">A stable word: <c>branch_missing_database</c>, <c>database_missing_folder</c>, <c>build_database</c>, <c>build_folder</c>, <c>build_credential</c>, <c>reset_files</c> or <c>image_removal</c>.</param>
+/// <param name="Kind">A stable word: <c>branch_missing_database</c>, <c>database_missing_folder</c>, <c>build_database</c>, <c>build_folder</c>, <c>build_credential</c>, <c>reset_files</c>, <c>image_removal</c>, <c>catalog_temporary</c>, <c>unpublished_version</c> or <c>pruned_version</c>.</param>
 /// <param name="Name">The branch, image, database or folder it is about.</param>
 /// <param name="Message">What is wrong, in a sentence.</param>
 public sealed record StatusMismatch(string Kind, string Name, string Message);
@@ -69,6 +69,8 @@ public sealed class StatusReporter
         "for d in /pool/images/*/; do [ -d \"$d\" ] || continue; [ -f \"${d}manifest.json\" ] && echo \"SQLBRANCH_IMAGE|$(basename \"$d\")\"; done; " +
         "for d in /pool/images/.removing-*/; do [ -d \"$d\" ] || continue; echo \"SQLBRANCH_REMOVING|$(basename \"$d\")\"; done; " +
         UpgradeTemporaryFiles.ListingScript +
+        "for d in /pool/images/*/versions/*/; do [ -d \"$d\" ] || continue; echo \"SQLBRANCH_VERSIONDIR|$(basename \"${d%/versions/*}\")|$(basename \"$d\")\"; done; " +
+        "for d in /pool/images/*/; do [ -f \"${d}catalog.json\" ] && [ -f \"${d}manifest.json\" ] && echo \"SQLBRANCH_TOPMANIFEST|$(basename \"$d\")\"; done; " +
         "for d in /pool/build/*/; do [ -d \"$d\" ] || continue; echo \"SQLBRANCH_BUILD|$(basename \"$d\")\"; done; " +
         BuildCredentials.ListMarkersLoop + "; " +
         "echo \"SQLBRANCH_SPACE|$(df -B1 --output=size,used,avail /pool | tail -n 1)\"";
@@ -123,6 +125,7 @@ public sealed class StatusReporter
         var inProgress = new List<string>();
         await FindMismatchesAsync(session, databases, listing, mismatches, inProgress, cancellationToken).ConfigureAwait(false);
         await FindUpgradeAsync(session, credentials, listing, mismatches, inProgress, cancellationToken).ConfigureAwait(false);
+        await FindVersionLeftoversAsync(session, credentials, listing, mismatches, inProgress, cancellationToken).ConfigureAwait(false);
 
         foreach (var scratch in BacpacScratch.FindAbandoned(engine.Id))
         {
@@ -171,6 +174,103 @@ public sealed class StatusReporter
             mismatches.Add(new StatusMismatch("upgrade_leftover", file,
                 $"The temporary file {file} was left by a pool upgrade that did not finish. Run 'sqlbranch pool upgrade --yes' to remove it."));
         }
+    }
+
+    /// <summary>
+    /// Interrupted version work on a format-2 pool (design D5): a catalog temporary file, an unlisted <c>versions/&lt;id&gt;</c> folder
+    /// (<c>unpublished_version</c> above the current ID, <c>pruned_version</c> below it, a best guess) and the top-level files of a
+    /// first version a prune unlisted. While a command holds the name's writer reservation they belong to it, so they show as in progress.
+    /// </summary>
+    private async Task FindVersionLeftoversAsync(
+        IEngineSession session, CredentialsFile credentials, Listing listing, List<StatusMismatch> mismatches, List<string> inProgress, CancellationToken cancellationToken)
+    {
+        if (credentials.Format < 2)
+        {
+            return;
+        }
+
+        var unfinished = credentials.Upgrade?.State == UpgradeRecord.Running;
+        var temporaries = unfinished
+            ? []
+            : listing.UpgradeTemporaryFiles
+                .Select(f => (Path: f, Name: ImageOfCatalogTemporary(f)))
+                .Where(f => f.Name is not null)
+                .ToList();
+        var names = listing.VersionFolders.Select(v => v.Image)
+            .Concat(listing.TopManifests)
+            .Concat(temporaries.Select(t => t.Name!))
+            .Distinct(StringComparer.Ordinal)
+            .Order(StringComparer.Ordinal);
+        foreach (var name in names)
+        {
+            var found = new List<StatusMismatch>();
+            foreach (var (path, _) in temporaries.Where(t => t.Name == name))
+            {
+                found.Add(new StatusMismatch("catalog_temporary", name,
+                    $"The temporary catalog file {path} of the image '{name}' was left by a publication that did not finish. The next replacement of the image removes it."));
+            }
+
+            ImageCatalogFile? catalog = null;
+            if (listing.VersionFolders.Any(v => v.Image == name) || listing.TopManifests.Contains(name, StringComparer.Ordinal))
+            {
+                try
+                {
+                    (catalog, _) = await ImageCatalog.ReadNameAsync(_runtime, _engineName, name, cancellationToken).ConfigureAwait(false);
+                }
+                catch (SqlBranchException)
+                {
+                    // An unreadable catalog is reported as image_catalog.
+                    catalog = null;
+                }
+            }
+
+            if (catalog is not null)
+            {
+                var listed = catalog.Versions.Select(v => v.Id).ToHashSet(StringComparer.Ordinal);
+                var current = catalog.Current is null ? null : ImageVersions.TimeOf(name, catalog.Current);
+                foreach (var folder in listing.VersionFolders.Where(v => v.Image == name).Select(v => v.Folder).Order(StringComparer.Ordinal))
+                {
+                    if (listed.Contains(folder) || ImageVersions.TimeOf(name, folder) is not { } time)
+                    {
+                        continue;
+                    }
+
+                    var kind = current is { } c && time < c ? "pruned_version" : "unpublished_version";
+                    var path = $"{ImagePaths.Image(name)}/versions/{folder}";
+                    found.Add(new StatusMismatch(kind, name, kind == "pruned_version"
+                        ? $"The files of the removed version {folder} of the image '{name}' were left at {path}; the next replacement or prune of the image deletes them."
+                        : $"The version {folder} of the image '{name}' was never published; its files are at {path}. The next replacement or prune of the image deletes them."));
+                }
+
+                if (listing.TopManifests.Contains(name, StringComparer.Ordinal) && catalog.Versions.All(v => v.Dir != "."))
+                {
+                    found.Add(new StatusMismatch("pruned_version", name,
+                        $"The first version of the image '{name}' was unlisted but its files are still at {ImagePaths.Image(name)}; the next prune of the image deletes them."));
+                }
+            }
+
+            if (found.Count == 0)
+            {
+                continue;
+            }
+
+            if (await EngineLocks.IsHeldAsync(session, EngineLocks.Image(name), cancellationToken).ConfigureAwait(false))
+            {
+                inProgress.Add($"image {name} is being changed by a running command");
+                continue;
+            }
+
+            mismatches.AddRange(found);
+        }
+    }
+
+    private static string? ImageOfCatalogTemporary(string path)
+    {
+        const string prefix = ImagePaths.ImagesRoot + "/";
+        const string suffix = "/" + ImageCatalogFile.TemporaryName;
+        return path.StartsWith(prefix, StringComparison.Ordinal) && path.EndsWith(suffix, StringComparison.Ordinal) && path.Length > prefix.Length + suffix.Length
+            ? path[prefix.Length..^suffix.Length]
+            : null;
     }
 
     private static async Task FindMismatchesAsync(
@@ -349,6 +449,8 @@ public sealed class StatusReporter
         IReadOnlyList<string> Removing,
         IReadOnlyList<string> Builds,
         IReadOnlyList<string> UpgradeTemporaryFiles,
+        IReadOnlyList<(string Image, string Folder)> VersionFolders,
+        IReadOnlyList<string> TopManifests,
         IReadOnlyList<(string BuildId, CredentialMarker Marker)> Credentials,
         PoolSpace Space);
 
@@ -365,6 +467,8 @@ public sealed class StatusReporter
         var removing = new List<string>();
         var builds = new List<string>();
         var upgradeFiles = new List<string>();
+        var versionFolders = new List<(string Image, string Folder)>();
+        var topManifests = new List<string>();
         PoolSpace? space = null;
         var credentials = BuildCredentials.ParseMarkers(result.StdOut);
 
@@ -391,6 +495,12 @@ public sealed class StatusReporter
                 case "SQLBRANCH_UPGRADETEMP" when parts.Length >= 2:
                     upgradeFiles.Add(parts[1]);
                     break;
+                case "SQLBRANCH_VERSIONDIR" when parts.Length >= 3:
+                    versionFolders.Add((parts[1], parts[2]));
+                    break;
+                case "SQLBRANCH_TOPMANIFEST" when parts.Length >= 2:
+                    topManifests.Add(parts[1]);
+                    break;
                 case "SQLBRANCH_BUILD" when parts.Length >= 2:
                     builds.Add(parts[1]);
                     break;
@@ -402,7 +512,7 @@ public sealed class StatusReporter
             }
         }
 
-        return new Listing(branches, images, removing, builds, upgradeFiles, credentials,
+        return new Listing(branches, images, removing, builds, upgradeFiles, versionFolders, topManifests, credentials,
             space ?? throw new SqlBranchException(ErrorCodes.OperationFailed, "Could not read the pool's free space."));
     }
 

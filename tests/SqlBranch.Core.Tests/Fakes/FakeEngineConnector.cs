@@ -59,10 +59,16 @@ internal sealed partial class FakeEngineConnector : IEngineConnector
     /// <summary>Application locks another session holds.</summary>
     public HashSet<string> HeldLocks { get; } = [];
 
+    /// <summary>Shared locks held by another session. A shared request can be granted alongside these.</summary>
+    public HashSet<string> HeldSharedLocks { get; } = [];
+
     /// <summary>Model exclusive locks held by overlapping sessions until release or disposal.</summary>
     public bool TrackSessionLocks { get; set; }
 
     public Action<string>? OnTakeLock { get; set; }
+
+    /// <summary>Runs when a session gives an application lock back.</summary>
+    public Action<string>? OnReleaseLock { get; set; }
 
     /// <summary>The parameters of every parameterized query, in order.</summary>
     public List<Dictionary<string, object?>> Parameters { get; } = [];
@@ -142,13 +148,14 @@ internal sealed partial class FakeEngineConnector : IEngineConnector
                 // Looks at the lock and never takes it: 1 when it could be granted, 0 when another session holds it.
                 var probed = Convert.ToString(parameters["resource"], System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty;
                 owner.ProbedLocks.Add(probed);
-                return Task.FromResult<object?>(owner.HeldLocks.Contains(probed) ? 0 : 1);
+                return Task.FromResult<object?>(owner.HeldLocks.Contains(probed) || owner.HeldSharedLocks.Contains(probed) ? 0 : 1);
             }
 
             if (sql.Contains("sp_releaseapplock", StringComparison.Ordinal) && !sql.Contains("sp_getapplock", StringComparison.Ordinal))
             {
                 var resource = Convert.ToString(parameters["resource"], System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty;
                 owner.ReleasedLocks.Add(resource);
+                owner.OnReleaseLock?.Invoke(resource);
                 if (_locks.Remove(resource))
                 {
                     owner.HeldLocks.Remove(resource);
@@ -159,7 +166,8 @@ internal sealed partial class FakeEngineConnector : IEngineConnector
             if (sql.Contains("sp_getapplock", StringComparison.Ordinal))
             {
                 var resource = Convert.ToString(parameters["resource"], System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty;
-                if (owner.HeldLocks.Contains(resource))
+                if (owner.HeldLocks.Contains(resource) ||
+                    (sql.Contains("'Exclusive'", StringComparison.Ordinal) && owner.HeldSharedLocks.Contains(resource)))
                 {
                     return Task.FromResult<object?>(-1);
                 }

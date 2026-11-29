@@ -10,7 +10,7 @@ namespace SqlBranch.Core.Images;
 internal sealed record SealFile(string Source, string FileName);
 
 /// <summary>
-/// The seal that <c>image build</c> and <c>image import</c> share (design D7): make <c>/pool/images/&lt;name&gt;</c>, move the files into
+/// The seal that <c>image build</c> and <c>image import</c> share: make the target directory, move the files into
 /// its <c>data</c> folder read-only, then write the manifest last, so an image exists only once it has one. It remembers whether it made
 /// the image folder, and only then may a failed run remove it; a folder that already existed is never this run's to remove.
 /// </summary>
@@ -18,16 +18,16 @@ internal sealed class ImageSealer
 {
     private readonly IContainerRuntime _runtime;
     private readonly string _engineName;
-    private readonly string _name;
+    private readonly string _directory;
 
-    public ImageSealer(IContainerRuntime runtime, string engineName, string name)
+    public ImageSealer(IContainerRuntime runtime, string engineName, string directory)
     {
         _runtime = runtime ?? throw new ArgumentNullException(nameof(runtime));
         _engineName = engineName;
-        _name = name;
+        _directory = directory;
     }
 
-    /// <summary>This run made <c>/pool/images/&lt;name&gt;</c>, so only this run removes it on failure.</summary>
+    /// <summary>This run made the target directory, so only this run removes it on failure.</summary>
     public bool ImageDirectoryCreated { get; private set; }
 
     /// <summary>Makes the image folder and moves the files into it, mode 444.</summary>
@@ -37,13 +37,13 @@ internal sealed class ImageSealer
 
         // The image folder gets its own step, and the flag is set only after it succeeded: a folder that already
         // existed is not this run's, so a failed mkdir must never lead to a cleanup that deletes it.
-        var root = Quoting.Shell(ImagePaths.ImagesRoot);
+        var root = Quoting.Shell(_directory[.._directory.LastIndexOf('/')]);
         await EngineShell.RunAsync(_runtime, _engineName,
-            $"mkdir -p {root} && mkdir {Quoting.Shell(ImagePaths.Image(_name))}",
+            $"mkdir -p {root} && mkdir {Quoting.Shell(_directory)}",
             "creating the image folder", cancellationToken).ConfigureAwait(false);
         ImageDirectoryCreated = true;
 
-        await EngineShell.RunAsync(_runtime, _engineName, MoveFilesScript(ImagePaths.Image(_name), files),
+        await EngineShell.RunAsync(_runtime, _engineName, MoveFilesScript(_directory, files),
             "moving the files into the image", cancellationToken).ConfigureAwait(false);
     }
 
@@ -62,7 +62,7 @@ internal sealed class ImageSealer
 
     /// <summary>Writes <c>manifest.json</c>, the last thing an image needs to exist.</summary>
     public Task WriteManifestAsync(ImageManifest manifest, CancellationToken cancellationToken) =>
-        EngineShell.RunAsync(_runtime, _engineName, ManifestScript(manifest, ImagePaths.Manifest(manifest.Name)),
+        EngineShell.RunAsync(_runtime, _engineName, ManifestScript(manifest, _directory + "/manifest.json"),
             "writing the manifest", cancellationToken);
 
     internal static string ManifestScript(ImageManifest manifest, string path)
@@ -74,7 +74,7 @@ internal sealed class ImageSealer
 
     /// <summary>Removes the image folder when this run made it. Returns what could not be removed, with the reason; never throws.</summary>
     public Task<IEnumerable<string>> RemoveCreatedAsync() =>
-        ImageDirectoryCreated ? EngineShell.TryRemoveAsync(_runtime, _engineName, ImagePaths.Image(_name)) : Task.FromResult<IEnumerable<string>>([]);
+        ImageDirectoryCreated ? EngineShell.TryRemoveAsync(_runtime, _engineName, _directory) : Task.FromResult<IEnumerable<string>>([]);
 }
 
 /// <summary>Shell scripts in the engine container, as the build and the import run them.</summary>

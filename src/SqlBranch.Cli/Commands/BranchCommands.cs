@@ -78,13 +78,16 @@ internal static class BranchCommands
         var reset = new Command("reset", "Return a branch to the exact state of its image, keeping its name and connection string.");
         var resetName = new Argument<string>("name") { Description = "The branch name." };
         reset.Arguments.Add(resetName);
+        var latest = new Option<bool>("--latest") { Description = "Reset to the current image version, discarding local edits. Takes no value." };
+        reset.Options.Add(latest);
         app.AddCommand(branch, reset, new CommandMetadata
         {
             Purpose = "Restore a branch from its image.",
-            WhenToUse = "Repeat a test on a clean copy of the baseline.",
+            WhenToUse = "Repeat a test on a clean copy of the branch's base image version. Use `sqlbranch branch reset <name> --latest` to move to the current version on a format-2 pool.",
             Example = "sqlbranch branch reset agent-run42",
-            Destroys = "All database changes in the named branch.",
-        }, parse => Reset(getServices(), redactor, parse.GetValue(CliApp.ConfigOption)?.FullName, parse.GetValue(resetName)!), ["pr-142"]);
+            Destroys = "All database changes in the named branch. Reset with --latest discards the branch's local edits as it moves to the current image version.",
+        }, parse => Reset(getServices(), redactor, parse.GetValue(CliApp.ConfigOption)?.FullName,
+            parse.GetValue(resetName)!, CliApp.CheckBooleanFlag(parse, latest.Name)), ["pr-142"]);
 
         var rm = new Command("rm", "Remove a branch: close its connections, drop its database and delete its files.");
         var rmName = new Argument<string>("name") { Description = "The branch name." };
@@ -98,13 +101,13 @@ internal static class BranchCommands
         }, parse => Remove(getServices(), redactor, parse.GetValue(CliApp.ConfigOption)?.FullName, parse.GetValue(rmName)!), ["pr-142"]);
     }
 
-    private static CommandResult Reset(CliServices services, SecretRedactor redactor, string? configFile, string name)
+    private static CommandResult Reset(CliServices services, SecretRedactor redactor, string? configFile, string name, bool latest)
     {
         // The rules come first, so a bad name exits 2 even before init.
         NameRules.ValidateBranch(name);
         var context = CommandContext.RequireAsync(services, redactor, configFile, CancellationToken.None).GetAwaiter().GetResult();
         var reset = new BranchResetter(services.Runtime, services.Connector, redactor, services.EngineName, time: services.Clock)
-            .ResetAsync(context.Pool, context.Settings.Port, name, CancellationToken.None, context.Settings.RequireThin).GetAwaiter().GetResult();
+            .ResetAsync(context.Pool, context.Settings.Port, name, context.Settings.RequireThin, latest, CancellationToken.None).GetAwaiter().GetResult();
         return DescribeReset(reset);
     }
 
@@ -299,7 +302,7 @@ internal static class BranchCommands
             var rows = listing.Branches.Select(b => new[]
             {
                 b.Name,
-                b.Image is null ? "-" : b.ImageRemoved ? $"{b.ImageVersion ?? b.Image} (removed)" : b.ImageVersion ?? b.Image,
+                (b.Image is null ? "-" : b.ImageRemoved ? $"{b.ImageVersion ?? b.Image} (removed)" : b.ImageVersion ?? b.Image) + (b.Outdated == true ? " (behind)" : ""),
                 b.CloneMode,
                 b.CreatedAt is { } at ? at.UtcDateTime.ToString("yyyy-MM-dd HH:mm 'UTC'", CultureInfo.InvariantCulture) : "-",
                 b.State,
@@ -324,6 +327,7 @@ internal static class BranchCommands
                 ["image"] = b.Image,
                 ["imageVersion"] = b.ImageVersion,
                 ["imageRemoved"] = b.ImageRemoved,
+                ["outdated"] = b.Outdated,
                 ["cloneMode"] = b.CloneMode,
                 ["createdAt"] = b.CreatedAt?.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture),
                 ["state"] = b.State,

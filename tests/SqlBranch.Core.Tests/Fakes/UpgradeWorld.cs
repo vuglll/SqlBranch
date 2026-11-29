@@ -44,10 +44,11 @@ internal sealed partial class UpgradeWorld
                 return FakeContainerRuntime.Ok(string.Join('\n', lines) + "\n");
             }
 
-            if (script == ImageCatalog.ListingScript)
+            if (script is ImageCatalog.ListingScript or ImageCatalog.ListingWithBranchBatchScript)
             {
                 var lines = Images.Values.SelectMany(i =>
-                    new[] { $"SQLBRANCH_IMAGE|{i.Name}|{Manifest(i)}", i.CatalogBase64 is null ? "" : $"SQLBRANCH_CATALOG|{i.Name}|{i.CatalogBase64}" })
+                    new[] { i.HasManifest ? $"SQLBRANCH_IMAGE|{i.Name}|{Manifest(i)}" : "", i.CatalogBase64 is null ? "" : $"SQLBRANCH_CATALOG|{i.Name}|{i.CatalogBase64}" }
+                        .Concat(VersionManifests.Where(v => v.Key.Name == i.Name).Select(v => $"SQLBRANCH_VMANIFEST|{i.Name}|{v.Key.Dir}|{v.Value}")))
                     .Concat(Records.Select(b => $"SQLBRANCH_BRANCHJSON|{b.Key}|{Convert.ToBase64String(Encoding.UTF8.GetBytes(b.Value))}"));
                 return FakeContainerRuntime.Ok(string.Join('\n', lines));
             }
@@ -59,8 +60,10 @@ internal sealed partial class UpgradeWorld
             }
             if (script == BranchLister.ListingScript)
             {
-                return FakeContainerRuntime.Ok(string.Join('\n', Records.Select(b =>
-                    $"SQLBRANCH_BR|{b.Key}|{Convert.ToBase64String(Encoding.UTF8.GetBytes(b.Value))}|0")));
+                var catalogs = Images.Values.Select(i => i.CatalogBase64 is null ? "" : $"SQLBRANCH_CAT|{i.Name}|{i.CatalogBase64}");
+                var manifests = Images.Values.Where(i => i.HasManifest).Select(i => $"SQLBRANCH_IMG|{i.Name}");
+                return FakeContainerRuntime.Ok(string.Join('\n', catalogs.Concat(manifests).Concat(Records.Select(b =>
+                    $"SQLBRANCH_BR|{b.Key}|{Convert.ToBase64String(Encoding.UTF8.GetBytes(b.Value))}|0"))));
             }
 
             if (script.StartsWith(UpgradeTemporaryFiles.CleanupPrefix, StringComparison.Ordinal))
@@ -225,11 +228,37 @@ internal sealed partial class UpgradeWorld
         };
     }
 
-    private static string Manifest(FakeImage image) => Convert.ToBase64String(Encoding.UTF8.GetBytes(new ImageManifest(
-        ImageManifest.CurrentFormat, image.Name, "Shop", "16.0.4125.3",
+    internal static string Manifest(FakeImage image) => Manifest(image.Name, image.BuiltAt, image.Bytes, image.FileNames);
+
+    private static string Manifest(string name, DateTimeOffset builtAt, long? bytes, IReadOnlyList<string>? fileNames = null) => Convert.ToBase64String(Encoding.UTF8.GetBytes(new ImageManifest(
+        ImageManifest.CurrentFormat, name, "Shop", "16.0.4125.3",
+        fileNames is not null ? [.. fileNames.Select(f => new ImageFile(f, f, "data", 1024))] :
+        bytes is { } size ? [new ImageFile("Shop", "Shop.mdf", "data", size)] :
         [new ImageFile("Shop", "Shop.mdf", "data", 8L << 20), new ImageFile("Shop_log", "Shop_log.ldf", "log", 524_288)],
-        "FULL", "SIMPLE", 268_435_456, LogRebuilt: true, image.BuiltAt,
+        "FULL", "SIMPLE", 268_435_456, LogRebuilt: true, builtAt,
         "shop.bak", new string('a', 64), new Dictionary<string, string>(), CliWorld.EngineImage).ToJson()));
+
+    /// <summary>The manifests of nested versions, by image name and folder (<c>versions/&lt;id&gt;</c>).</summary>
+    public Dictionary<(string Name, string Dir), string> VersionManifests { get; } = [];
+
+    /// <summary>
+    /// Writes the catalog of an image with several versions, oldest first. The first version keeps the files at the top of the image
+    /// folder (the image's own manifest, built at its <c>BuiltAt</c>); later ones are nested and get a manifest of the given size.
+    /// </summary>
+    public void SetVersions(string name, string current, params (string Id, long Bytes)[] versions)
+    {
+        var refs = versions.Select((v, i) => new ImageVersionRef(v.Id, i == 0 ? "." : $"versions/{v.Id}")).ToList();
+        var image = Images[name];
+        Images[name] = image with { CatalogBase64 = Convert.ToBase64String(Encoding.UTF8.GetBytes(new ImageCatalogFile(name, current, refs).ToJson())), IdFile = versions[^1].Id };
+        for (var i = 1; i < versions.Length; i++)
+        {
+            VersionManifests[(name, refs[i].Dir)] = Manifest(name, image.BuiltAt.AddDays(i), versions[i].Bytes);
+        }
+    }
+
+    /// <summary>Gives a branch record a recorded base.</summary>
+    public void SetBase(string branch, string? version, bool? known) =>
+        Records[branch] = (RecordOf(branch) with { ImageVersion = version, BaseKnown = known }).ToJson();
 
     public Action<string>? AfterStep { get; set; }
     public Dictionary<string, string> TemporaryFiles { get; } = [];
@@ -256,7 +285,13 @@ internal sealed partial class UpgradeWorld
     /// <summary>An image folder as the enumeration sees it.</summary>
     public sealed record FakeImage(string Name, bool HasManifest, string? CatalogBase64, string? IdFile)
     {
+        /// <summary>The logical size of the top-level manifest's one file; null keeps the default two files.</summary>
+        public long? Bytes { get; init; }
+
         public DateTimeOffset BuiltAt { get; init; } = new(2026, 11, 16, 10, 30, 0, TimeSpan.Zero);
+
+        /// <summary>The names of the top-level manifest's files, when a test needs others than the default two.</summary>
+        public IReadOnlyList<string>? FileNames { get; init; }
     }
 
     public Dictionary<string, FakeImage> Images { get; } = [];

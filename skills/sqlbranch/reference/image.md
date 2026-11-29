@@ -4,7 +4,7 @@
 
 Build a sealed image from a backup file, a backup URL (https:// Azure Blob or s3://) or SQL scripts.
 
-Prepare a reusable starting database for branches. A URL needs its secret in SQLBRANCH_AZURE_SAS_TOKEN or SQLBRANCH_S3_ACCESS_KEY_ID and SQLBRANCH_S3_SECRET_ACCESS_KEY, never in an argument.
+Prepare a reusable starting database for branches. Use --replace with a backup or scripts to publish a new version on a format-2 pool. A URL needs its secret in SQLBRANCH_AZURE_SAS_TOKEN or SQLBRANCH_S3_ACCESS_KEY_ID and SQLBRANCH_S3_SECRET_ACCESS_KEY, never in an argument.
 
 ```sh
 sqlbranch image build shop --from-bak s3://172.17.0.5:9000/backups/shop.bak --s3-region eu-west-1
@@ -16,13 +16,25 @@ sqlbranch image build shop --from-bak s3://172.17.0.5:9000/backups/shop.bak --s3
 
 List available images and their provenance.
 
-Choose the baseline required by the project.
+Choose the baseline required by the project. Use --versions to list retained versions on a format-2 pool.
 
 ```sh
 sqlbranch image list --format json
 ```
 
 **Destroys** nothing
+
+## sqlbranch image prune
+
+Delete older image versions that no branch uses, keeping the newest count per name.
+
+Free disk space after image refreshes on a format-2 pool. --keep is required and counts versions per image name. Run prune only when the user asks for it.
+
+```sh
+sqlbranch image prune --keep 2
+```
+
+**Destroys** Older image versions that no branch uses.
 
 ## sqlbranch image export
 
@@ -40,7 +52,7 @@ sqlbranch image export shop --to shop.sbimg
 
 Import an image archive written by 'image export' as a new, sealed image.
 
-Bring an image from another machine or a nightly baseline into this pool. The archive's engine must be as new as this engine (the same major version or older). An existing image is never replaced; use --as to pick another name. A URL (https:// Azure Blob or s3://) needs its secret in SQLBRANCH_AZURE_SAS_TOKEN or SQLBRANCH_S3_ACCESS_KEY_ID and SQLBRANCH_S3_SECRET_ACCESS_KEY, never in an argument.
+Bring an image from another machine or a nightly baseline into this pool. The archive's engine must be as new as this engine (the same major version or older). Use --as to pick another name or --replace to publish a new version on a format-2 pool. A URL (https:// Azure Blob or s3://) needs its secret in SQLBRANCH_AZURE_SAS_TOKEN or SQLBRANCH_S3_ACCESS_KEY_ID and SQLBRANCH_S3_SECRET_ACCESS_KEY, never in an argument.
 
 ```sh
 sqlbranch image import shop.sbimg --as shop2

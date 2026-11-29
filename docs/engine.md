@@ -253,9 +253,11 @@ above even with the engine stopped (exit 1, `operation_failed`). The engine stay
 
 0.2.x `image list` and `image export` do not read the credentials, so they still run on an upgraded pool, but only while
 the engine runs. They read the files at the top of each image directory, which are the first version while it is kept,
-and do not follow the format-2 catalog. When image refresh adds newer versions they can list or export an older version
-than the current one, and they do not see images that exist only in version folders. Use the updated tool for listing and
-exporting too.
+and do not follow the format-2 catalog. After a refresh they list and export that first, older version, not the current
+one. Once `image prune` removes the first version, 0.2.2 `image list` no longer shows the name and `image export` exits 1
+`image_not_found`. They do not see images that exist only in version folders. This is documented, not blocked (checked
+with 0.2.2 on 2026-11-28, see the [research note](research/2026-11-19-image-refresh-facts.md#older-clients-task-92-run-2026-11-28)).
+Use the updated tool for listing and exporting too.
 
 ## How later commands find the pool
 
@@ -372,3 +374,24 @@ allowed to remove that image during the unfinished upgrade; use `--force` if it
 has branches. Then rerun the upgrade. `teardown --force` also works during an
 unfinished upgrade and on format 2, removing the temporary files and `.ids`
 along with the rest of SqlBranch's pool contents.
+
+### Image locks on finished format-2 pools
+
+Commands take locks in this order when they need more than one: branch,
+writer reservation (`sqlbranch:image:<name>`), catalog
+(`sqlbranch:catalog:<name>`), then export (`sqlbranch:export:<versionId>`).
+
+Creates and resets hold the catalog lock shared from version selection
+through the branch record write. An exclusive catalog hold makes create,
+reset and export retry every 250 ms for up to 30 seconds, then exit 1 with
+`catalog_busy` naming the image. Format 1 uses the image lock for create and
+reset. The upgrade fence continues to govern writes during an unfinished
+upgrade.
+
+Publication and removal poll for the exclusive catalog lock without
+queueing, so new creates and resets can proceed while a writer waits. Each
+wait has its own `publishWait` deadline and reports progress to stderr when
+the wait starts and every 30 seconds. The writer keeps the exclusive catalog
+lock for its final check and rename, then releases it before cleanup. Any
+branch records needed under the hold are read in one batch. Adoption tries the
+writer reservation without waiting.

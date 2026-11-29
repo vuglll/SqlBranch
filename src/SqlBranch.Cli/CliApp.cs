@@ -134,29 +134,33 @@ internal sealed class CliApp
         // A pathname beginning with @ is still a source file. Reading it as parser input
         // would inspect package bytes before initialization and could echo their contents.
         var parse = Root.Parse(args, logicalSource ? new ParserConfiguration { ResponseFileTokenReplacer = null } : null);
+        var path = CommandPath(parse);
+        var flagValues = BooleanFlagValues(args, path).ToArray();
         // --help and --version always print text; --format does not apply to them.
-        if (parse.Errors.Count > 0 || parse.UnmatchedTokens.Count > 0)
+        if (parse.Errors.Count > 0 || parse.UnmatchedTokens.Count > 0 || flagValues.Length > 0)
         {
             if (SecretFlagVariable(args) is { } variable)
             {
                 // The parser's own message would echo the secret's value, so none of it is shown.
-                var refusal = CommandResult.Failure(CommandPath(parse), ErrorCodes.UsageError,
+                var refusal = CommandResult.Failure(path, ErrorCodes.UsageError,
                     $"Storage secrets are not accepted as flags. Set {variable} in the environment instead.");
                 return _renderer.Render(refusal, DetectFormat(args), quiet: false, _clock.ElapsedMilliseconds, stdout, stderr);
             }
 
-            if (logicalSource && CommandPath(parse) == "image build")
+            if (logicalSource && path == "image build")
             {
-                var refusal = CommandResult.Failure("image build", ErrorCodes.UsageError,
-                    "Invalid BACPAC build arguments. Specify exactly one of --from-bak, --from-scripts and --from-bacpac. Run 'sqlbranch image build --help' for usage.");
+                var logicalError = flagValues.Length > 0 ? flagValues[0] :
+                    "Invalid BACPAC build arguments. Specify exactly one of --from-bak, --from-scripts and --from-bacpac. Run 'sqlbranch image build --help' for usage.";
+                var refusal = CommandResult.Failure(path, ErrorCodes.UsageError, logicalError);
                 return _renderer.Render(refusal, DetectFormat(args), quiet: false, _clock.ElapsedMilliseconds, stdout, stderr);
             }
 
-            var problems = parse.Errors.Select(e => e.Message).Where(m => !m.StartsWith(UnrecognizedPrefix, StringComparison.Ordinal))
+            var problems = flagValues
+                .Concat(parse.Errors.Select(e => e.Message).Where(m => !m.StartsWith(UnrecognizedPrefix, StringComparison.Ordinal)))
                 .Concat(DescribeUnmatched(args, parse.UnmatchedTokens))
                 .Distinct(StringComparer.Ordinal);
             var message = string.Join(" ", problems) + " Run 'sqlbranch --help' for usage.";
-            var failure = CommandResult.Failure(CommandPath(parse), ErrorCodes.UsageError, message);
+            var failure = CommandResult.Failure(path, ErrorCodes.UsageError, message);
             return _renderer.Render(failure, DetectFormat(args), quiet: false, _clock.ElapsedMilliseconds, stdout, stderr);
         }
 
@@ -176,6 +180,56 @@ internal sealed class CliApp
             EnableDefaultExceptionHandler = false,
         });
     }
+
+    /// <summary>Reject values and repetitions that System.CommandLine accepts for boolean options.</summary>
+    internal static bool CheckBooleanFlag(ParseResult parse, string flag)
+    {
+        if (parse.GetResult(flag) is not OptionResult { Implicit: false } option)
+        {
+            return false;
+        }
+
+        if (option.Tokens.Count > 0)
+        {
+            throw new SqlBranchException(ErrorCodes.UsageError, BooleanFlagValueMessage(flag, option.Tokens[0].Value));
+        }
+
+        if (option.IdentifierTokenCount > 1)
+        {
+            var suffix = flag == "--yes" ? " Nothing was changed." : string.Empty;
+            throw new SqlBranchException(ErrorCodes.UsageError, $"{flag} was given more than once: write it once.{suffix}");
+        }
+        return true;
+    }
+
+    /// <summary>The parser can report an attached value as a stray argument or discard an empty one.</summary>
+    private static IEnumerable<string> BooleanFlagValues(IReadOnlyList<string> args, string path)
+    {
+        var flag = path switch
+        {
+            "image build" or "image import" => "--replace",
+            "image list" => "--versions",
+            "branch reset" => "--latest",
+            "pool upgrade" => "--yes",
+            _ => null,
+        };
+        if (flag is null)
+        {
+            yield break;
+        }
+
+        foreach (var arg in args.TakeWhile(a => a != "--"))
+        {
+            if (arg.Length > flag.Length && arg.StartsWith(flag, StringComparison.Ordinal) && arg[flag.Length] is '=' or ':')
+            {
+                yield return BooleanFlagValueMessage(flag, arg[(flag.Length + 1)..]);
+            }
+        }
+    }
+
+    private static string BooleanFlagValueMessage(string flag, string value) => flag == "--yes"
+        ? $"{flag} takes no value: write 'sqlbranch pool upgrade --yes', not '{flag} {value}'. Nothing was changed."
+        : $"{flag} takes no value.";
 
     private const string UnrecognizedPrefix = "Unrecognized command or argument";
 

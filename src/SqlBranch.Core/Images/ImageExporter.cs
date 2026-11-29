@@ -6,6 +6,7 @@ using SqlBranch.Core.Containers;
 using SqlBranch.Core.Engine;
 using SqlBranch.Core.Images.Archive;
 using SqlBranch.Core.Output;
+using SqlBranch.Core.Secrets;
 using SqlBranch.Core.Storage;
 
 namespace SqlBranch.Core.Images;
@@ -32,9 +33,21 @@ public sealed class ImageExporter
 
     private readonly IContainerRuntime _runtime;
     private readonly string _engineName;
+    private readonly IEngineConnector _connector;
+    private readonly SecretRedactor _redactor;
+
+    internal TimeProvider Clock { get; init; } = TimeProvider.System;
 
     public ImageExporter(IContainerRuntime runtime, string engineName = ContainerLabels.EngineName)
+        : this(runtime, new SqlClientEngineConnector(), new SecretRedactor(), engineName)
     {
+    }
+
+    public ImageExporter(IContainerRuntime runtime, IEngineConnector connector, SecretRedactor redactor,
+        string engineName = ContainerLabels.EngineName)
+    {
+        _connector = connector ?? throw new ArgumentNullException(nameof(connector));
+        _redactor = redactor ?? throw new ArgumentNullException(nameof(redactor));
         _runtime = runtime ?? throw new ArgumentNullException(nameof(runtime));
         _engineName = engineName;
     }
@@ -45,11 +58,17 @@ public sealed class ImageExporter
     internal Action? AfterFlushToDisk { get; init; }
 
     /// <summary>Exports the image to <paramref name="destination"/>, a full path whose folder exists.</summary>
-    public async Task<ImageExportResult> ExportAsync(FoundPool pool, string name, string destination, bool force, CancellationToken cancellationToken)
+    public Task<ImageExportResult> ExportAsync(FoundPool pool, string name, string destination, bool force, CancellationToken cancellationToken) =>
+        ExportAsync(pool, name, destination, force, SettingKeys.DefaultPort, cancellationToken);
+
+    public async Task<ImageExportResult> ExportAsync(
+        FoundPool pool, string name, string destination, bool force, int fallbackPort, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(pool);
         ArgumentException.ThrowIfNullOrEmpty(destination);
-        var (manifest, directory) = await FindImageAsync(pool, name, cancellationToken).ConfigureAwait(false);
+        var (version, session) = await SelectVersionAsync(pool, name, fallbackPort, cancellationToken).ConfigureAwait(false);
+        await using var exportSession = session;
+        var (manifest, directory) = (version.Manifest, version.Directory);
 
         // Before any image file is read.
         if (!force && File.Exists(destination))
@@ -79,11 +98,17 @@ public sealed class ImageExporter
     /// is read and the commit refuses to replace one that appeared meanwhile. On any failure and on cancellation the upload is aborted,
     /// and nothing is committed, so the destination is as it was.
     /// </summary>
-    public async Task<ImageExportResult> ExportToStoreAsync(FoundPool pool, string name, IArchiveStore store, bool force, CancellationToken cancellationToken)
+    public Task<ImageExportResult> ExportToStoreAsync(FoundPool pool, string name, IArchiveStore store, bool force, CancellationToken cancellationToken) =>
+        ExportToStoreAsync(pool, name, store, force, SettingKeys.DefaultPort, cancellationToken);
+
+    public async Task<ImageExportResult> ExportToStoreAsync(
+        FoundPool pool, string name, IArchiveStore store, bool force, int fallbackPort, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(pool);
         ArgumentNullException.ThrowIfNull(store);
-        var (manifest, directory) = await FindImageAsync(pool, name, cancellationToken).ConfigureAwait(false);
+        var (version, session) = await SelectVersionAsync(pool, name, fallbackPort, cancellationToken).ConfigureAwait(false);
+        await using var exportSession = session;
+        var (manifest, directory) = (version.Manifest, version.Directory);
 
         // Before any image file is read; with --force neither this check nor the conditional commit runs.
         if (!force && await store.ExistsAsync(cancellationToken).ConfigureAwait(false))
@@ -115,23 +140,65 @@ public sealed class ImageExporter
         return new ImageExportResult(name, manifest.Files.Count, manifest.TotalBytes, sink.TotalBytes);
     }
 
-    private async Task<(ImageManifest Manifest, string Directory)> FindImageAsync(FoundPool pool, string name, CancellationToken cancellationToken)
+    private async Task<(ImageVersionData Version, IEngineSession? Session)> SelectVersionAsync(
+        FoundPool pool, string name, int fallbackPort, CancellationToken cancellationToken)
     {
         NameRules.ValidateImage(name);
-        ImageCatalog.RequireRunningEngine(pool);
-
-        var listing = await new ImageCatalog(_runtime, _engineName).ListAsync(cancellationToken, pool.Location).ConfigureAwait(false);
-        var entry = listing.Images.FirstOrDefault(i => i.Name == name)
-            ?? throw new SqlBranchException(ErrorCodes.ImageNotFound, $"There is no image named '{name}'. 'sqlbranch image list' shows the images.");
-
-        if (entry.CatalogReadable == false)
+        var engine = ImageCatalog.RequireRunningEngine(pool);
+        CredentialsFile? credentials = null;
+        SqlBranchException? credentialsReadError = null;
+        try
         {
-            throw ImageCatalog.InvalidCatalog(name);
+            credentials = await EngineCredentials.ReadThroughEngineAsync(_runtime, _engineName, engine.Image, pool.Location, cancellationToken).ConfigureAwait(false)
+                ?? throw EngineCredentials.MissingFile(pool.Location);
+        }
+        catch (SqlBranchException ex) when (ex.Code == ErrorCodes.OperationFailed && !ex.IsUnsupportedPoolFormat)
+        {
+            // The legacy listing accepts unreadable credentials when there is no format-2 metadata.
+            credentialsReadError = ex;
         }
 
-        // The files come from the folder of the same catalog entry as the manifest, never from another version's data.
-        return (entry.Manifest!, entry.Directory);
+        if (!PoolUpgradeGuard.IsFinishedFormat2(credentials))
+        {
+            // A listing can read format-2 metadata without an engine session. Export needs
+            // validated credentials before selecting a version it must protect with locks.
+            var listing = await new ImageCatalog(_runtime, _engineName).ListAsync(pool.Location, credentials, batchBranches: false,
+                cancellationToken, credentialsReadError: credentialsReadError).ConfigureAwait(false);
+            var entry = listing.Images.FirstOrDefault(i => i.Name == name) ?? throw ImageNotFound(name);
+            if (entry.CatalogReadable == false)
+            {
+                throw ImageCatalog.InvalidCatalog(name);
+            }
+
+            return (new ImageVersionData(entry.Version, entry.Directory, entry.Manifest!), null);
+        }
+
+        _redactor.Register(credentials!.Password);
+        var endpoint = EngineEndpoint.Loopback(EngineStarter.PortOf(engine, fallbackPort));
+        var session = await _connector.ConnectAsync(endpoint, credentials.Password, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await new CatalogLocks(Clock).TakeSharedAsync(session, name, cancellationToken).ConfigureAwait(false);
+            var version = await ImageCatalog.ReadVersionAsync(_runtime, _engineName, name, null, cancellationToken).ConfigureAwait(false)
+                ?? throw ImageNotFound(name);
+            if (version.Id is { } id &&
+                !await EngineLocks.TryTakeSharedAsync(session, CatalogLocks.Export(id), cancellationToken).ConfigureAwait(false))
+            {
+                throw CatalogLocks.Busy(name);
+            }
+
+            await EngineLocks.ReleaseAsync(session, CatalogLocks.Catalog(name), CancellationToken.None).ConfigureAwait(false);
+            return (version, session);
+        }
+        catch
+        {
+            await session.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
     }
+
+    private static SqlBranchException ImageNotFound(string name) =>
+        new(ErrorCodes.ImageNotFound, $"There is no image named '{name}'. 'sqlbranch image list' shows the images.");
 
     private ImageArchiveWriter CreateWriter(string name, ImageManifest manifest, Stream output)
     {

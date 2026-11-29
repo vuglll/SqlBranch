@@ -95,6 +95,30 @@ A held lock alone leaves the exit code at 0. If a removal fails, the document
 includes the same result arrays alongside `ok: false` and
 `error.code: "operation_failed"`. The command exits 1.
 
+`image prune` (pool format 2) always returns `removed` and `skipped`:
+
+| Field | Meaning |
+|---|---|
+| `removed` | Version IDs prune unlisted, names in ordinal order and oldest first within a name. An ID is listed once it is unlisted, even when deleting its files failed. |
+| `skipped` | Objects with `image`, `version` and `reason`. `export_in_progress` names the version; `image_busy`, `catalog_busy` and `catalog_unreadable` appear once per name with `version` null. |
+
+```json
+{
+  "schemaVersion": 1,
+  "command": "image prune",
+  "ok": true,
+  "elapsedMs": 1200,
+  "removed": ["crm@20261201T020000000Z"],
+  "skipped": [{ "image": "shop", "version": null, "reason": "image_busy" }]
+}
+```
+
+Skips leave the exit code at 0. An unreadable branch record, a first-version manifest
+that names a file outside `data/`, a failed unlisting or a failed deletion exits 1
+`operation_failed`; the document then holds `error` together with the `removed` and
+`skipped` collected so far. A stopped engine or an uninitialized pool exits 3
+(`engine_stopped`, `not_initialized`) and a format-1 pool exits 3 `pool_upgrade_required`.
+
 For `image build` and `image list`, each image reports `sourceType`, `sourceDatabase`,
 `scripts` and `postScripts` (ordered objects with `name` and `sha256`), `ddlTriggers`
 and `serviceBroker`, and `backupUrl`, the `https://` or `s3://` URL of a URL build
@@ -208,6 +232,16 @@ Mismatches: 1
   "error": { "code": "mismatch", "message": "status found 1 mismatch: crm (image_catalog)" } }
 ```
 
+### Interrupted version work (pool format 2)
+
+Once no command works on an image name, `status` also lists what a replacement or prune left behind. Each is a mismatch named by the image, and `status` exits 1. While a command holds the name, the same items appear under `inProgress` instead.
+
+| `kind` | Meaning |
+|---|---|
+| `unpublished_version` | A `versions/<id>` folder that the catalog does not list, with an ID above the current one: a publication that failed or was killed after the move. The next replacement of the name deletes it. |
+| `pruned_version` | An unlisted `versions/<id>` folder with an ID below the current one, or the top-level files of a first version a prune unlisted but did not finish deleting. The kind is a best guess from the ID: a failed publication's folder reads as `pruned_version` once a later publication succeeds. A replacement deletes unlisted version folders, never the first-version files; `image prune` deletes those. |
+| `catalog_temporary` | `/pool/images/<name>/catalog.json.new`, left by a publication killed before the catalog rename. The message gives the path, never the contents. The next replacement of the name removes it. |
+
 ## Image list and image rm on both formats
 
 `image list` adds `catalogReadable`: true on format 2, false for an unreadable catalog, and null on format 1. An unreadable catalog has `version` null and is marked "catalog unreadable" in text.
@@ -228,6 +262,22 @@ pool and for an image an older client wrote after the upgrade and no command has
 
 The first document is a format-1 pool and the second a format-2 pool. In text the format-2 table has a `VERSION`
 column after `BRANCHES`; the format-1 table is the 0.2.2 table.
+
+`image list --versions` needs a format-2 pool (a format-1 pool exits 3 `pool_upgrade_required`) and returns `versions`: one
+object per retained version, names in ordinal order and newest first within a name. `sizeBytes` is the sum of the sealed
+file lengths in the version's manifest, `branches` counts the records whose `imageVersion` is that ID in any state, and
+`catalogReadable` is false for a name whose catalog cannot be parsed. An image no command has adopted yet has `version`
+null and `current` true; an image with an unreadable catalog has `version` null, `current` false and `catalogReadable`
+false. The listing reads one snapshot without a lock and changes nothing; during a publication it shows the old or the
+new current version, never a mix. Ordinary `image list` still shows one row per name with the branch count summed across versions.
+
+```json
+{ "schemaVersion": 1, "command": "image list", "ok": true,
+  "versions": [ { "name": "shop", "version": "shop@20261202T020000000Z", "current": true,  "sizeBytes": 8192, "branches": 2, "catalogReadable": true },
+                { "name": "shop", "version": "shop@20261201T020000000Z", "current": false, "sizeBytes": 8192, "branches": 1, "catalogReadable": true } ] }
+```
+
+In text the table has the columns `NAME`, `VERSION`, `CURRENT`, `SIZE`, `BRANCHES` and `CATALOG`.
 
 ```json
 { "command": "image rm", "ok": true,
@@ -276,6 +326,17 @@ pool `imageRemoved` is true when the base version is no longer in the name's cat
 { "command": "branch list", "ok": true,
   "branches": [ { "name": "dev1", "image": "shop", "imageVersion": "shop@20261119T020000000Z", "imageRemoved": true, "state": "online", "...": "..." },
                 { "name": "dev0", "image": "shop", "imageVersion": null, "imageRemoved": false, "state": "online", "...": "..." } ] }
+```
+
+Each `branch list` row also has `outdated`: on a format-2 pool true when the base is a retained version that is not
+current, false when it is the current version, and null when the base was removed, is unknown or was not recorded yet; on
+a format-1 pool it is null. It does not depend on `imageRemoved`. Text output appends `(behind)` to the `IMAGE` cell when
+`outdated` is true.
+
+```json
+{ "command": "branch list", "ok": true,
+  "branches": [ { "name": "dev1", "image": "shop", "imageVersion": "shop@20261201T020000000Z", "imageRemoved": false, "outdated": true, "...": "..." },
+                { "name": "dev2", "image": "shop", "imageVersion": "shop@20261202T020000000Z", "imageRemoved": false, "outdated": false, "...": "..." } ] }
 ```
 
 In text, an `Image version:` line follows the first line of `branch create` and `branch reset`, and the `IMAGE` column of

@@ -7,6 +7,22 @@ namespace SqlBranch.Core.Engine;
 /// <summary>The unfinished-upgrade fence for commands that change pool contents.</summary>
 internal static class PoolUpgradeGuard
 {
+    internal static bool IsFinishedFormat2(CredentialsFile? credentials) =>
+        credentials is { Format: >= 2 } && credentials.Upgrade is not { State: UpgradeRecord.Running };
+
+    internal static void RequireFormat2(CredentialsFile credentials)
+    {
+        if (credentials.Format < 2)
+        {
+            throw new SqlBranchException(ErrorCodes.PoolUpgradeRequired,
+                "This command requires pool format 2. Run 'sqlbranch pool upgrade --yes' to upgrade the pool. " +
+                "SqlBranch 0.2.x tools cannot use an upgraded pool.");
+        }
+    }
+
+    internal static SqlBranchException RefreshNotImplemented(string operation) =>
+        new(ErrorCodes.OperationFailed, $"{operation} is not implemented yet. Nothing was changed.");
+
     internal static async Task RequireWritableAsync(CredentialsFile credentials, IEngineSession session, CancellationToken cancellationToken)
     {
         if (credentials.Upgrade is not { State: UpgradeRecord.Running })
@@ -47,7 +63,7 @@ internal static class PoolUpgradeGuard
         var fresh = await EngineCredentials.ReadThroughEngineAsync(runtime, engineName, engineImage, pool, cancellationToken).ConfigureAwait(false)
             ?? throw new SqlBranchException(ErrorCodes.OperationFailed,
                 $"The engine credentials are missing from {pool}. Run 'sqlbranch teardown --force' and 'sqlbranch init' to start again.");
-        return fresh.Format >= 2 && fresh.Upgrade is not { State: UpgradeRecord.Running };
+        return IsFinishedFormat2(fresh);
     }
 
     /// <summary>True while the upgrade command is alive: it holds the pool-upgrade lock.</summary>

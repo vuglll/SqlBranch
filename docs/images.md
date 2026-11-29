@@ -36,7 +36,8 @@ before any file is touched.
 ## Building an image
 
 ```
-sqlbranch image build <name> --from-bak <file> [--backup-set <n>] [--keep-recovery-model]
+sqlbranch image build <name> --from-bak <file> [--backup-set <n>] [--keep-recovery-model] [--replace]
+sqlbranch image build <name> --from-scripts <dir> [--replace]
 ```
 
 `<name>` is 1 to 63 characters: lowercase letters, digits, hyphen and
@@ -153,7 +154,7 @@ records both.
 
 
 ```
-sqlbranch image build <name> --from-bak <url> [--s3-region <region>]
+sqlbranch image build <name> --from-bak <url> [--s3-region <region>] [--replace]
 ```
 
 `--from-bak` takes a file path, or a URL when the value starts with `https://`
@@ -287,7 +288,7 @@ same facts, plus the number of branches.
 ## Listing images
 
 ```
-sqlbranch image list
+sqlbranch image list [--versions]
 ```
 
 Shows each image's name, source database, total size, build time and the number
@@ -299,6 +300,148 @@ upgrade and no command has adopted yet). The count is the number of
 has the fields above and `branches` (the count) and `branchNames`. A pool with
 no images lists none and exits 0. A manifest that cannot be read is reported as
 a warning and that image is not listed.
+
+`--versions` (format 2 only) lists one row per retained version instead, newest first within a name, with `current`, the
+logical size and the number of branches whose recorded base it is. It reads a snapshot without locks and changes nothing.
+The JSON shape is in `docs/cli-output.md`.
+
+## Pruning older image versions
+
+```text
+sqlbranch image prune --keep <n>
+```
+
+`--keep` is the number of newest versions to keep per image name, the current
+one included, from 1 to 2147483647 (ASCII digits, leading zeros allowed). It is
+required and given once. There is no name filter and no dry run; prune never runs
+by itself and never deletes anything to make room for a build.
+
+For each name, prune keeps the newest `n` versions and every older version that is
+the recorded base of a branch, whatever the branch's state (online, offline,
+broken or expired), with no cap. It removes every other version.
+
+| Branch record | Keeps |
+|---|---|
+| `imageVersion` set | that version |
+| removed before the pool upgrade (`imageVersion` null, `baseKnown` true) | nothing |
+| unknown base (`baseKnown` false) | nothing |
+| no base fields (written by an older client after the upgrade) | adopted first (below); the first version only if the branch was created at or after that version's `builtAt` |
+
+A branch with an unknown base keeps its data, but prune keeps nothing for it, so
+it can no longer reset to a version prune removed. Its fix is
+`sqlbranch branch reset <name> --latest`, or `sqlbranch branch rm <name>` and
+`sqlbranch branch create`.
+
+**What a run does.** Before the first name it reads every branch record in one
+batch. If any record cannot be read, or names an image that is not a valid name,
+prune exits 1 `operation_failed`, names the record and `sqlbranch branch rm
+<name>`, and deletes nothing for any name. For each name, in ordinal order, it
+tries, without waiting: the branch locks needed for adoption, the name's writer
+reservation, and the exclusive catalog lock. The catalog lock is held only to read
+the branch records again, check the first version's files and rewrite the catalog
+without the removed versions; files are deleted afterwards, with the reservation
+still held, so an `image rm` of the name cannot start meanwhile (it exits 1
+`catalog_busy` naming the prune). A record that becomes unreadable between names
+stops the run: IDs already removed stay in `removed` and nothing further is removed.
+
+A legacy image or legacy branch records (written by an older client after the
+upgrade) are adopted before the name is pruned, as a create or reset would: the
+image gets its first version ID and each legacy record gets a base.
+
+**Skipped names and versions.** A name is skipped, and the run goes on and exits 0,
+with `image_busy` (a build, import, removal or another prune holds the name, or a
+branch lock needed for adoption is busy), `catalog_busy` (a create or reset of the
+name is running) or `catalog_unreadable` (its catalog cannot be read; `sqlbranch
+image rm <name>` is the fix). A version whose export is still reading is skipped
+alone with `export_in_progress`. Run prune again later.
+
+**Deletion.** Prune makes a version unlisted before it deletes a file. If unlisting
+fails, the version stays listed and intact and prune exits 1. If deleting fails
+after unlisting, prune exits 1, still lists the ID in `removed`, and names the
+leftover; `sqlbranch status` lists it as `pruned_version`, and the next prune
+finishes the deletion. The first version keeps its files at the top of the image
+folder, so prune checks that every name in its manifest is a plain file name
+directly under `data/` (no empty name, `.`, `..`, absolute path, `/` or `\`),
+that `data/` is not a link, and that each named file is a regular file and not a
+link, before it unlists or deletes anything of that version. On a violation prune
+exits 1 `operation_failed`, naming the image and the file, deletes nothing for
+that version and stops the whole run. A named file that is already gone is not a
+violation, so a retry after a partly failed deletion finishes. It then deletes only the files the manifest
+names, `data/` if that leaves it empty, and the manifest last. It never touches
+`catalog.json`, `versions/`, `/pool/images/.ids` or any file the manifest does not
+name.
+
+**Space.** Retained versions count as used space. On a thin pool deleting a
+version may free less than its logical size, because blocks shared with other
+versions or with branches stay. On a copy-mode pool every version is a full copy,
+so budget for the current version, every retained version (the newest `--keep`
+plus every pinned one), one staging copy for the next replacement and one full
+copy for each branch; prune reports no freed bytes.
+
+`--replace`, `--versions` and `image prune` require pool format 2. Run
+`sqlbranch pool upgrade --yes` to upgrade a format-1 pool. The upgrade
+cannot be undone and SqlBranch 0.2.x tools cannot use the upgraded pool.
+During an unfinished upgrade, `image list --versions` can still read the
+pool. Images that have yet to be catalogued show a null version in JSON.
+
+## Replacing an image: publication, failures and waits
+
+`image build --replace` (backup file, backup URL or scripts) and `image import --replace` publish a new version of an
+existing name, or the first version when the name is absent. Both need pool format 2. The current version stays usable for new
+branches throughout; attached branches keep reading and committing.
+
+### How a replacement publishes
+
+The new files are built and sealed in `/pool/build/<buildId>/sealed/`, not in the image folder. When restore, scripts, login and
+credential cleanup and sealing have all succeeded, SqlBranch waits for running creates and resets (below), then in one hold of the
+exclusive catalog lock re-reads the catalog, allocates the version ID, checks that the sealed manifest's `name` is the image name,
+moves the folder to `versions/<id>/` and renames the new catalog into place. **The catalog rename is the commit point.** The build
+folder and any leftover are removed after the lock is released, while the name's writer reservation is still held.
+
+- A failure before the rename (including Ctrl+C and an expired `publishWait`) exits non-zero, removes `versions/<id>/` and the
+  build folder, and leaves the previous version current. The allocated ID stays a gap in the ID sequence.
+- A failure after the rename (for example the build folder cannot be removed, or the engine's acknowledgement of the rename is
+  lost) exits 1 `operation_failed`, names the published version ID and the leftover, and keeps the new version current. When the
+  result of the rename is unknown, the writer reads the catalog: listed means published, not listed means a failure before the
+  commit. If the catalog cannot be read either, the version folder is left in place and the message says so.
+- A leftover that cleanup could not remove is named in the message and listed by `sqlbranch status`.
+
+### Recovering from a killed replacement
+
+`sqlbranch status` (pool format 2) lists what a killed writer left, once no command works on the name; see
+[status kinds](cli-output.md#interrupted-version-work-pool-format-2):
+`build_folder` (a build folder after sealing), `unpublished_version` (the moved folder before the catalog rename),
+`pruned_version` and `catalog_temporary`. Nothing needs manual repair. The next replacement of the name removes
+`catalog.json.new` before it writes a catalog and, after it releases the catalog lock, deletes unlisted
+`versions/<name>@<stamp>` folders. A replacement never deletes the top-level files of a first version that an interrupted prune
+left; only `sqlbranch image prune` finishes those, and it also deletes any unlisted `versions/<name>@<stamp>` folder of a name it
+processes. `sqlbranch image rm` stays the fix for an unreadable catalog.
+
+### Waits
+
+`publishWait` (default `10m`) bounds each wait separately, from the moment the wait starts. A replacement waits:
+
+- before staging, for a running **prune** of the name (progress line on standard error, then `catalog_busy` naming the prune; no
+  build folder is made). A running **removal** gives `catalog_busy` at once, and another build or import of the name gives
+  `image_exists` at once.
+- before publication, for creates and resets of the name that already run. The replacement polls the catalog lock without queueing,
+  so a create or reset that starts meanwhile gets its lock at once and uses the version that is current when it starts. On expiry
+  the command exits 1 `catalog_busy`, publishes nothing and removes its staged files.
+
+A steady stream of overlapping creates can keep a publisher out of the lock until it gives up with `catalog_busy`. This is
+accepted: rerun the nightly job.
+
+### Developer handoff
+
+A developer takes the nightly archive with one command that works whether or not the name exists:
+
+```bash
+sqlbranch image import shop.sbimg --replace
+```
+
+Existing branches stay on their version. `sqlbranch branch reset dev1 --latest` moves a branch to the new version and discards
+its local edits; a plain `branch reset dev1` keeps the branch's own version. Importing the same archive twice publishes two
+versions; there is no deduplication.
 
 ## The image catalog (pool format 2)
 
@@ -381,15 +524,34 @@ delete it. `image rm` never deletes or changes a branch file.
 When branches were created from the image, `image rm` exits 1 `image_in_use`
 and lists them. `--force` removes the image anyway. Branches keep working with
 their data in both clone modes, because the clone blocks are reference counted
-and a copy branch has its own files. They can no longer be reset, because the
-image they would be cloned from is gone, and `branch reset` says why.
+and a copy branch has its own files. On a format-1 pool they can no longer be
+reset, because the image they would be cloned from is gone, and `branch reset`
+says why. On a format-2 pool a plain `branch reset` still refuses for the same
+reason; a branch is resettable only with `sqlbranch branch reset <name> --latest`,
+and only once the name has a current version again (for example after a new
+`image build` or `image import` of that name). Otherwise remove the branch and
+create it again.
 
-On a format-2 pool the catalog goes with the folder, and the JSON result lists
-the version IDs it held in `image.versions` (an empty list on a format-1 pool
-and for an image with no catalog).
+On a format-2 pool `image rm <name>` removes every version of the name with the
+one rename above, and the JSON result lists their IDs in `image.versions`, newest
+first (an empty list on a format-1 pool and for an image with no catalog). A
+branch on any version, including an older one, blocks the removal without
+`--force`.
 
-`image rm` takes the same lock as a build of that name, so the two cannot run
-at once. If one is running, the other exits 1.
+On a format-2 pool `image rm` and a build, import or prune of the same name
+cannot overlap. If one is running, `image rm` exits 1 `catalog_busy` at once,
+saying whether a build, an import, a prune or another removal of the name is
+running, and every version stays listed. On a format-1 pool the 0.2.2 message
+stays: the image lock is busy because a build or a removal runs.
+
+`image rm` waits for a running `branch create` or `branch reset` of the name for
+at most `publishWait` (default `10m`), with a progress line on standard error every
+30 seconds. It polls without queueing, so creates that start meanwhile are not
+blocked. Once the lock is free it checks the branches and unlists the name in one
+step, so a branch created during the wait counts and a protected removal then
+exits 1 `image_in_use`. If the wait runs out it exits 1 `catalog_busy`, names the
+image and leaves every version listed and intact. It does not wait for a running
+`image export`; that export fails as it did before.
 
 ## Exporting an image
 
@@ -448,8 +610,19 @@ production data.
 
 The image's files are read from the engine container with `tar` (through
 `docker exec`), and pass through the client once, hashed and compressed, without
-a second copy of the image on the client. An export takes no lock and changes
-nothing in the pool.
+a second copy of the image on the client. An export changes nothing in the
+pool.
+
+On a finished format-2 pool, export selects the current version under a
+shared catalog lock. While it still holds that lock, it takes a shared export
+lock for the selected version and keeps it through the last byte. Prune skips
+a version with an export in progress. A concurrent publication can proceed
+once export has selected its version. If the catalog is held exclusively,
+export tries every 250 ms for up to 30 seconds, then exits 1 with
+`catalog_busy` naming the image. Format-1 export and export during an
+unfinished upgrade stream without either lock. An older client's unadopted
+image has no version ID, so export reads its top-level files without adopting
+it.
 
 1. The name, `--to` and the destination are checked (exit 2, below). The image
    must exist (`image_not_found`).
@@ -597,7 +770,7 @@ sqlbranch image export shop --to s3://s3.amazonaws.com/images/ --s3-region eu-we
 ## Importing an image
 
 ```
-sqlbranch image import <file|url> [--as <name>] [--s3-region <region>]
+sqlbranch image import <file|url> [--as <name>] [--s3-region <region>] [--replace]
 ```
 
 `image import` adds the image inside an archive written by `image export` to the
@@ -643,7 +816,7 @@ import and a build or another import of one name cannot both succeed, and the
 lock of its own build folder, so `status` sees a running import as a running
 build.
 
-1. `check-name`: an existing image is never replaced. A name that is taken exits
+1. `check-name`: without `--replace`, a name that is taken exits
    1 `image_exists` and names `--as`.
 2. `check-version`: the manifest's engine version is compared with the engine's.
    SQL Server cannot attach files from a newer version, so a newer *major*
@@ -828,3 +1001,197 @@ cross-authority redirect, and Ctrl+C during a slow GET. Verify that the
 redirect target receives no credentials and that failed builds leave no
 publication marker or scratch. On Windows, inspect the scratch DACL and
 its inheritance on the staged file before release.
+
+## Nightly image refresh
+
+### Producer setup and job
+
+Use a dedicated build pool with a running engine and one scheduled writer per
+image name. Before the first run, upgrade an existing format-1 pool once with
+`sqlbranch pool upgrade --yes`. Run the upgrade outside the job. If two
+replacements for `shop` overlap, the second exits 1 with `image_exists`.
+`image build --replace` also works on the first night, when the image name does
+not exist yet.
+
+Put a trusted `mask.sql` beside `nightly-refresh.sh` in the job directory.
+Replace the example URLs with your backup and archive locations. Supply
+`SQLBRANCH_AZURE_SAS_TOKEN` in the job's environment with access to both
+locations. For a local scheduler, the script can load assignments from
+`storage.env` in the job directory. Give that file mode `600` on Unix or an
+ACL granting access only to the task account on Windows. Keep the file out of
+version control. Use URLs without SAS query strings and keep secrets out of
+arguments and logs. For S3 URLs, inject `SQLBRANCH_S3_ACCESS_KEY_ID` and
+`SQLBRANCH_S3_SECRET_ACCESS_KEY` using the same environment approach and adapt
+the credential check in the script. See [backup URL credentials](#building-from-a-backup-url)
+and [archive storage permissions](#cloud-storage-for-archives).
+
+Save this script as `nightly-refresh.sh`. All four schedulers run it with
+the job directory as the working directory.
+
+```bash
+#!/bin/sh
+set -eu
+if [ "${SQLBRANCH_AZURE_SAS_TOKEN:+set}" != set ]; then
+    set -a
+    . ./storage.env
+    set +a
+fi
+
+sqlbranch image build shop --replace --from-bak https://acme.blob.core.windows.net/backups/shop.bak --post-script mask.sql
+sqlbranch image export shop --to https://acme.blob.core.windows.net/images/shop.sbimg --force
+```
+
+If restore, masking or publication fails, the job exits before export.
+Export selects the version current when it starts. With one writer for
+`shop`, that is the version this job just published. If export fails, the
+previous archive stays available. The real Azure Blob and S3 release gates
+remain open until this workflow runs against real storage. [Release roadmap](roadmap.md#releases).
+
+### Schedule the job
+
+The examples run daily at 02:00. Set the working directory and executable
+paths for the scheduler account, including access to its SqlBranch engine.
+
+#### macOS launchd (scheduler verified)
+
+The user LaunchAgent spike verified the working directory, tool discovery and
+exit status. The default `PATH` was `/usr/bin:/bin`, so the job exited 127 when
+it could not find `sqlbranch`. Set `PATH` explicitly to include the directories
+for `sqlbranch`, `dotnet` and the container runtime. Secrets set in
+`EnvironmentVariables` appear in clear text in the plist and in
+`launchctl print`. This example uses `storage.env` for the secret.
+[Scheduler spike results](research/2026-11-19-image-refresh-facts.md#spike-14-schedulers).
+
+Save as `~/Library/LaunchAgents/com.sqlbranch.nightly-refresh.plist`, with
+the absolute paths adjusted for your account.
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.sqlbranch.nightly-refresh</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/sh</string>
+        <string>/Users/build/sqlbranch-nightly/nightly-refresh.sh</string>
+    </array>
+    <key>WorkingDirectory</key><string>/Users/build/sqlbranch-nightly</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/Users/build/.dotnet/tools:/usr/local/share/dotnet:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin</string>
+    </dict>
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key><integer>2</integer>
+        <key>Minute</key><integer>0</integer>
+    </dict>
+    <key>StandardOutPath</key><string>/Users/build/sqlbranch-nightly/refresh.out</string>
+    <key>StandardErrorPath</key><string>/Users/build/sqlbranch-nightly/refresh.err</string>
+</dict>
+</plist>
+```
+
+```sh
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.sqlbranch.nightly-refresh.plist"
+```
+
+#### Cron (macOS and Linux, not verified)
+
+On macOS, crontab installation stalled at a likely privacy prompt. Linux cron
+was also **not verified**. Add this to the build user's crontab with
+`crontab -e`. Adjust `/home/build` to the account's home directory (for
+example, `/Users/build` on macOS) and include the actual `dotnet` and container
+runtime directories in `PATH`. The job loads the secret from `storage.env`
+and appends output to `refresh.log`.
+
+```cron
+PATH=/home/build/.dotnet/tools:/usr/local/share/dotnet:/usr/local/bin:/usr/bin:/bin
+0 2 * * * cd /home/build/sqlbranch-nightly && /bin/sh ./nightly-refresh.sh >>refresh.log 2>&1
+```
+
+#### Scheduled CI (GitHub Actions, not verified)
+
+Save as `.github/workflows/nightly-refresh.yml`. The schedule is in UTC.
+Use a dedicated self-hosted Linux runner labelled `sqlbranch-builder`, with
+the script and `mask.sql` in the indicated directory and `sqlbranch`, `dotnet`
+and the container runtime on the runner's `PATH`. Set the repository secret
+`SQLBRANCH_AZURE_SAS_TOKEN` so the step receives it as an environment variable.
+
+```yaml
+name: Nightly image refresh
+on:
+  schedule:
+    - cron: '0 2 * * *'
+jobs:
+  refresh:
+    runs-on: [self-hosted, linux, sqlbranch-builder]
+    steps:
+      - name: Refresh shop
+        working-directory: /home/build/sqlbranch-nightly
+        env:
+          SQLBRANCH_AZURE_SAS_TOKEN: ${{ secrets.SQLBRANCH_AZURE_SAS_TOKEN }}
+        run: /bin/sh ./nightly-refresh.sh
+```
+
+#### Windows Task Scheduler (not verified)
+
+Create a daily task for 02:00 under the build account. The action below uses
+Git for Windows Bash to run the same script. Put `nightly-refresh.sh`,
+`mask.sql` and the ACL-protected `storage.env` in `C:\sqlbranch-nightly`, with
+LF line endings in the shell script and environment file. Ensure the task
+account's `PATH` includes the directories for `sqlbranch.exe`, `dotnet.exe`
+and the container runtime.
+
+| Action field | Value |
+|---|---|
+| Program/script | `C:\Program Files\Git\bin\bash.exe` |
+| Add arguments | `./nightly-refresh.sh` |
+| Start in | `C:\sqlbranch-nightly` |
+
+### Use the refreshed archive
+
+On the developer machine, use a format-2 pool and place the published archive
+in your working directory as `shop.sbimg`. Use `--replace` for the first import
+and every refresh, whether or not the name already exists. Then list the
+retained versions to see which is current.
+
+```bash
+sqlbranch image import shop.sbimg --replace
+sqlbranch image list --versions
+```
+
+New branches use the current version. Existing branches keep their data and
+stay pinned to their own version. A plain `sqlbranch branch reset dev1`
+discards edits and resets to that pinned version. To opt in to the new
+baseline, run the following when you're ready to discard local edits in `dev1`.
+
+```bash
+sqlbranch branch reset dev1 --latest
+```
+
+Choose retention separately on each pool. For example, this keeps the two
+newest versions per image name. Prune also keeps every pinned version, even
+if it falls outside that count.
+
+```bash
+sqlbranch image prune --keep 2
+```
+
+### Branch use during a refresh
+
+Attached branches keep reading and committing during restore, masking and
+publication. The build can run while branches are created or reset; how
+publication waits for them is described under [Waits](#waits).
+A copy-mode create or reset holds the shared catalog lock for the whole copy.
+If that copy takes longer than `publishWait` and still holds the lock when the
+publication wait expires, the nightly build exits 1 with `catalog_busy` and
+skips export. [Wait settings](configuration.md#settings).
+
+On one Mac running SQL Server under x86-64 emulation on a thin pool, commit
+p95 rose from 2.3 ms to 20.7 ms during restore (15.7–23.4 ms across six runs),
+read p95 rose from 0.6 ms to 1.4 ms, and throughput fell from 240 to 177 commits
+per second. During masking, commit p95 was 2.4 ms. The workload lost zero
+acknowledged commits. These measurements are specific to that test setup.
+[Workload spike results](research/2026-11-19-image-refresh-facts.md#spike-12-workload-lock-fairness-and-prune-hold-thin-pool).

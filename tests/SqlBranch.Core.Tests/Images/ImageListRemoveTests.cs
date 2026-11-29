@@ -1,3 +1,4 @@
+using System.Formats.Tar;
 using System.Text;
 using System.Text.Json;
 using SqlBranch.Core.Engine;
@@ -27,6 +28,9 @@ public sealed class ImageListRemoveTests
 
     /// <summary>The <c>catalog.json</c> text of image folders on a format-2 pool, by name.</summary>
     private readonly Dictionary<string, string> _catalogs = [];
+
+    /// <summary>Manifests of nested versions: image name, version folder, manifest text.</summary>
+    private readonly Dictionary<(string Name, string Dir), string> _nested = [];
 
     private string? _credentialsLine;
     private bool _hasIds;
@@ -65,9 +69,19 @@ public sealed class ImageListRemoveTests
             }
 
             _scripts.Add(script);
-            if (script == ImageCatalog.ListingScript)
+            if (script is ImageCatalog.ListingScript or ImageCatalog.ListingWithBranchBatchScript)
             {
-                return FakeContainerRuntime.Ok(Listing());
+                return FakeContainerRuntime.Ok(Listing(batchBranches: script == ImageCatalog.ListingWithBranchBatchScript));
+            }
+
+            if (script.Contains("SQLBRANCH_CATALOGFILE=", StringComparison.Ordinal))
+            {
+                const string prefix = "/pool/images/";
+                var from = script.IndexOf(prefix, StringComparison.Ordinal) + prefix.Length;
+                var name = script[from..script.IndexOf('/', from)];
+                var catalog = _catalogs.GetValueOrDefault(name);
+                return FakeContainerRuntime.Ok("SQLBRANCH_CATALOGFILE=" +
+                    (catalog is null ? "none" : Convert.ToBase64String(Encoding.UTF8.GetBytes(catalog))));
             }
 
             if (script.Contains("mv -T", StringComparison.Ordinal))
@@ -126,7 +140,7 @@ public sealed class ImageListRemoveTests
         }
     }
 
-    private string Listing()
+    private string Listing(bool batchBranches = false)
     {
         var lines = new List<string>();
         if (_hasIds)
@@ -143,15 +157,36 @@ public sealed class ImageListRemoveTests
             lines.Add($"SQLBRANCH_CATALOG|{name}|{Convert.ToBase64String(Encoding.UTF8.GetBytes(json))}");
         }
 
+        foreach (var ((name, dir), json) in _nested)
+        {
+            lines.Add($"SQLBRANCH_VMANIFEST|{name}|{dir}|{Convert.ToBase64String(Encoding.UTF8.GetBytes(json))}");
+        }
+
         foreach (var (name, manifest) in _images.OrderBy(i => i.Key, StringComparer.Ordinal))
         {
             var json = _rawManifests.GetValueOrDefault(name) ?? manifest.ToJson();
             lines.Add($"SQLBRANCH_IMAGE|{name}|{Convert.ToBase64String(Encoding.UTF8.GetBytes(json))}");
         }
 
-        foreach (var (name, json) in _branches)
+        if (batchBranches)
         {
-            lines.Add($"SQLBRANCH_BRANCHJSON|{name}|{Convert.ToBase64String(Encoding.UTF8.GetBytes(json))}");
+            using var batch = new MemoryStream();
+            using (var writer = new TarWriter(batch, TarEntryFormat.Gnu, leaveOpen: true))
+            {
+                foreach (var (name, json) in _branches)
+                {
+                    using var record = new MemoryStream(Encoding.UTF8.GetBytes(json));
+                    writer.WriteEntry(new GnuTarEntry(TarEntryType.RegularFile, $"./{name}/branch.json") { DataStream = record });
+                }
+            }
+            lines.Add("SQLBRANCH_BRANCHTAR|" + Convert.ToBase64String(batch.ToArray()));
+        }
+        else
+        {
+            foreach (var (name, json) in _branches)
+            {
+                lines.Add($"SQLBRANCH_BRANCHJSON|{name}|{Convert.ToBase64String(Encoding.UTF8.GetBytes(json))}");
+            }
         }
 
         return string.Join('\n', lines);
@@ -179,6 +214,19 @@ public sealed class ImageListRemoveTests
         AddImage(name, source);
         _catalogs[name] = Format2Pool.Catalog(name, Format2Pool.VersionId(name, stamp));
     }
+
+    /// <summary>An image with two versions: the older in the top folder, the newer, current one under <c>versions/</c>.</summary>
+    private void AddTwoVersions(string name, string source)
+    {
+        var older = Format2Pool.VersionId(name, "20261201T020000000Z");
+        var newer = Format2Pool.VersionId(name, "20261202T020000000Z");
+        AddImage(name, source);
+        _nested[(name, $"versions/{newer}")] = _images[name].ToJson();
+        _catalogs[name] = new ImageCatalogFile(name, newer, [new ImageVersionRef(older, "."), new ImageVersionRef(newer, $"versions/{newer}")]).ToJson();
+    }
+
+    private void AddBranch(string name, string image, string? version) =>
+        _branches[name] = $"{{\"image\":\"{image}\",\"imageVersion\":\"{version}\",\"cloneMode\":\"thin\",\"created\":\"2026-12-01T11:00:00Z\"}}";
 
     private void AddBranch(string name, string image) =>
         _branches[name] = $"{{\"image\":\"{image}\",\"cloneMode\":\"thin\",\"created\":\"2026-11-16T11:00:00Z\"}}";
@@ -403,6 +451,8 @@ public sealed class ImageListRemoveTests
         Assert.Contains("pr-143", message, StringComparison.Ordinal);
         Assert.DoesNotContain("unrelated", message, StringComparison.Ordinal);
         Assert.Contains("--force", message, StringComparison.Ordinal);
+        Assert.Contains("no longer be reset", message, StringComparison.Ordinal);
+        Assert.DoesNotContain("--latest", message, StringComparison.Ordinal);
         Assert.True(_images.ContainsKey("shop"));
         Assert.False(Ran("mv -T"));
     }
@@ -426,6 +476,12 @@ public sealed class ImageListRemoveTests
         // The branch's database is untouched too.
         Assert.DoesNotContain(_world.Connector.Statements, s => s.Contains("DROP", StringComparison.OrdinalIgnoreCase) || s.Contains("pr-142", StringComparison.Ordinal));
         Assert.Contains("No images", text.Out, StringComparison.Ordinal);
+
+        AddImage("shop", "Shop");
+        var forced = _world.Run("image", "rm", "shop", "--force");
+        Assert.Equal(0, forced.Exit);
+        Assert.Contains("no longer be reset", forced.Out, StringComparison.Ordinal);
+        Assert.DoesNotContain("--latest", forced.Out, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -546,6 +602,161 @@ public sealed class ImageListRemoveTests
     }
 
     [Fact]
+    public void An_unused_image_with_two_versions_reports_every_id_newest_first()
+    {
+        UseFormat2();
+        AddTwoVersions("shop", "Shop");
+
+        var rm = Json("image", "rm", "shop");
+        var list = Json("image", "list");
+
+        Assert.Equal(0, rm.Exit);
+        Assert.Equal(["shop@20261202T020000000Z", "shop@20261201T020000000Z"],
+            rm.Json.GetProperty("image").GetProperty("versions").EnumerateArray().Select(v => v.GetString()!).ToArray());
+        Assert.Empty(list.Json.GetProperty("images").EnumerateArray());
+    }
+
+    [Fact]
+    public void A_branch_on_an_older_version_blocks_removal_and_keeps_both_versions_listed()
+    {
+        UseFormat2();
+        AddTwoVersions("shop", "Shop");
+        AddBranch("dev1", "shop", "shop@20261201T020000000Z");
+
+        var rm = Json("image", "rm", "shop");
+        var versions = Json("image", "list", "--versions");
+
+        Assert.Equal(1, rm.Exit);
+        Assert.Equal("image_in_use", Code(rm.Json));
+        Assert.Contains("dev1", Message(rm.Json), StringComparison.Ordinal);
+        Assert.Contains("--force", Message(rm.Json), StringComparison.Ordinal);
+        Assert.Equal(2, versions.Json.GetProperty("versions").GetArrayLength());
+        Assert.False(Ran("mv -T"));
+    }
+
+    [Fact]
+    public void A_forced_removal_says_the_branches_can_only_be_reset_with_latest_on_format_2()
+    {
+        UseFormat2();
+        AddVersion("crm", "Crm");
+        AddBranch("dev1", "crm");
+
+        var refused = Json("image", "rm", "crm");
+        var forced = _world.Run("image", "rm", "crm", "--force");
+
+        Assert.Contains("--latest", Message(refused.Json), StringComparison.Ordinal);
+        Assert.Equal(0, forced.Exit);
+        Assert.Contains("--latest", forced.Out, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("Build", "a build of 'shop' is running")]
+    [InlineData("Import", "an import of 'shop' is running")]
+    [InlineData("Prune", "a prune of 'shop' is running")]
+    [InlineData("Removal", "a removal of 'shop' is running")]
+    public void Removal_during_another_writer_is_catalog_busy_at_once_naming_the_holder(string holder, string text)
+    {
+        UseFormat2();
+        AddTwoVersions("shop", "Shop");
+        var clock = new AdvancingClock();
+        _world.Clock = clock;
+        _world.Connector.HeldLocks.Add(EngineLocks.Image("shop"));
+        _world.Connector.HeldSharedLocks.Add(ImageWriterLocks.Marker("shop", Enum.Parse<ImageWriterKind>(holder)));
+
+        var rm = Json("image", "rm", "shop", "--force");
+        var versions = Json("image", "list", "--versions");
+
+        Assert.Equal(1, rm.Exit);
+        Assert.Equal("catalog_busy", Code(rm.Json));
+        Assert.Contains(text, Message(rm.Json), StringComparison.Ordinal);
+        Assert.Empty(clock.Delays);
+        Assert.False(Ran("mv -T"));
+        Assert.Equal(2, versions.Json.GetProperty("versions").GetArrayLength());
+    }
+
+    [Fact]
+    public void A_removal_marks_its_reservation_and_waits_for_running_resets_until_publish_wait_then_leaves_every_version()
+    {
+        UseFormat2();
+        AddTwoVersions("shop", "Shop");
+        AddBranch("dev1", "shop", "shop@20261202T020000000Z");
+        var clock = new AdvancingClock();
+        _world.Clock = clock;
+        var catalog = CatalogLocks.Catalog("shop");
+        var marker = ImageWriterLocks.Marker("shop", ImageWriterKind.Removal);
+        var connector = _world.Connector;
+        connector.HeldSharedLocks.Add(catalog);
+        var markerRequest = -1;
+        connector.OnTakeLock = name =>
+        {
+            if (name == marker)
+            {
+                markerRequest = connector.Parameters.Count - 1;
+            }
+        };
+
+        var rm = Json("image", "rm", "shop", "--force");
+        var versions = Json("image", "list", "--versions");
+
+        Assert.Equal(1, rm.Exit);
+        Assert.Equal("catalog_busy", Code(rm.Json));
+        Assert.Contains("'shop'", Message(rm.Json), StringComparison.Ordinal);
+        Assert.InRange(clock.Elapsed, TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(10) + TimeSpan.FromSeconds(1));
+        var firstCatalogRequest = connector.Parameters.FindIndex(p => Equals(p.GetValueOrDefault("resource"), catalog));
+        Assert.True(markerRequest >= 0 && firstCatalogRequest > markerRequest,
+            "Expected the removal marker lock before the first catalog lock request.");
+        Assert.Contains("Waiting for operations on image 'shop'", rm.Err, StringComparison.Ordinal);
+        Assert.False(Ran("mv -T"));
+        Assert.Equal(2, versions.Json.GetProperty("versions").GetArrayLength());
+    }
+
+    [Fact]
+    public void A_create_that_finishes_during_the_wait_of_a_protected_removal_counts_as_a_branch()
+    {
+        UseFormat2();
+        AddVersion("crm", "Crm");
+        var clock = new AdvancingClock();
+        _world.Clock = clock;
+        _world.Connector.HeldSharedLocks.Add(CatalogLocks.Catalog("crm"));
+        clock.OnDelay = () =>
+        {
+            if (clock.Elapsed >= TimeSpan.FromMinutes(1) && _world.Connector.HeldSharedLocks.Remove(CatalogLocks.Catalog("crm")))
+            {
+                AddBranch("tmp1", "crm", "crm@20261201T090000000Z");
+            }
+        };
+
+        var rm = Json("image", "rm", "crm");
+        var list = Json("image", "list");
+
+        Assert.Equal(1, rm.Exit);
+        Assert.Equal("image_in_use", Code(rm.Json));
+        Assert.Contains("tmp1", Message(rm.Json), StringComparison.Ordinal);
+        Assert.Contains("--force", Message(rm.Json), StringComparison.Ordinal);
+        Assert.False(Ran("mv -T"));
+        Assert.Single(list.Json.GetProperty("images").EnumerateArray());
+    }
+
+    [Fact]
+    public void Format_2_removal_checks_branch_references_in_one_batched_read()
+    {
+        UseFormat2();
+        AddVersion("crm", "Crm");
+        AddBranch("unrelated", "shop");
+        AddBranch("dev9", "crm");
+
+        var rm = Json("image", "rm", "crm");
+
+        Assert.Equal(1, rm.Exit);
+        Assert.Equal("image_in_use", Code(rm.Json));
+        Assert.Contains("dev9", Message(rm.Json), StringComparison.Ordinal);
+        Assert.DoesNotContain("unrelated", Message(rm.Json), StringComparison.Ordinal);
+        Assert.Single(_scripts, s => s == ImageCatalog.ListingWithBranchBatchScript);
+        Assert.DoesNotContain(ImageCatalog.ListingScript, _scripts);
+        Assert.False(Ran("mv -T"));
+    }
+
+    [Fact]
     public void Remove_on_a_format_1_pool_reports_no_versions()
     {
         AddImage("crm", "Crm");
@@ -622,7 +833,7 @@ public sealed class ImageListRemoveTests
         Assert.Equal(0, removed.Exit);
         Assert.Empty(removed.Json.GetProperty("image").GetProperty("versions").EnumerateArray());
         Assert.Empty(Json("image", "list").Json.GetProperty("images").EnumerateArray());
-        Assert.DoesNotContain(_scripts.Where(s => s != ImageCatalog.ListingScript), s => s.Contains("/pool/images/.ids", StringComparison.Ordinal));
+        Assert.DoesNotContain(_scripts.Where(s => s is not (ImageCatalog.ListingScript or ImageCatalog.ListingWithBranchBatchScript)), s => s.Contains("/pool/images/.ids", StringComparison.Ordinal));
     }
 
     [Theory]
