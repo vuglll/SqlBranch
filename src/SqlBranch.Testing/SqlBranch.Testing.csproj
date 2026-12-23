@@ -17,7 +17,7 @@
     <PackageReference Include="Azure.Storage.Blobs" Version="12.30.2" />
     <PackageReference Include="Microsoft.Bcl.Cryptography" Version="10.0.16" />
     <PackageReference Include="Microsoft.Data.SqlClient" Version="8.0.0" />
-    <PackageReference Include="YamlDotNet" Version="18.1.1" />
+    <PackageReference Include="YamlDotNet" Version="18.1.2" />
     <PackageReference Include="ZstdSharp.Port" Version="0.9.1" />
     <InternalsVisibleTo Include="SqlBranch.Testing.Tests" />
     <InternalsVisibleTo Include="SqlBranch.CliHarness" />
