@@ -34,7 +34,7 @@ public sealed class PackageTests
             Assert.NotNull(zip.GetEntry("lib/net10.0/SqlBranch.Core.xml"));
             using var nuspec = Assert.Single(zip.Entries, e => e.Name.EndsWith(".nuspec", StringComparison.Ordinal)).Open();
             var deps = XDocument.Load(nuspec).Descendants().Where(e => e.Name.LocalName == "dependency");
-            Assert.Equal(["AWSSDK.S3", "Azure.Storage.Blobs", "Microsoft.Data.SqlClient", "YamlDotNet", "ZstdSharp.Port"], deps.Select(e => (string?)e.Attribute("id")).Order(StringComparer.Ordinal));
+            Assert.Equal(["AWSSDK.S3", "Azure.Storage.Blobs", "Microsoft.Bcl.Cryptography", "Microsoft.Data.SqlClient", "YamlDotNet", "ZstdSharp.Port"], deps.Select(e => (string?)e.Attribute("id")).Order(StringComparer.Ordinal));
         }
         finally { output.Delete(recursive: true); }
     }
