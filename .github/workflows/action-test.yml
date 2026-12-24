@@ -250,7 +250,7 @@ jobs:
             --jq '.jobs[] | select(.name == "Mask canaries" and .conclusion == "success") | .id' |
             sort -n | tail -n 1)
           test -n "$job_id"
-          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$job_id/logs" > "$RUNNER_TEMP/mask-canaries.log"
+          gh api --allow-escape-sequences "repos/$GITHUB_REPOSITORY/actions/jobs/$job_id/logs" > "$RUNNER_TEMP/mask-canaries.log"
           awk '
             /(^|[[:space:]])MARK:/ {
               count++
