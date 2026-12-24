@@ -278,7 +278,7 @@ After the action succeeds, `sqlbranch` SHALL be on `PATH` for the later steps of
 - **THEN** the second step fails with exit code 1 and `image_exists`, and the first connection string still works
 
 ### Requirement: Only GitHub-hosted x64 Linux machines
-The action MUST fail with exit code 3 before it installs anything, naming what it found and what it needs, unless the runner reports itself as GitHub-hosted, Linux and x64, no sign of a container job is found, and Docker answers on a local socket. The check is best effort: it relies on what the runner and Docker report.
+The action MUST fail with exit code 3 before it installs anything, naming what it found and what it needs, unless the runner reports itself as GitHub-hosted, Linux and x64, no sign of a container job is found, `jq` is available, and Docker answers on a local socket. The check is best effort: it relies on what the runner and Docker report.
 
 #### Scenario: Windows runner
 - **WHEN** the action runs on `windows-latest`
@@ -287,6 +287,10 @@ The action MUST fail with exit code 3 before it installs anything, naming what i
 #### Scenario: Arm runner
 - **WHEN** the action runs on `ubuntu-24.04-arm`
 - **THEN** the step fails with exit code 3 and names ARM64
+
+#### Scenario: jq is missing
+- **WHEN** the action runs on a machine without `jq`
+- **THEN** the step fails with exit code 3 and names `jq`, before anything is installed
 
 #### Scenario: Self-hosted runner
 - **WHEN** the action runs on a self-hosted Linux x64 runner

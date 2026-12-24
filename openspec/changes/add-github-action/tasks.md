@@ -28,7 +28,7 @@ orchestrator pushes and records the run's URL in
 
 ## 4. Live test workflow
 
-- [ ] 4.1 Add `.github/workflows/action-test.yml` with `contents: read`, on pull requests that touch the action, weekly and by hand (the last two work only once the file is on `dev`): on `ubuntu-latest` and `ubuntu-24.04`, pack the tool as `0.0.0-ci` in a separate job, check out into `sqlbranch-src`, call `uses: ./sqlbranch-src` with a scripts folder of 3 rows at the workspace root, the default pool and `require-thin: true`, print `df -h /`, and count the rows by passing the connection string's parts to `sqlcmd` inside the `sqlbranch-engine` container; verify that `actionlint` reports nothing
+- [x] 4.1 Add `.github/workflows/action-test.yml` with `contents: read`, on pull requests that touch the action, weekly and by hand (the last two work only once the file is on `dev`): on `ubuntu-latest` and `ubuntu-24.04`, pack the tool as `0.0.0-ci` in a separate job, check out into `sqlbranch-src`, call `uses: ./sqlbranch-src` with a scripts folder of 3 rows at the workspace root, the default pool and `require-thin: true`, print `df -h /`, and count the rows by passing the connection string's parts to `sqlcmd` from a second container of the engine's image over the published port; verify that `actionlint` reports nothing
 - [ ] 4.2 **(live)** Run 4.1 with no `actions/setup-dotnet` in the job that calls the action; verify that both labels pass with `clone-mode` `thin`, and record free disk, the runner image version and the step's duration
 - [ ] 4.3 **(live)** Add cases for an exported archive, a backup, two calls in one job, `SQLBRANCH_PORT` set by `env:` on the calling step, a workspace `global.json` for SDK 8 and `pool-size: 10GB`; verify that each passes and that the port reached the tool
 - [ ] 4.4 **(live)** Add a job that masks two made-up canary values the way `run.sh` does (one shaped like a connection string, one holding `%`) and prints each after `MARK:`, and a second job with `actions: read` that downloads the first job's log; verify that both lines read `MARK:***`. The real password and connection string are never printed; their order and streams are covered by 3.1
@@ -37,7 +37,7 @@ orchestrator pushes and records the run's URL in
 
 ## 5. Release
 
-- [ ] 5.1 Add the version check to `release.yml`, before the build, comparing the default in `action.yml` with the tag ("Action and tool are released together"); verify by running the step's script locally with a matching and a different version, expecting exit 0 and 1 with both versions named; add the release window and the failed-release steps of design D5 to the workflow's header comment
+- [x] 5.1 Add the version check to `release.yml`, before the build, comparing the default in `action.yml` with the tag ("Action and tool are released together"); verify by running the step's script locally with a matching and a different version, expecting exit 0 and 1 with both versions named; add the release window and the failed-release steps of design D5 to the workflow's header comment
 - [x] 5.2 Add a short "Use it in GitHub Actions" section to `README.md` that says the action needs v0.3.0, a `CHANGELOG.md` entry under 0.3.0, and the release steps "set the default version in `action.yml`" and "announce after the GitHub release exists" in the header comment of `release.yml`; verify that the README example uses only declared inputs through the test of 2.4
 
 ## 6. Integration checks

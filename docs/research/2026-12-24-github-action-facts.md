@@ -178,8 +178,8 @@ temporary `RUNNER_TEMP`, `GITHUB_OUTPUT` and `GITHUB_PATH`,
 | `SQLBRANCH_SA_PASSWORD` of `Aa1;"'%x-long` | Exit 0, only inside `::add-mask::` lines; the string holds `Password="Aa1;""'%x-long"` |
 
 The rows from the backup to the duplicate name were run before the review fixes
-of groups 2 and 3, which did not change how a source is passed or a failure
-reported. The rows for the pin, the install, `from-scripts` and the passwords
+of groups 2 and 3, which did not change how a source is passed or the exit
+and error codes. The rows for the pin, the install, `from-scripts` and the passwords
 were run again after those fixes.
 
 **Self-hosted steps (task 3.3).** The `run:` blocks of "Self-hosted runners" in

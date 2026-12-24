@@ -53,7 +53,7 @@ taken, two jobs would share port 14330, a killed job would leave a branch, and
 an automatic `teardown --force` could delete another job's databases. Fork pull
 requests on such a machine are a risk GitHub itself warns about. So the action
 checks `RUNNER_ENVIRONMENT`, `RUNNER_OS`, `RUNNER_ARCH`, `/.dockerenv`, the Docker
-endpoint and `docker version`, in that order, and exits 3. The endpoint is what
+endpoint and `docker version`, and that `jq` is present, and exits 3. The endpoint is what
 `docker context inspect` prints for the current context, which also reflects
 `DOCKER_HOST`; only `unix://` passes, because state on a remote daemon would
 outlive the job.
