@@ -89,8 +89,8 @@ throws `InvalidOperationException`, after the package writes `Could not prune ex
 The engine credentials file in <pool> is not valid.
 ```
 
-`<pool>` is the pool directory or `Docker volume <name>`. With the engine stopped the package reports the stopped
-engine, by the 0.2.2 source, as before the upgrade.
+`<pool>` is the pool directory or `Docker volume <name>`. With the engine stopped, create throws
+`SqlBranchUnavailableException` for the stopped engine, as before the upgrade (checked with 0.2.2).
 
 **Tests that skip when the 0.2.x availability check returns false are skipped silently after the upgrade.** The check
 logs nothing and the tests do not fail, so a green run can mean nothing ran. Look for skipped counts in CI, and update the
