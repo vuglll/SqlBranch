@@ -39,6 +39,7 @@ public sealed class FakePrograms : IDisposable
         """;
 
     private const string Dotnet = """
+        printf '%s\t%s\n' "$1" "$PWD" >>"$FAKE_FOLDERS"
         case $1 in
           --version)
             [ -n "${FAKE_SDK-10.0.405}" ] || { echo "No .NET SDKs were found." >&2; exit 145; }
@@ -126,6 +127,7 @@ public sealed class ActionRun : IDisposable
         {
             ["PATH"] = fakes.All,
             ["FAKE_LOG"] = _log,
+            ["FAKE_FOLDERS"] = Path.Combine(_root, "folders.log"),
             ["GITHUB_ACTION_PATH"] = ActionFolder,
             ["GITHUB_WORKSPACE"] = Workspace,
             ["GITHUB_OUTPUT"] = _outputs,
@@ -156,6 +158,10 @@ public sealed class ActionRun : IDisposable
 
     /// <summary>A path outside the workspace for a command that must never run.</summary>
     public string Canary => Path.Combine(_root, "pwned");
+
+    /// <summary>The first argument and the working folder of each <c>dotnet</c> call.</summary>
+    public IReadOnlyList<(string Command, string Folder)> DotnetFolders() =>
+        [.. File.ReadAllLines(Environment["FAKE_FOLDERS"]).Select(line => line.Split('\t')).Select(parts => (parts[0], parts[1]))];
 
     public bool Exists(string name) => File.Exists(Path.Combine(Workspace, name));
 

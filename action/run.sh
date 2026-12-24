@@ -19,13 +19,16 @@ fail() {
   exit "$1"
 }
 
-# A value for a message. A URL loses its query, which can hold a secret.
+# A source for a message, without what can hold a secret: a query and user:password@.
 shown() {
-  local value=$1
+  local value=${1%%\?*}
+  local scheme=
   if [[ $value == *://* ]]; then
-    value=${value%%\?*}
+    scheme=${value%%://*}://
+    value=${value#*://}
   fi
-  printf '%s' "$value"
+  # Through the last '@', since a password may hold one or a '/'.
+  printf '%s' "$scheme${value##*@}"
 }
 
 check_event() {
@@ -198,7 +201,10 @@ check_dotnet() {
   local advice="Add a step with actions/setup-dotnet and dotnet-version 10.0.x before this action."
   local sdk runtimes major line found=false
 
-  if ! sdk=$(cd "${RUNNER_TEMP:?}" && dotnet --version 2>/dev/null); then
+  if [[ -z ${RUNNER_TEMP:-} || ! -d $RUNNER_TEMP || ! -w $RUNNER_TEMP || ! -x $RUNNER_TEMP ]]; then
+    fail 3 "RUNNER_TEMP is not set to a folder the action can write to. It needs a GitHub-hosted x64 Linux runner such as ubuntu-latest."
+  fi
+  if ! sdk=$(cd "$RUNNER_TEMP" && dotnet --version 2>/dev/null); then
     fail 3 "No .NET SDK was found. $advice"
   fi
   major=${sdk%%.*}

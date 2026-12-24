@@ -31,6 +31,18 @@ public sealed class ActionScriptTests(FakePrograms fakes) : IClassFixture<FakePr
         AssertRefused(result, 2, "pull_request_target");
     }
 
+    [ScriptFact]
+    public async Task The_event_is_checked_before_the_inputs()
+    {
+        _run.Environment["GITHUB_EVENT_NAME"] = "pull_request_target";
+        _run.Environment["INPUT_BRANCH_NAME"] = "feature/orders";
+
+        var result = await _run.RunAsync();
+
+        AssertRefused(result, 2, "pull_request_target");
+        Assert.DoesNotContain("branch-name", result.Output, StringComparison.Ordinal);
+    }
+
     // Exactly one image source
 
     [ScriptFact]
@@ -90,16 +102,21 @@ public sealed class ActionScriptTests(FakePrograms fakes) : IClassFixture<FakePr
         Assert.Equal(0, (await _run.RunAsync()).ExitCode);
     }
 
-    [ScriptFact]
-    public async Task A_refused_url_is_named_without_its_query()
+    [ScriptTheory]
+    [InlineData("http://example.com/shop.bak?sig=SECRET", "'http://example.com/shop.bak'")]
+    [InlineData("acme.blob.core.windows.net/shop.bak?sig=SECRET", "'acme.blob.core.windows.net/shop.bak'")]
+    [InlineData("http://user:SECRET@host/shop.bak", "'http://host/shop.bak'")]
+    [InlineData("user:SE@CRET/x@host/shop.bak?a=SECRET", "'host/shop.bak'")]
+    public async Task A_refused_source_is_named_without_its_secrets(string source, string named)
     {
         _run.Environment.Remove("INPUT_FROM_SCRIPTS");
-        _run.Environment["INPUT_FROM_BAK"] = "http://example.com/shop.bak?sig=made-up-signature";
+        _run.Environment["INPUT_FROM_BAK"] = source;
 
         var result = await _run.RunAsync();
 
-        AssertRefused(result, 2, "'from-bak'", "http://example.com/shop.bak");
-        Assert.DoesNotContain("made-up-signature", result.Output, StringComparison.Ordinal);
+        AssertRefused(result, 2, "'from-bak'", named);
+        Assert.DoesNotContain("SECRET", result.Output, StringComparison.Ordinal);
+        Assert.DoesNotContain("CRET", result.Output, StringComparison.Ordinal);
     }
 
     // Inputs are checked before any action
@@ -324,6 +341,51 @@ public sealed class ActionScriptTests(FakePrograms fakes) : IClassFixture<FakePr
         _run.Environment["FAKE_RUNTIMES"] = runtimes;
 
         AssertRunnerRefused(await _run.RunAsync(), "actions/setup-dotnet", "10.0.x");
+    }
+
+    [ScriptFact]
+    public async Task Dotnet_is_asked_from_the_runner_temp_folder()
+    {
+        Assert.Equal(0, (await _run.RunAsync()).ExitCode);
+
+        var folders = _run.DotnetFolders();
+        Assert.Contains(folders, call => call.Command == "--version");
+        Assert.All(folders, call => Assert.Equal(_run.Environment["RUNNER_TEMP"], call.Folder));
+    }
+
+    [ScriptTheory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("/nowhere/at/all")]
+    public async Task An_unusable_runner_temp_folder_is_named(string? folder)
+    {
+        if (folder is null)
+        {
+            _run.Environment.Remove("RUNNER_TEMP");
+        }
+        else
+        {
+            _run.Environment["RUNNER_TEMP"] = folder;
+        }
+
+        var result = await _run.RunAsync();
+
+        AssertRunnerRefused(result, "RUNNER_TEMP");
+        Assert.DoesNotContain("SDK", result.Output, StringComparison.Ordinal);
+    }
+
+    [ScriptFact]
+    public async Task Annotation_text_is_escaped()
+    {
+        _run.Environment["FAKE_ENDPOINT"] = "tcp://a%b\r\n::warning::c";
+
+        var result = await _run.RunAsync();
+
+        Assert.Equal(3, result.ExitCode);
+        Assert.Equal(
+            "::error::Docker must be local, and the current Docker endpoint is 'tcp://a%25b%0D%0A::warning::c'. " +
+            "It needs a GitHub-hosted x64 Linux runner such as ubuntu-latest.\n",
+            result.Output);
     }
 
     // Order of the checks
