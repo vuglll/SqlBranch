@@ -3,6 +3,8 @@
 # variable and is only ever used as quoted data. It must work with Bash 3.2 (macOS,
 # where its tests also run) and with the Bash on GitHub's Ubuntu runners.
 set -euo pipefail
+# No tracing, whatever the environment asks for: it would print secrets.
+set +x
 
 # Text of an annotation, with the characters the runner reads as command data escaped.
 escape() {
@@ -225,9 +227,185 @@ check_dotnet() {
   fi
 }
 
-# The order is fixed and the first problem ends the step: event, inputs, runner, .NET.
+# Tool text with the values of every secret the action was given replaced by ***. The
+# quoted pattern keeps '*', '?' and '[' in a secret literal.
+redact() {
+  local text=$1 secret
+  local token=${SQLBRANCH_AZURE_SAS_TOKEN:-}
+  for secret in "${SQLBRANCH_SA_PASSWORD:-}" "$token" "${token#\?}" \
+    "${SQLBRANCH_S3_ACCESS_KEY_ID:-}" "${SQLBRANCH_S3_SECRET_ACCESS_KEY:-}"; do
+    if [[ -n $secret ]]; then
+      text=${text//"$secret"/***}
+    fi
+  done
+  printf '%s' "$text"
+}
+
+# Text from a program, which may quote a SQL script: the runner must not take a command from it.
+print_tool_text() {
+  local end="sqlbranch-$RANDOM$RANDOM$RANDOM"
+  printf '::stop-commands::%s\n' "$end"
+  printf '%s\n' "$(redact "$1")"
+  printf '::%s::\n' "$end"
+}
+
+# The tool's warning lines, from the standard error of the last call.
+show_warnings() {
+  local line text=
+  while IFS= read -r line || [[ -n $line ]]; do
+    if [[ $line == warning:* ]]; then
+      text+=$line$'\n'
+    fi
+  done <"$errors_file"
+  if [[ -n $text ]]; then
+    print_tool_text "${text%$'\n'}"
+  fi
+}
+
+# json <jq filter> [jq options]: reads the last result. Nothing is printed if it is not JSON.
+json() {
+  local filter=$1
+  shift
+  printf '%s' "$result" | jq -r "$@" "$filter" 2>/dev/null
+}
+
+# A failed tool call: the stage, the tool's code and message, and the tool's exit code.
+report_failure() {
+  local stage=$1 status=$2 code message hint=
+  code=$(json '.error.code // empty') || code=
+  message=$(json '.error.message // empty') || message=
+  if [[ -z $code ]]; then
+    fail "$status" "The '$stage' step failed with exit code $status and no readable result."
+  fi
+  if [[ $code == host_disk_full || $code == pool_full ]]; then
+    hint=" Set the input 'pool-size' to a size that fits."
+  fi
+  fail "$status" "$(redact "The '$stage' step failed: $code: $message")$hint"
+}
+
+# run_tool <stage> <arguments>: one sqlbranch call. Its result is left in 'result'.
+run_tool() {
+  local stage=$1 status=0 started=$SECONDS
+  shift
+  result=$("$sqlbranch" "$@" --format json 2>"$errors_file") || status=$?
+  show_warnings
+  if ((status != 0)); then
+    report_failure "$stage" "$status"
+  fi
+  printf '%s: done in %ss\n' "$stage" "$((SECONDS - started))"
+}
+
+# Into its own folder per version, so that a second call in a job finds it.
+install_tool() {
+  local version=$INPUT_VERSION folder=$RUNNER_TEMP/sqlbranch/$INPUT_VERSION
+  local output actual started=$SECONDS
+
+  sqlbranch=$folder/sqlbranch
+  if [[ ! -x $sqlbranch ]]; then
+    if ! output=$(cd "$RUNNER_TEMP" && dotnet tool install SqlBranch --version "$version" \
+      --tool-path "$folder" --configfile "${GITHUB_ACTION_PATH:?}/action/nuget.config" 2>&1); then
+      print_tool_text "$output"
+      fail 1 "SqlBranch $version could not be installed from nuget.org. It may not be published yet; the lines above say what dotnet reported."
+    fi
+    printf 'install: done in %ss\n' "$((SECONDS - started))"
+  fi
+
+  export PATH="$folder:$PATH"
+  printf '%s\n' "$folder" >>"${GITHUB_PATH:?}"
+
+  actual=$("$sqlbranch" --version 2>"$errors_file") || fail 1 "'sqlbranch --version' failed after the install of $version."
+  if [[ $actual != "$version" ]]; then
+    fail 1 "$(redact "The installed tool reports version '$actual', not $version.")"
+  fi
+}
+
+# The pool and the engine. The settings the action was given go in the environment,
+# where they win over the repository's .sqlbranch.yml.
+init_engine() {
+  local edition notice mode
+  if [[ -n ${INPUT_POOL_SIZE:-} ]]; then
+    export SQLBRANCH_POOL_SIZE=$INPUT_POOL_SIZE
+  fi
+  if [[ $INPUT_REQUIRE_THIN == true ]]; then
+    export SQLBRANCH_REQUIRE_THIN=true
+  fi
+
+  run_tool init init
+
+  edition=$(json '.engine.edition // empty') || edition=
+  notice=$(json '.notice // empty') || notice=
+  print_tool_text "SqlBranch engine edition: $edition"$'\n'"$notice"
+
+  mode=$(json '.pool.cloneMode // empty') || mode=
+  if [[ $INPUT_REQUIRE_THIN == true && $mode != thin ]]; then
+    fail 3 "The input 'require-thin' is true and the pool's clone mode is not thin. The warning above gives the reason."
+  fi
+}
+
+create_image() {
+  local source
+  if [[ -n ${INPUT_FROM_SCRIPTS:-} ]]; then
+    run_tool "image build" image build "$INPUT_IMAGE_NAME" "--from-scripts=$INPUT_FROM_SCRIPTS"
+  elif [[ -n ${INPUT_FROM_BAK:-} ]]; then
+    run_tool "image build" image build "$INPUT_IMAGE_NAME" "--from-bak=$INPUT_FROM_BAK"
+  else
+    # An argument of its own, so a relative path gets './': it is never read as an option.
+    source=$INPUT_FROM_ARCHIVE
+    if ! is_url "$source" && [[ $source != /* ]]; then
+      source=./$source
+    fi
+    run_tool "image import" image import "$source" --as "$INPUT_IMAGE_NAME"
+  fi
+}
+
+# The branch, which must be online, and its connection string.
+create_branch() {
+  local state line status=0 code
+
+  run_tool "branch create" branch create "$branch_name" --from "$INPUT_IMAGE_NAME"
+  clone_mode=$(json '.branch.cloneMode // empty') || clone_mode=
+  if [[ $clone_mode != thin && $clone_mode != copy ]]; then
+    fail 1 "The 'branch create' step reported no clone mode."
+  fi
+
+  run_tool "branch list" branch list
+  # $name is jq's variable, not the shell's.
+  # shellcheck disable=SC2016
+  state=$(json '.branches[] | select(.name == $name) | .state' --arg name "$branch_name") || state=
+  if [[ $state != online ]]; then
+    fail 1 "$(redact "Branch '$branch_name' is ${state:-not listed}, not online.")"
+  fi
+
+  # This result holds the password. Neither stream of this call is ever printed.
+  result=$("$sqlbranch" branch conn "$branch_name" --format json 2>"$errors_file") || status=$?
+  if ((status != 0)); then
+    code=$(json '.error.code // empty') || code=
+    if [[ ! $code =~ ^[a-z_]+$ ]]; then
+      code="no readable result"
+    fi
+    fail "$status" "The 'branch conn' step failed with exit code $status: $code."
+  fi
+  while IFS= read -r line || [[ -n $line ]]; do
+    if [[ $line == warning:* ]]; then
+      fail 1 "Reading the connection string of branch '$branch_name' gave a warning, so it may not work. 'sqlbranch branch list' shows its state."
+    fi
+  done <"$errors_file"
+  connection=$(json '.connectionString | strings') || connection=
+  if [[ -z $connection ]]; then
+    fail 1 "The 'branch conn' step gave no connection string."
+  fi
+}
+
+# Only values the script made or checked, in one write.
+write_outputs() {
+  printf 'connection-string=%s\nclone-mode=%s\nbranch-name=%s\n' \
+    "$connection" "$clone_mode" "$branch_name" >>"${GITHUB_OUTPUT:?}"
+}
+
+# The order is fixed and the first problem ends the step: event, inputs, runner, .NET,
+# then the install and the run.
 main() {
-  local branch_name
+  local branch_name sqlbranch errors_file result clone_mode connection
 
   check_event
   # Relative paths start at the workspace.
@@ -238,8 +416,16 @@ main() {
   check_runner
   check_dotnet
 
-  # Only values the script made or checked, in one write.
-  printf 'branch-name=%s\n' "$branch_name" >>"${GITHUB_OUTPUT:?}"
+  errors_file=$RUNNER_TEMP/sqlbranch-stderr-$$
+  trap 'rm -f "$RUNNER_TEMP/sqlbranch-stderr-$$"' EXIT
+  install_tool
+  init_engine
+  create_image
+  create_branch
+  if [[ $clone_mode == copy ]]; then
+    printf '::warning::The clone mode is copy: every branch is a full copy of the image.\n'
+  fi
+  write_outputs
 }
 
 main

@@ -46,7 +46,37 @@ public sealed class FakePrograms : IDisposable
             echo "${FAKE_SDK-10.0.405}" ;;
           --list-runtimes)
             printf '%s\n' "${FAKE_RUNTIMES-Microsoft.NETCore.App 10.0.1 [/usr/share/dotnet/shared/Microsoft.NETCore.App]}" ;;
+          tool)
+            [ -z "$FAKE_INSTALL_ERROR" ] || { echo "$FAKE_INSTALL_ERROR" >&2; exit 1; }
+            while [ "$1" != --tool-path ]; do shift; done
+            mkdir -p "$2" && ln -s "$FAKE_SQLBRANCH" "$2/sqlbranch" ;;
         esac
+        """;
+
+    // Answers like the real tool. A test replaces the exit code, standard output or standard
+    // error of one command with FAKE_EXIT_<key>, FAKE_OUT_<key> and FAKE_ERR_<key>.
+    private const string SqlBranch = """
+        if [ "$1" = --version ]; then echo "${FAKE_VERSION-0.2.2}"; exit 0; fi
+        printf '%s\t%s\t%s\t%s\n' "$1" "$PWD" "${SQLBRANCH_POOL_SIZE-unset}" "${SQLBRANCH_REQUIRE_THIN-unset}" >>"$FAKE_SETTINGS"
+        case "$1 $2" in
+          "init "*) key=init
+            out='{"ok":true,"engine":{"edition":"Developer Edition (64-bit)"},"pool":{"cloneMode":"'${FAKE_MODE-thin}'"},"notice":"Edition: Developer Edition (64-bit). This engine is for development and test use only. Never use it for production."}' ;;
+          "image "*) key=image; out='{"ok":true}' ;;
+          "branch create") key=create
+            echo "$3" >"$FAKE_BRANCH"
+            out='{"ok":true,"branch":{"cloneMode":"'${FAKE_MODE-thin}'"}}' ;;
+          "branch list") key=list
+            read -r name <"$FAKE_BRANCH"
+            out='{"ok":true,"branches":[{"name":"other","state":"offline"},{"name":"'$name'","state":"'${FAKE_STATE-online}'"}]}' ;;
+          "branch conn") key=conn
+            out='{"ok":true,"connectionString":"Data Source=127.0.0.1,14330;Initial Catalog='$3';User ID=sa;Password='${FAKE_PASSWORD-AbCdEfGhIjKlMnOpQrStUvWxYz012345}';Encrypt=True"}' ;;
+        esac
+        eval "code=\${FAKE_EXIT_$key-0}"
+        eval "out=\${FAKE_OUT_$key-\$out}"
+        eval "err=\${FAKE_ERR_$key-}"
+        printf '%s\n' "$out"
+        [ -z "$err" ] || printf '%s\n' "$err" >&2
+        exit "$code"
         """;
 
     // Like the real one, context inspect prints DOCKER_HOST when it is set.
@@ -61,13 +91,17 @@ public sealed class FakePrograms : IDisposable
         esac
         """;
 
+    private static readonly string[] ToolFolders = ["/usr/bin", "/bin", "/opt/homebrew/bin", "/usr/local/bin"];
+
+    private static readonly string[] OtherTools = ["jq", "rm", "mkdir", "ln"];
+
     private readonly string _root = Directory.CreateTempSubdirectory("sqlbranch-fakes-").FullName;
 
     public FakePrograms()
     {
-        All = Folder("all", ("dotnet", Dotnet), ("docker", Docker), ("sqlbranch", ""));
-        WithoutDotnet = Folder("no-dotnet", ("docker", Docker), ("sqlbranch", ""));
-        WithoutDocker = Folder("no-docker", ("dotnet", Dotnet), ("sqlbranch", ""));
+        All = Folder("all", ("dotnet", Dotnet), ("docker", Docker), ("sqlbranch", SqlBranch));
+        WithoutDotnet = Folder("no-dotnet", ("docker", Docker));
+        WithoutDocker = Folder("no-docker", ("dotnet", Dotnet));
     }
 
     public string All { get; }
@@ -88,6 +122,11 @@ public sealed class FakePrograms : IDisposable
 
         // action.yml's run line starts "bash", which is found through PATH.
         File.CreateSymbolicLink(Path.Combine(folder, "bash"), "/bin/bash");
+        // The programs the script and the fakes use besides the three faked ones.
+        foreach (var tool in OtherTools)
+        {
+            File.CreateSymbolicLink(Path.Combine(folder, tool), Find(tool));
+        }
         foreach (var program in programs)
         {
             var path = Path.Combine(folder, program.Name);
@@ -97,6 +136,12 @@ public sealed class FakePrograms : IDisposable
 
         return folder;
     }
+
+    private static string Find(string tool) =>
+        ToolFolders
+            .Select(folder => Path.Combine(folder, tool))
+            .FirstOrDefault(File.Exists)
+        ?? throw new InvalidOperationException($"'{tool}' is needed to test action/run.sh.");
 }
 
 public sealed record ScriptResult(int ExitCode, string Output, IReadOnlyList<string[]> Calls, string Outputs);
@@ -107,6 +152,8 @@ public sealed record ScriptResult(int ExitCode, string Output, IReadOnlyList<str
 /// </summary>
 public sealed class ActionRun : IDisposable
 {
+    private static readonly string[] ActionFiles = ["run.sh", "nuget.config"];
+
     private readonly string _root = Directory.CreateTempSubdirectory("sqlbranch-action-").FullName;
     private readonly string _log;
     private readonly string _outputs;
@@ -116,7 +163,10 @@ public sealed class ActionRun : IDisposable
         Workspace = Directory.CreateDirectory(Path.Combine(_root, "workspace")).FullName;
         ActionFolder = Path.Combine(_root, "action-repo");
         Directory.CreateDirectory(Path.Combine(ActionFolder, "action"));
-        File.Copy(Path.Combine(RepositoryRoot, "action", "run.sh"), Path.Combine(ActionFolder, "action", "run.sh"));
+        foreach (var file in ActionFiles)
+        {
+            File.Copy(Path.Combine(RepositoryRoot, "action", file), Path.Combine(ActionFolder, "action", file));
+        }
         var runnerTemp = Directory.CreateDirectory(Path.Combine(_root, "temp")).FullName;
         _log = Path.Combine(_root, "calls.log");
         _outputs = Path.Combine(_root, "outputs");
@@ -131,6 +181,11 @@ public sealed class ActionRun : IDisposable
             ["GITHUB_ACTION_PATH"] = ActionFolder,
             ["GITHUB_WORKSPACE"] = Workspace,
             ["GITHUB_OUTPUT"] = _outputs,
+            ["GITHUB_PATH"] = Path.Combine(_root, "path"),
+            ["GITHUB_STEP_SUMMARY"] = Path.Combine(_root, "summary"),
+            ["FAKE_SQLBRANCH"] = Path.Combine(fakes.All, "sqlbranch"),
+            ["FAKE_SETTINGS"] = Path.Combine(_root, "settings.log"),
+            ["FAKE_BRANCH"] = Path.Combine(_root, "branch"),
             ["GITHUB_EVENT_NAME"] = "pull_request",
             ["GITHUB_RUN_ID"] = "44961724822",
             ["EVENT_PR_NUMBER"] = "142",
@@ -162,6 +217,14 @@ public sealed class ActionRun : IDisposable
     /// <summary>The first argument and the working folder of each <c>dotnet</c> call.</summary>
     public IReadOnlyList<(string Command, string Folder)> DotnetFolders() =>
         [.. File.ReadAllLines(Environment["FAKE_FOLDERS"]).Select(line => line.Split('\t')).Select(parts => (parts[0], parts[1]))];
+
+    public string ToolFolder(string version = "0.2.2") => Path.Combine(Environment["RUNNER_TEMP"], "sqlbranch", version);
+
+    public string Read(string variable) => File.Exists(Environment[variable]) ? File.ReadAllText(Environment[variable]) : "";
+
+    /// <summary>Each tool call's first argument, working folder, pool size and require-thin variables.</summary>
+    public IReadOnlyList<string[]> ToolSettings() =>
+        [.. File.ReadAllLines(Environment["FAKE_SETTINGS"]).Select(line => line.Split('\t'))];
 
     public bool Exists(string name) => File.Exists(Path.Combine(Workspace, name));
 

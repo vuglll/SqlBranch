@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using YamlDotNet.Serialization;
 
 namespace SqlBranch.Core.Tests.GitHubAction;
 
@@ -83,6 +84,48 @@ public sealed partial class ActionFileTests
 
         Assert.Equal(ActionFile.Entries(section), rows);
     }
+
+    [Theory]
+    [InlineData("docs/github-action.md")]
+    [InlineData("README.md")]
+    public void Workflow_examples_parse_and_use_only_declared_inputs(string file)
+    {
+        var doc = File.ReadAllText(Path.Combine(ActionRun.RepositoryRoot, file)).ReplaceLineEndings("\n");
+        var declared = ActionFile.Entries("inputs").Select(input => input.Name).ToHashSet(StringComparer.Ordinal);
+        var deserializer = new DeserializerBuilder().Build();
+        var calls = 0;
+
+        foreach (var block in YamlBlock().Matches(doc).Select(match => match.Groups[1].Value))
+        {
+            foreach (var step in Steps(deserializer.Deserialize<object>(block)))
+            {
+                if (step.TryGetValue("uses", out var uses) && uses.ToString()!.StartsWith("vuglll/SqlBranch@", StringComparison.Ordinal))
+                {
+                    calls++;
+                    var inputs = Assert.IsAssignableFrom<IDictionary<object, object>>(step["with"]);
+                    Assert.All(inputs.Keys, key => Assert.Contains((string)key, declared));
+                }
+            }
+        }
+
+        // The README gets its example with the release.
+        Assert.True(calls > 0 || file == "README.md", $"{file} shows no call of the action.");
+    }
+
+    // A step is any mapping with 'uses', in a whole workflow or in a list of steps.
+    private static IEnumerable<IDictionary<object, object>> Steps(object? node)
+    {
+        if (node is IDictionary<object, object> map)
+        {
+            var steps = map.Keys.Any(key => (string)key == "uses") ? [map] : Array.Empty<IDictionary<object, object>>();
+            return steps.Concat(map.Values.SelectMany(Steps));
+        }
+
+        return node is IList<object> list ? list.SelectMany(Steps) : [];
+    }
+
+    [GeneratedRegex("^```ya?ml\n(.*?)^```$", RegexOptions.Multiline | RegexOptions.Singleline)]
+    private static partial Regex YamlBlock();
 
     [GeneratedRegex(@"^        [A-Z_]+: \$\{\{ (\S+) \}\}$")]
     private static partial Regex Mapping();
