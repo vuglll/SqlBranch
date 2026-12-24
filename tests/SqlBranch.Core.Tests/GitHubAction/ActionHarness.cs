@@ -34,6 +34,7 @@ public sealed class FakePrograms : IDisposable
     // Every fake appends one line: its name and arguments, separated by the unit separator.
     private const string Record = """
         #!/bin/sh
+        set +eux # an exported SHELLOPTS of a test must not reach the fake
         { printf '%s' "${0##*/}"; for a in "$@"; do printf '\037%s' "$a"; done; echo; } >>"$FAKE_LOG"
 
         """;
@@ -144,7 +145,8 @@ public sealed class FakePrograms : IDisposable
         ?? throw new InvalidOperationException($"'{tool}' is needed to test action/run.sh.");
 }
 
-public sealed record ScriptResult(int ExitCode, string Output, IReadOnlyList<string[]> Calls, string Outputs);
+/// <summary><c>Output</c> is standard output followed by standard error, which is also in <c>Errors</c>.</summary>
+public sealed record ScriptResult(int ExitCode, string Output, IReadOnlyList<string[]> Calls, string Outputs, string Errors);
 
 /// <summary>
 /// One run of the script: its own workspace, action folder and runner temp folder, and the
@@ -265,7 +267,7 @@ public sealed class ActionRun : IDisposable
             ? File.ReadAllLines(_log).Select(line => line.Split('\u001f')).ToArray()
             : [];
         var outputs = File.Exists(_outputs) ? File.ReadAllText(_outputs) : "";
-        return new ScriptResult(process.ExitCode, await output + await error, calls, outputs);
+        return new ScriptResult(process.ExitCode, await output + await error, calls, outputs, await error);
     }
 
     public void Dispose() => Directory.Delete(_root, recursive: true);

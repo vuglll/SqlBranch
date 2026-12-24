@@ -21,6 +21,11 @@ fail() {
   exit "$1"
 }
 
+# Hides a value in the job's log from here on. Never inside a stop-commands block.
+mask() {
+  printf '::add-mask::%s\n' "$(escape "$1")"
+}
+
 # A source for a message, without what can hold a secret: a query and user:password@.
 shown() {
   local value=${1%%\?*}
@@ -165,6 +170,9 @@ check_inputs() {
   # Never print the value. A line break would let it add lines to later commands.
   if [[ ${SQLBRANCH_SA_PASSWORD:-} == *$'\n'* || ${SQLBRANCH_SA_PASSWORD:-} == *$'\r'* ]]; then
     fail 2 "SQLBRANCH_SA_PASSWORD holds a line break."
+  fi
+  if [[ -n ${SQLBRANCH_SA_PASSWORD:-} ]]; then
+    mask "$SQLBRANCH_SA_PASSWORD"
   fi
 }
 
@@ -394,6 +402,26 @@ create_branch() {
   if [[ -z $connection ]]; then
     fail 1 "The 'branch conn' step gave no connection string."
   fi
+  # Asked of jq, because $(...) above would drop a trailing line break.
+  if [[ $(json '.connectionString | test("[\r\n]")') != false ]]; then
+    fail 1 "The connection string holds a line break."
+  fi
+}
+
+# Masks the string and the password in it. A given password is masked from the variable,
+# since the string may quote it; a generated one is 32 letters and digits.
+mask_connection() {
+  local LC_ALL=C
+  local password=${SQLBRANCH_SA_PASSWORD:-}
+  local generated='(^|;)Password=([A-Za-z0-9]{32})(;|$)'
+  if [[ -z $password ]]; then
+    if [[ ! $connection =~ $generated ]]; then
+      fail 1 "The password in the connection string cannot be found, so it cannot be masked. Set SQLBRANCH_SA_PASSWORD for the whole job if an earlier step set it."
+    fi
+    password=${BASH_REMATCH[2]}
+  fi
+  mask "$connection"
+  mask "$password"
 }
 
 # Only values the script made or checked, in one write.
@@ -422,6 +450,7 @@ main() {
   init_engine
   create_image
   create_branch
+  mask_connection
   if [[ $clone_mode == copy ]]; then
     printf '::warning::The clone mode is copy: every branch is a full copy of the image.\n'
   fi

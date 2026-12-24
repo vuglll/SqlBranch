@@ -214,4 +214,5 @@ warnings are printed in the log. Its other output is not.
 | The tool could not be installed | 1 | Check the version. A new release takes a while to appear on nuget.org |
 | The installed tool reports another version | 1 | Report it as a bug |
 | The branch is not online, or reading its connection string gave a warning | 1 | Run `sqlbranch branch list` in a step with `if: always()` |
-| No clone mode or no connection string from the tool | 1 | Report it as a bug |
+| No clone mode or no connection string from the tool, or one with a line break | 1 | Report it as a bug |
+| The password in the connection string cannot be found, so it cannot be masked | 1 | Set `SQLBRANCH_SA_PASSWORD` for the whole job, not for one step |

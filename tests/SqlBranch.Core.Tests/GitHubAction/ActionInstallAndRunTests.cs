@@ -360,7 +360,9 @@ public sealed class ActionInstallAndRunTests(FakePrograms fakes) : IClassFixture
 
         AssertFailed(result, 1, "Request with *** was refused.");
         Assert.Contains("warning: sent ***", result.Output, StringComparison.Ordinal);
-        Assert.DoesNotContain(RunnerLines(result.Output), line => line.Contains(echoed, StringComparison.Ordinal));
+        Assert.DoesNotContain(
+            RunnerLines(result.Output),
+            line => !line.StartsWith("::add-mask::", StringComparison.Ordinal) && line.Contains(echoed, StringComparison.Ordinal));
     }
 
     [ScriptFact]
