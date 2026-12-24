@@ -1,0 +1,65 @@
+name: SqlBranch
+description: Give a job its own writable SQL Server database, built from SQL scripts, a backup or an exported image. For development and test use only.
+
+inputs:
+  from-scripts:
+    description: Folder of SQL files to build the image from, relative to the workspace. Give exactly one of from-scripts, from-bak and from-archive.
+    required: false
+    default: ''
+  from-bak:
+    description: Full database backup to build the image from, a file or an https:// or s3:// URL.
+    required: false
+    default: ''
+  from-archive:
+    description: Exported image to import, a file or an https:// or s3:// URL.
+    required: false
+    default: ''
+  image-name:
+    description: Name of the image.
+    required: false
+    default: ci
+  branch-name:
+    description: Name of the branch. Without it, pr-<number> for a pull request and run-<run id> otherwise.
+    required: false
+    default: ''
+  require-thin:
+    description: Set to true to fail when the pool cannot make thin clones.
+    required: false
+    default: 'false'
+  pool-size:
+    description: Size of the managed pool, for example 10GB. Without it the tool's own setting applies.
+    required: false
+    default: ''
+  version:
+    description: Exact version of the sqlbranch tool to install.
+    required: false
+    default: '0.2.2'
+
+outputs:
+  connection-string:
+    description: Connection string of the branch. It is masked in the job log.
+    value: ${{ steps.sqlbranch.outputs.connection-string }}
+  clone-mode:
+    description: thin or copy.
+    value: ${{ steps.sqlbranch.outputs.clone-mode }}
+  branch-name:
+    description: Name of the branch.
+    value: ${{ steps.sqlbranch.outputs.branch-name }}
+
+runs:
+  using: composite
+  steps:
+    - name: SqlBranch
+      id: sqlbranch
+      shell: bash
+      env:
+        INPUT_FROM_SCRIPTS: ${{ inputs.from-scripts }}
+        INPUT_FROM_BAK: ${{ inputs.from-bak }}
+        INPUT_FROM_ARCHIVE: ${{ inputs.from-archive }}
+        INPUT_IMAGE_NAME: ${{ inputs.image-name }}
+        INPUT_BRANCH_NAME: ${{ inputs.branch-name }}
+        INPUT_REQUIRE_THIN: ${{ inputs.require-thin }}
+        INPUT_POOL_SIZE: ${{ inputs.pool-size }}
+        INPUT_VERSION: ${{ inputs.version }}
+        EVENT_PR_NUMBER: ${{ github.event.pull_request.number }}
+      run: bash "$GITHUB_ACTION_PATH/action/run.sh"

@@ -1,0 +1,375 @@
+name: Action test
+
+on:
+  pull_request:
+    paths:
+      - action.yml
+      - 'action/**'
+      - .github/workflows/action-test.yml
+      - 'src/**'
+      - Directory.Build.props
+      - global.json
+  schedule:
+    - cron: '27 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      - name: Pack the tool from this ref
+        run: dotnet pack src/SqlBranch.Cli --configuration Release -p:Version=0.0.0-ci --output packages
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sqlbranch-ci
+          path: packages/*.nupkg
+          if-no-files-found: error
+
+  live:
+    name: Live action (${{ matrix.os }}, ${{ matrix.scenario }})
+    needs: pack
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            scenario: defaults
+            expected_port: '14330'
+          - os: ubuntu-24.04
+            scenario: defaults
+            expected_port: '14330'
+          - os: ubuntu-latest
+            scenario: custom
+            port: '15000'
+            expected_port: '15000'
+            pool_size: 10GB
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: sqlbranch-src
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: sqlbranch-ci
+          path: ${{ runner.temp }}/sqlbranch-packages
+
+      - name: Prepare the consumer workspace
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+        run: |
+          df -h /
+          printf 'Runner image: %s (%s)\n' "$ImageOS" "$ImageVersion"
+          mkdir db
+          cat > db/001_seed.sql <<'SQL'
+          CREATE TABLE dbo.Item (Id int NOT NULL PRIMARY KEY);
+          INSERT INTO dbo.Item (Id) VALUES (1), (2), (3);
+          SQL
+
+          # The added feed is used only for the 0.0.0-ci package in this checkout.
+          dotnet nuget add source "$RUNNER_TEMP/sqlbranch-packages" --name sqlbranch-ci \
+            --configfile sqlbranch-src/action/nuget.config
+          if [[ "$SCENARIO" == custom ]]; then
+            printf '%s\n' '{"sdk":{"version":"8.0.100","rollForward":"disable"}}' > global.json
+          fi
+
+          cat > "$RUNNER_TEMP/branch-sql.sh" <<'BASH'
+          set -euo pipefail
+          expected_port=$1
+          expected_database=$2
+          query=$3
+          server='' database='' user='' password=''
+          IFS=';' read -r -a fields <<< "$CONNECTION_STRING"
+          for field in "${fields[@]}"; do
+            key=${field%%=*}
+            value=${field#*=}
+            case "${key,,}" in
+              'data source') server=$value ;;
+              'initial catalog') database=$value ;;
+              'user id') user=$value ;;
+              password) password=$value ;;
+            esac
+          done
+          if [[ "$server" != "127.0.0.1,$expected_port" || "$database" != "$expected_database" ||
+                "$user" != sa || ! "$password" =~ ^[[:alnum:]]{32}$ ]]; then
+            echo "Unexpected branch connection parameters." >&2
+            exit 1
+          fi
+
+          engine_image=$(docker inspect --format '{{.Image}}' sqlbranch-engine)
+          SQLCMDPASSWORD="$password" docker run --rm --network host --env SQLCMDPASSWORD \
+            --entrypoint /opt/mssql-tools18/bin/sqlcmd "$engine_image" \
+            -S "$server" -d "$database" -U "$user" -C -b -l 15 -h -1 -W -Q "$query"
+          BASH
+
+      - name: Build a branch from scripts
+        id: scripts
+        uses: ./sqlbranch-src
+        # The default cases leave the port and pool size empty so the CLI picks both.
+        env:
+          SQLBRANCH_PORT: ${{ matrix.port }}
+        with:
+          from-scripts: db
+          require-thin: 'true'
+          pool-size: ${{ matrix.pool_size }}
+          version: 0.0.0-ci
+
+      - name: Verify the scripts branch through the published endpoint
+        env:
+          CONNECTION_STRING: ${{ steps.scripts.outputs.connection-string }}
+          CLONE_MODE: ${{ steps.scripts.outputs.clone-mode }}
+          BRANCH_NAME: ${{ steps.scripts.outputs.branch-name }}
+          EXPECTED_PORT: ${{ matrix.expected_port }}
+        run: |
+          pr_number=$(jq -r '.pull_request.number // empty' "$GITHUB_EVENT_PATH")
+          expected_branch="run-$GITHUB_RUN_ID"
+          if [[ -n "$pr_number" ]]; then
+            expected_branch="pr-$pr_number"
+          fi
+          test "$BRANCH_NAME" = "$expected_branch"
+          test "$CLONE_MODE" = thin
+          rows=$(bash "$RUNNER_TEMP/branch-sql.sh" "$EXPECTED_PORT" "$expected_branch" \
+            'SET NOCOUNT ON; SELECT COUNT(*) FROM dbo.Item;')
+          test "$rows" = 3
+
+      - name: Export the image and back up the scripts branch
+        if: matrix.scenario == 'custom'
+        env:
+          CONNECTION_STRING: ${{ steps.scripts.outputs.connection-string }}
+          BRANCH_NAME: ${{ steps.scripts.outputs.branch-name }}
+          EXPECTED_PORT: ${{ matrix.expected_port }}
+        run: |
+          sqlbranch status --format json |
+            jq -e '.pool.totalBytes | . >= 9000000000 and . <= 11000000000'
+          sqlbranch image export ci --to shop.sbimg
+          bash "$RUNNER_TEMP/branch-sql.sh" "$EXPECTED_PORT" "$BRANCH_NAME" \
+            "DECLARE @database sysname = DB_NAME(); BACKUP DATABASE @database TO DISK = N'/tmp/sqlbranch-action-ci.bak' WITH COPY_ONLY, INIT;"
+          docker cp sqlbranch-engine:/tmp/sqlbranch-action-ci.bak shop.bak
+
+      - name: Build a branch from the archive
+        if: matrix.scenario == 'custom'
+        id: archive
+        uses: ./sqlbranch-src
+        env:
+          SQLBRANCH_PORT: ${{ matrix.port }}
+        with:
+          from-archive: shop.sbimg
+          image-name: archive
+          branch-name: archive-branch
+          require-thin: 'true'
+          pool-size: ${{ matrix.pool_size }}
+          version: 0.0.0-ci
+
+      - name: Build a branch from the backup
+        if: matrix.scenario == 'custom'
+        id: backup
+        uses: ./sqlbranch-src
+        env:
+          SQLBRANCH_PORT: ${{ matrix.port }}
+        with:
+          from-bak: shop.bak
+          image-name: backup
+          branch-name: backup-branch
+          require-thin: 'true'
+          pool-size: ${{ matrix.pool_size }}
+          version: 0.0.0-ci
+
+      - name: Verify the archive and backup branches through the published endpoint
+        if: matrix.scenario == 'custom'
+        env:
+          ARCHIVE_CONNECTION: ${{ steps.archive.outputs.connection-string }}
+          BACKUP_CONNECTION: ${{ steps.backup.outputs.connection-string }}
+          ARCHIVE_MODE: ${{ steps.archive.outputs.clone-mode }}
+          BACKUP_MODE: ${{ steps.backup.outputs.clone-mode }}
+          ARCHIVE_BRANCH: ${{ steps.archive.outputs.branch-name }}
+          BACKUP_BRANCH: ${{ steps.backup.outputs.branch-name }}
+          EXPECTED_PORT: ${{ matrix.expected_port }}
+        run: |
+          test "$ARCHIVE_MODE" = thin
+          test "$BACKUP_MODE" = thin
+          test "$ARCHIVE_BRANCH" = archive-branch
+          test "$BACKUP_BRANCH" = backup-branch
+          sqlbranch image list --format json | jq -e 'any(.images[]; .name == "archive")'
+          archive_rows=$(CONNECTION_STRING="$ARCHIVE_CONNECTION" \
+            bash "$RUNNER_TEMP/branch-sql.sh" "$EXPECTED_PORT" archive-branch \
+            'SET NOCOUNT ON; SELECT COUNT(*) FROM dbo.Item;')
+          backup_rows=$(CONNECTION_STRING="$BACKUP_CONNECTION" \
+            bash "$RUNNER_TEMP/branch-sql.sh" "$EXPECTED_PORT" backup-branch \
+            'SET NOCOUNT ON; SELECT COUNT(*) FROM dbo.Item;')
+          test "$archive_rows" = 3
+          test "$backup_rows" = 3
+
+  mask-canaries:
+    name: Mask canaries
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Register and print made-up values
+        run: |
+          connection='Server=canary.invalid,1234;Database=fake_canary;User ID=fake;Password=fake;'
+          percent='Fake%25Canary'
+          for canary in "$connection" "$percent"; do
+            escaped=${canary//%/%25}
+            escaped=${escaped//$'\r'/%0D}
+            escaped=${escaped//$'\n'/%0A}
+            printf '::add-mask::%s\n' "$escaped"
+            printf 'MARK:%s\n' "$canary"
+          done
+
+  verify-mask:
+    needs: mask-canaries
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    steps:
+      - name: Check the canary job log
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          job_id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all" \
+            --jq '.jobs[] | select(.name == "Mask canaries" and .conclusion == "success") | .id' |
+            sort -n | tail -n 1)
+          test -n "$job_id"
+          gh api --allow-escape-sequences "repos/$GITHUB_REPOSITORY/actions/jobs/$job_id/logs" > "$RUNNER_TEMP/mask-canaries.log"
+          awk '
+            /(^|[[:space:]])MARK:/ {
+              count++
+              if ($0 !~ /MARK:\*\*\*[[:space:]]*$/) failed = 1
+            }
+            END { exit (failed || count != 2) }
+          ' "$RUNNER_TEMP/mask-canaries.log"
+
+  refuse-runner:
+    name: Refuse ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, windows-latest, ubuntu-slim]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: sqlbranch-src
+          persist-credentials: false
+
+      - name: Make a local source available
+        run: mkdir db
+
+      - name: Call the action on an unsupported runner
+        id: unsupported
+        continue-on-error: true
+        uses: ./sqlbranch-src
+        with:
+          from-scripts: db
+
+      - name: Assert the action failed
+        env:
+          OUTCOME: ${{ steps.unsupported.outcome }}
+        run: test "$OUTCOME" = failure
+
+  refuse-container:
+    runs-on: ubuntu-latest
+    container: ubuntu:24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: sqlbranch-src
+          persist-credentials: false
+
+      - name: Make a local source available
+        run: mkdir db
+
+      - name: Call the action in a container job
+        id: unsupported
+        continue-on-error: true
+        uses: ./sqlbranch-src
+        with:
+          from-scripts: db
+
+      - name: Assert the action failed
+        env:
+          OUTCOME: ${{ steps.unsupported.outcome }}
+        run: test "$OUTCOME" = failure
+
+  check-default:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.nuget.outputs.version }}
+      published: ${{ steps.nuget.outputs.published }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: sqlbranch-src
+          persist-credentials: false
+
+      - name: Look up the default version on nuget.org
+        id: nuget
+        run: |
+          version=$(ruby -ryaml -e '
+            version = YAML.safe_load(File.read("sqlbranch-src/action.yml")).dig("inputs", "version", "default")
+            abort "Expected an exact default version in action.yml" unless
+              version.is_a?(String) && version.match?(/\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?\z/)
+            puts version
+          ')
+          index=$(curl --fail --silent --show-error --retry 3 --max-time 20 \
+            https://api.nuget.org/v3-flatcontainer/sqlbranch/index.json)
+          published=$(jq -r --arg version "$version" '.versions | index($version | ascii_downcase) != null' <<< "$index")
+          printf 'version=%s\npublished=%s\n' "$version" "$published" >> "$GITHUB_OUTPUT"
+          if [[ "$published" == false ]]; then
+            printf '::notice::Skipping the default-version test because SqlBranch %s is not published on nuget.org.\n' "$version"
+          fi
+
+  default-version:
+    needs: check-default
+    if: needs.check-default.outputs.published == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: sqlbranch-src
+          persist-credentials: false
+
+      - name: Prepare a local seed
+        run: |
+          mkdir db
+          printf '%s\n' 'CREATE TABLE dbo.Item (Id int NOT NULL PRIMARY KEY);' > db/001_seed.sql
+
+      - name: Build a branch using the default version
+        uses: ./sqlbranch-src
+        with:
+          from-scripts: db
+          pool-size: 10GB
+
+      - name: Verify the installed version
+        env:
+          EXPECTED_VERSION: ${{ needs.check-default.outputs.version }}
+        run: |
+          actual=$(sqlbranch --version)
+          if [[ "$actual" != "$EXPECTED_VERSION" ]]; then
+            printf 'Expected SqlBranch %s, got %s.\n' "$EXPECTED_VERSION" "$actual" >&2
+            exit 1
+          fi
