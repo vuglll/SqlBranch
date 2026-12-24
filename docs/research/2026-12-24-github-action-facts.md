@@ -1,0 +1,128 @@
+# Facts for `add-github-action` (F5)
+
+Checked 2026-12-24. The draft in `docs/feature-drafts.md` is older than this
+note; where they differ, this note wins. "Not verified" lists what only a live
+runner can settle. No workflow was triggered for this note.
+
+## Composite actions have no post step
+
+The draft assumes "a post step removes the branch". A composite action cannot
+have one.
+
+- The runner's own schema allows only `using` and `steps` under a composite
+  action's `runs`. `post` exists for JavaScript actions and `post-entrypoint`
+  for Docker actions.
+  <https://github.com/actions/runner/blob/main/src/Runner.Worker/action_yaml.json>,
+  <https://docs.github.com/en/actions/reference/workflows-and-actions/metadata-syntax>
+- The design record says there is no plan to add one, but the post steps of
+  actions that a composite action calls do run.
+  <https://github.com/actions/runner/blob/main/docs/adrs/1144-composite-actions.md>
+- The feature request is still open, as are two bugs about nested post steps
+  getting the wrong context or environment.
+  <https://github.com/actions/runner/issues/1478>,
+  <https://github.com/actions/runner/issues/2030>,
+  <https://github.com/actions/runner/issues/3514>
+
+## Hosted runners
+
+| Fact | Source |
+|---|---|
+| `ubuntu-latest` is Ubuntu 26.04 x64; `ubuntu-24.04` is still offered | <https://github.com/actions/runner-images> |
+| Standard x64: 4 CPU and 16 GB (public repositories), 2 CPU and 8 GB (private). The documented disk is **14 GB SSD** | <https://docs.github.com/en/actions/reference/runners/github-hosted-runners> |
+| Every job gets a new virtual machine. `ubuntu-slim` is the exception: an unprivileged container that cannot mount file systems | same page |
+| A hosted job is stopped after 6 hours | <https://docs.github.com/en/actions/reference/limits> |
+| Ubuntu 26.04 image 20261214.36.1 has .NET SDK 10.0.405 and 11.0.101, Docker 29.4.2, Bash 5.3, jq 1.8.1, shellcheck 0.11.0 | <https://github.com/actions/runner-images/blob/main/images/ubuntu/Ubuntu2604-Readme.md> |
+| Ubuntu 24.04 image 20261129.29.1 has .NET SDK 10.0.404 and 11.0.100, Docker 28.0.4, Bash 5.2, jq 1.7, shellcheck 0.9.0 | <https://github.com/actions/runner-images/blob/main/images/ubuntu/Ubuntu2404-Readme.md> |
+
+## Does the loop-mounted XFS pool still work?
+
+Yes, as of the last finished run. In this repository's CI run
+[44961724822](https://github.com/vuglll/SqlBranch/actions/runs/44961724822)
+(2026-11-21, `dev` at `1979607`, Ubuntu 26.04.1, image 20261116.202.1) the
+`integration (loop-xfs)` job passed 155 tests, skipped 6 and failed 0. The
+passes include `A_managed_pool_reports_thin_and_leaves_no_helper_container` and
+`Three_branches_from_a_1_GiB_image_grow_the_pool_by_under_48_MiB`.
+
+- That is the product's own path: `sqlbranch init` mounts the pool from a
+  privileged helper container. The action does not need `sudo mount`.
+- The run is a month old and used an older runner image. Run
+  [51661964129](https://github.com/vuglll/SqlBranch/actions/runs/51661964129)
+  (pull request 31, 2026-12-24) was still running its integration jobs when
+  this note was written, so it is not evidence either way.
+- `ubuntu-24.04` was not exercised by any run found.
+
+## Free disk
+
+- Measured: 88 GiB free on 2026-11-15 (`docs/research/spike-results.md`, G4).
+- Documented: 14 GB. The space above that is not promised.
+- The CI integration tests use 2 GB pools and do not print free space, so they
+  say nothing about today's figure.
+- `sqlbranch init` refuses with `host_disk_full` when free space is below
+  `poolSize` (default 60 GB). If a runner ever has only the documented space,
+  the default pool fails.
+
+## Caches
+
+- 10 GB per repository by default; entries unused for 7 days are removed.
+- A pull request, also one from a fork, can restore caches of the base branch,
+  and GitHub warns that anyone who can open a pull request can read them.
+
+Source: <https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching>
+
+## Secrets, masking and untrusted input
+
+- `::add-mask::` hides a value in the job's log from then on. The runner does
+  not echo the command, and also masks each line of a multi-line value.
+  <https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-commands>,
+  <https://github.com/actions/runner/blob/main/src/Runner.Worker/ActionCommandManager.cs>
+- A masked step output still reaches later steps of the same job. A **job**
+  output that holds a masked value is dropped with the warning `Skip output
+  '<name>' since it may contain secret`.
+  <https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idoutputs>
+- `::stop-commands::<token>` stops the runner from acting on workflow commands
+  in a program's output until the token is printed again (same page as
+  `add-mask`).
+- Untrusted values belong in environment variables, never in an expression
+  inside a `run:` script.
+  <https://docs.github.com/en/actions/reference/security/secure-use>
+- `pull_request` runs from forks get no secrets and a read-only token.
+  `pull_request_target` runs get both, and must not run the pull request's code.
+  <https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows>
+- `env:` on the step that calls a composite action is merged into its inner
+  steps, by the runner's source.
+  <https://github.com/actions/runner/blob/main/src/Runner.Worker/Handlers/CompositeActionHandler.cs>
+- The generated engine password is 32 letters and digits
+  (`PasswordGenerator.cs`), so its form in a connection string is the password.
+
+## Marketplace
+
+A listed action needs a public repository with one `action.yml` at the root,
+and a name that is unique in the Marketplace and is not a GitHub user or
+organization (unless that owner publishes it). Files in subfolders work but are
+not listed. GitHub also asks that the repository hold only what the action
+needs. Listing is a manual step in the release page and needs an accepted
+developer agreement and two-factor sign-in.
+<https://docs.github.com/en/actions/how-tos/create-and-publish-actions/publish-in-github-marketplace>
+
+The repository is public and owned by a user account. No GitHub account named
+`sqlbranch` existed on 2026-12-24 (`GET /users/sqlbranch` gave 404).
+Marketplace names were not searched.
+
+## Released tool versions
+
+nuget.org lists 0.2.0, 0.2.1 and 0.2.2
+(<https://api.nuget.org/v3-flatcontainer/sqlbranch/index.json>). 0.2.3 is an
+open pull request and 0.3.0 is unreleased. The v0.2.2 source has every command
+the action needs: `init`, `image build --from-scripts` and `--from-bak`,
+`image import --as`, `branch create`, `branch conn`.
+
+## Not verified
+
+Each has a task in `add-github-action`:
+
+1. The managed pool on the current runner images, `ubuntu-24.04` included.
+2. Free disk today, and whether the default 60 GB pool still fits.
+3. The preinstalled .NET 10 running the tool without `actions/setup-dotnet`.
+4. `env:` on the calling step reaching the tool in a real run.
+5. The password and connection string being masked in a real log.
+6. A container job and `ubuntu-slim` being recognized and refused.
