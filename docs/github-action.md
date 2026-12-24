@@ -118,6 +118,74 @@ first connection string still works.
 For another branch of the same image, run `sqlbranch branch create second --from ci`
 in a later step.
 
+## Passwords and masking
+
+The action registers the engine password and the connection string as masked
+values before it sets any output, so later steps of the job show `***` for them
+in the log. Masking hides exact text only. A step that encodes, splits or
+rewrites the string can still print it. The engine listens only on the runner's
+own machine and is discarded with it.
+
+**`SQLBRANCH_SA_PASSWORD`.** Leave it unset, and the tool generates a password.
+If you need to choose it, use a repository secret. The runner prints a step's
+`env:` before the step starts, so a password written as a plain value in the
+workflow is in the log before the action can mask it; a repository secret is
+masked from the start of the job. Set it for the whole job, not for one call:
+
+```yaml
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      SQLBRANCH_SA_PASSWORD: ${{ secrets.SQL_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: vuglll/SqlBranch@v0.3.0
+        with:
+          from-scripts: db
+```
+
+The password is fixed when the engine is created. If only a later call has the
+variable, the tool refuses it; if only an earlier call has it, a later call
+cannot find the password to mask it and fails. A password with a line break is
+refused.
+
+**Errors can quote your data.** An error from SQL Server can quote a value from
+your own scripts or data, and the step shows that message. The action replaces
+only the secrets it was given.
+
+**Job outputs.** The connection string cannot be passed to another job: GitHub
+drops a job output that holds a masked value, and the engine is gone when the
+job ends. Use it in the same job.
+
+## Pull requests from outside
+
+A `pull_request` run from a fork gets no secrets and a read-only token.
+`from-scripts` works there; a URL source does not.
+
+Code in a pull request can read the whole image. Where people outside your team
+can open pull requests, use only masked or made-up data.
+
+The action refuses `pull_request_target` with exit code 2, and no input turns
+that off. That event has secrets and a write token, while scripts, archive URLs
+and `.sqlbranch.yml` from a checked-out pull request could send those secrets
+elsewhere. `workflow_run` and `issue_comment` carry the same risk when the
+workflow checks out the pull request. The action cannot tell which commit was
+checked out, so it does not refuse them: do not use them to run it on a pull
+request's code.
+
+## Do not cache real data
+
+The action does not use `actions/cache`, and you should not add it for backups
+or images that hold real data. Anyone who can open a pull request can read the
+caches of the base branch.
+
+## Pinning the action
+
+Use a release tag, such as `vuglll/SqlBranch@v0.3.0`, or a commit SHA. There is
+no moving `v0` tag: before 1.0 a minor release may change behavior. Each version
+of the action installs one version of the tool, unless `version` says otherwise.
+
 ## Pool size and disk space
 
 The tool's default pool is 60 GB, and it refuses to create a pool when less is
