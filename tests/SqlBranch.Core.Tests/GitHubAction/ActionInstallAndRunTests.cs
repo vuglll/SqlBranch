@@ -67,9 +67,10 @@ public sealed class ActionInstallAndRunTests(FakePrograms fakes) : IClassFixture
         Assert.Single(result.Calls, call => call[0] == "dotnet" && call[1] == "tool");
     }
 
+    // The number itself changes with each release, which release.yml checks against the tag.
     [ScriptFact]
-    public void The_default_version_is_the_one_action_yml_declares() =>
-        Assert.Equal("0.2.2", ActionFile.Entries("inputs").Single(input => input.Name == "version").Default);
+    public void The_default_version_is_one_exact_version() =>
+        Assert.Matches("^[0-9]+\\.[0-9]+\\.[0-9]+$", ActionFile.Entries("inputs").Single(input => input.Name == "version").Default);
 
     // One step gives a job a branch
 
