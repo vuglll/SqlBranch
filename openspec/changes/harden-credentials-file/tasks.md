@@ -4,7 +4,7 @@
 
 By hand, on throwaway containers with the SqlBranch label. Two pools: `loop-xfs`, and `plain` on a Linux disk. Inside Docker Desktop or Colima, a folder on the VM's own disk counts as Linux. A folder shared from macOS does not.
 
-- [ ] 1.1 Set up the layout of design D1 by hand and run four checks on both pools. Verify: a table in `docs/research/2026-12-24-credentials-file-facts.md` with image tag, `id` of the exec user, `id -g mssql`, the host's `fs.protected_regular`, and pass or fail for each check:
+- [x] 1.1 Set up the layout of design D1 by hand and run four checks on both pools. Verify: a table in `docs/research/2026-12-24-credentials-file-facts.md` with image tag, `id` of the exec user, `id -g mssql`, the host's `fs.protected_regular`, and pass or fail for each check:
   1. SQL Server 2022 and 2025 start on an empty engine folder, accept a login, and start again after a stop.
   2. `BACKUP DATABASE` over `credentials.json` fails through `/pool/engine` and through `/var/opt/mssql`, and the file's SHA-256 does not change.
   3. The engine's user cannot delete or rename `credentials.json` or rename `/pool/engine`, but can create a folder in `/pool` and a file in `/pool/engine`.

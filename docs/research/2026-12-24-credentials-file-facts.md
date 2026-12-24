@@ -75,3 +75,28 @@ group 0 ([run of 2026-11-20](2026-11-20-x86-64-release-gate-run.md)).
 | Does a `BACKUP` over the protected file fail through both mounts, on both pool types? | Task 1.1, check 2 |
 | Does the released 0.2.2 tool work on a protected format-1 pool? | Task 1.1, check 4 |
 | Does a shared macOS folder on Docker Desktop enforce file ownership? No current Docker documentation was found for this | Task 5.2 |
+
+## Docker check of the layout (task 1.1, run 2026-12-24)
+
+Docker Desktop on Apple Silicon, images emulated. Layout D1 set by hand as root.
+`fs.protected_regular` is 0 on this host. In both images the exec user is
+`uid=10001(mssql) gid=10001(mssql) groups=10001(mssql)` and `id -g mssql` prints 10001.
+Pools were made and used by the released 0.2.2 tool: `loop-xfs` (XFS), and `plain` on the
+VM's own disk (ext4).
+
+| Check | loop-xfs | plain |
+|---|---|---|
+| 1. Engine restarts with the layout (2022, 16.0.4325.4) | pass | pass |
+| 2. A build script's `BACKUP DATABASE` over the file, through `/pool/engine` and through `/var/opt/mssql` | refused, `Operating system error 5(Access is denied.)`; SHA-256 unchanged | same |
+| 3. The engine's user cannot delete, rename or append to the file, or rename `/pool/engine`; it can create a folder in `/pool` and a file in `/pool/engine` | pass | pass |
+| 4. 0.2.2 `branch create`, `branch reset`, `init` | exit 0; layout and hash unchanged | same |
+
+First start on an empty engine folder with the layout, login, stop, start, login:
+pass for `2022-latest` (16.0.4325.4) and `2025-latest` (17.0.5065.9), each on a Docker
+volume (ext4). Not run: a first start on XFS with this layout, and 2025 on a real pool.
+Task 3.4 covers the first.
+
+**Control.** With 0.2.2's own owners and modes, the same build script succeeded (exit 0),
+the file's hash changed, and every later command failed with "The engine credentials file
+in ... is not valid" (exit 1), on both pools. So the weakness is confirmed with the
+released tool, not only at file level.
