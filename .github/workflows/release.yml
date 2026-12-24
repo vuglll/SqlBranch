@@ -2,6 +2,11 @@ name: Release
 
 # Push a tag such as v0.2.2 on main to publish that version.
 # Publishing uses NuGet trusted publishing: no API key is stored in this repository.
+# The tagged action can install its default version once the nuget environment
+# is approved, the workflow publishes the package, and nuget.org indexes it.
+# Retry transient failures by rerunning this workflow. If the tag points to
+# the wrong commit, retag the fixed commit before publishing any package.
+# If a package was already published, release the next patch version.
 on:
   push:
     tags: ['v*.*.*']
@@ -36,6 +41,15 @@ jobs:
           fi
           if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
             echo "Tag $GITHUB_REF_NAME is not on main." >&2
+            exit 1
+          fi
+
+      - name: Check the action default matches the tag
+        shell: bash
+        run: |
+          version=$(ruby -ryaml -e 'puts YAML.safe_load(File.read("action.yml")).dig("inputs", "version", "default")')
+          if [[ "v$version" != "$GITHUB_REF_NAME" ]]; then
+            printf 'Tag %s does not match the default version %s in action.yml.\n' "$GITHUB_REF_NAME" "${version:-<missing>}" >&2
             exit 1
           fi
 
