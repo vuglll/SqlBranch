@@ -227,13 +227,13 @@ The branch is not in any of the lists of the result. Remove it with `sqlbranch b
 #### Older tools on an upgraded pool
 
 After the upgrade, SqlBranch 0.2.x tools and SqlBranch.Testing 0.2.x packages cannot use the pool. This is the same
-for 0.2.0, 0.2.1 and 0.2.2 (checked against all three on 2026-11-24, see the
-[research note](research/2026-11-24-pool-format-upgrade-facts.md)). Before you run `sqlbranch pool upgrade --yes`,
+for 0.2.0, 0.2.1 and 0.2.2 (checked against all three on 2026-12-24, see the
+[research note](research/2026-11-24-pool-format-upgrade-facts.md#old-client-recheck-run-2026-12-24)). Before you run `sqlbranch pool upgrade --yes`,
 stop every 0.2.x tool and test run that uses the pool (see [Stop 0.2.x tools first](#stop-02x-tools-first-and-what-adoption-is)).
 
 With the engine running, a 0.2.x `image rm`, `branch create`, `branch list`, `status` and `engine start` exit 1 with
 `operation_failed` and this message. They change nothing: every image hash and branch record stays as it was.
-The same holds, by the 0.2.2 source, for `init` on the existing pool, `image build`, `image import` and every other branch command.
+The same holds for `init` on the existing pool, `image build`, `image import`, `branch reset`, `branch conn` and `branch rm`.
 
 ```text
 The engine credentials file in <pool> is not valid.
@@ -248,15 +248,15 @@ message from create, and its availability check returns false, so tests that ski
 With the engine stopped, a 0.2.x `branch list` exits 3
 `engine_stopped` ("The engine is stopped. Run 'sqlbranch engine start' to start it."), as it did before the upgrade, and
 so do `image list` and `image export`. A 0.2.x `engine start` reads the credentials itself and fails with the message
-above even with the engine stopped (exit 1, `operation_failed`). The engine stays stopped and no pool file changes
-(checked with 0.2.2). By the 0.2.2 source, `init` on the existing pool does the same (not run).
+above even with the engine stopped (exit 1, `operation_failed`), and so does `init` on the existing pool. The engine stays
+stopped and no pool file changes.
 
 0.2.x `image list` and `image export` do not read the credentials, so they still run on an upgraded pool, but only while
 the engine runs. They read the files at the top of each image directory, which are the first version while it is kept,
 and do not follow the format-2 catalog. After a refresh they list and export that first, older version, not the current
-one. Once `image prune` removes the first version, 0.2.2 `image list` no longer shows the name and `image export` exits 1
+one. Once `image prune` removes the first version, 0.2.x `image list` no longer shows the name and `image export` exits 1
 `image_not_found`. They do not see images that exist only in version folders. This is documented, not blocked (checked
-with 0.2.2 on 2026-11-28, see the [research note](research/2026-11-19-image-refresh-facts.md#older-clients-task-92-run-2026-11-28)).
+with 0.2.0, 0.2.1 and 0.2.2 on 2026-12-24, see the [research note](research/2026-11-24-pool-format-upgrade-facts.md#old-client-recheck-run-2026-12-24)).
 Use the updated tool for listing and exporting too.
 
 ## How later commands find the pool

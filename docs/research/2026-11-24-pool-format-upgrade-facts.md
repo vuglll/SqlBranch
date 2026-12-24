@@ -7,7 +7,9 @@ clients moved here from
 was examined while writing the proposal. Task 5.1 ran 0.2.0, 0.2.1 and
 0.2.2 against an upgraded pool and records their transcripts here. The
 2026-11-28 run also confirmed the source finding for 0.2.2 `engine start`
-with the engine stopped.
+with the engine stopped. All of these results were
+rechecked on 2026-12-24 with verified binaries; see "Old-client recheck" at
+the end of this note.
 
 ## Prerequisites (checked 2026-11-24 against docs/roadmap.md)
 
@@ -251,7 +253,7 @@ is settled only by task 5.1, which installs all three versions from NuGet
    before, except `engine start` and `init`. The 2026-11-28 run below confirmed
    that `engine start` fails with exit 1 `operation_failed` even with the
    engine stopped, leaves it stopped and changes no pool files. `init` on
-   the existing pool was not run.
+   the existing pool was not run then; the 2026-12-24 recheck ran it.
 3. **Build time in the manifest.** `ImageManifest` stores `builtAt`
    ([src/SqlBranch.Core/Images/ImageManifest.cs](../../src/SqlBranch.Core/Images/ImageManifest.cs),
    line 33). A build sets it from the client's clock, `_time.GetUtcNow()`
@@ -495,3 +497,60 @@ and the fresh import pool in `PoolFormatRecheckIntegrationTests.cs` keep
 their own format-1 pool on purpose. The branch and image leftover checks in
 `BranchDocsIntegrationTests.cs` and `ImageDocsIntegrationTests.cs` ignore
 the `.ids` folder, which format 2 adds.
+
+## Old-client recheck (run 2026-12-24)
+
+Why: during task 9.2 of `add-image-refresh` a tool that reported 0.2.2 turned
+out to be a later local build with the `pool` command, so the 0.2.2
+transcripts above were in doubt. This run repeats them with binaries whose
+origin was checked first. Every result above was confirmed.
+
+### Binaries
+
+- `tag022`: `git archive v0.2.2` (commit aeeeb09), `dotnet publish -c Release`.
+  `-p:NuGetAudit=false` was needed because the audit now rejects YamlDotNet
+  18.1.0 (GHSA-r5w3-c3gf-w53h).
+- `pub020`, `pub021`, `pub022`: `dotnet tool install SqlBranch --version <v>`
+  from nuget.org with an empty package folder and HTTP cache. The fixture
+  projects restored SqlBranch.Testing `[<v>]` into the same empty folder.
+- `new`: this build, HEAD e11b310.
+
+None of the four old tools has a `pool` command or `image prune`; `new` has
+both. The help text of `tag022` and `pub022` was the same for the root,
+`image`, `branch`, `engine` and `status`, and their `SqlBranch.Core.dll` files
+have the same size (the hashes differ). `new` also reports version 0.2.2, so
+every call used an absolute path.
+
+Environment: macOS aarch64, Docker Desktop 29.10.2, SQL Server 16.0.4325.4
+under emulation, managed loop-xfs pool, clone mode thin. Before the upgrade
+`tag022` `status` and `branch list` exited 0 and the 0.2.2 fixture created a
+branch, so the failures below come from the upgrade.
+
+### Results, the same for all four tools
+
+"Unchanged" means that the SHA-256 of the pool marker, credentials, image
+files, catalogs and branch records, and the names of the branch data files,
+matched the list taken before the command.
+
+| Engine | Command | Exit | Result |
+|---|---|---|---|
+| running | `image rm --force`, `branch create`, `branch list`, `branch reset`, `branch conn`, `branch rm`, `status`, `engine start`, `init`, `image build`, `image import` | 1 | "The engine credentials file in /var/lib/sqlbranch/mnt is not valid."; `status --format json` has `operation_failed`; unchanged |
+| running | `image list`, `image export` | 0 | first version listed and exported; unchanged |
+| stopped | `branch list`, `image list`, `image export`, `status` | 3 | "The engine is stopped. ..."; no archive written |
+| stopped | `engine start` (text and JSON), `init` | 1 | the credentials message; container still `exited` with the same `StartedAt`; unchanged |
+| running, after `new image build --replace` | `image list`, `image export` | 0 | `image list` still shows the first version (BUILT 20:04, the refresh ran at 20:06); unchanged |
+| running, after `new image prune --keep 1` removed the first version | `image list` | 0 | "No images." |
+| same | `image export` | 1 | "There is no image named 'shop'." |
+
+SqlBranch.Testing 0.2.0, 0.2.1 and 0.2.2 with the engine running:
+`IsAvailableAsync()` returned false; `CreateAsync` wrote "Could not prune
+expired fixtures: <message>" and threw `InvalidOperationException` with the
+credentials message. With the engine stopped (0.2.2 only) the check returned
+false and create threw `SqlBranchUnavailableException`, "The engine is
+stopped. Run 'sqlbranch engine start' to start it."
+
+Not covered: a copy-mode pool, and the rows inside the archives exported after
+the refresh (task 9.2 counted those for 0.2.2).
+
+Cleanup: `new teardown --force` removed the engine container and the pool. No
+container or Docker volume remained.
