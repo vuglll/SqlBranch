@@ -108,8 +108,7 @@ public sealed partial class ActionFileTests
             }
         }
 
-        // The README gets its example with the release.
-        Assert.True(calls > 0 || file == "README.md", $"{file} shows no call of the action.");
+        Assert.True(calls > 0, $"{file} shows no call of the action.");
     }
 
     // A step is any mapping with 'uses', in a whole workflow or in a list of steps.

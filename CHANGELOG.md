@@ -39,6 +39,11 @@ See [docs/engine.md](docs/engine.md#sqlbranch-pool-upgrade---yes) and
 
 ### Added
 
+- A GitHub Action, used as `uses: vuglll/SqlBranch@v0.3.0`. On a GitHub-hosted
+  x64 Linux runner it installs the tool, builds or imports one image from SQL
+  scripts, a backup or an exported image, creates a branch and returns its
+  connection string, masked. It refuses `pull_request_target` and self-hosted
+  runners; see [docs/github-action.md](docs/github-action.md).
 - `sqlbranch pool upgrade --yes` moves a pool from format 1 to format 2. It
   changes pool metadata only, never image or branch data, databases or the
   engine container, and exits 0 without changes on a pool that is already

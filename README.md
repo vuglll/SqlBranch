@@ -199,6 +199,31 @@ the engine password, so keep it out of test output. NUnit, MSTest and parallel
 tests are covered in [docs/testing.md](docs/testing.md); runnable projects are
 under `samples/`.
 
+## Use it in GitHub Actions
+
+The action gives a job its own branch in one step. It needs SqlBranch v0.3.0,
+the first release that has it.
+
+```yaml
+steps:
+  - uses: actions/checkout@v4
+
+  - uses: vuglll/SqlBranch@v0.3.0
+    id: db
+    with:
+      from-scripts: db
+
+  - run: ./run-tests.sh
+    env:
+      ConnectionStrings__Default: ${{ steps.db.outputs.connection-string }}
+```
+
+It runs on GitHub-hosted x64 Linux runners, masks the password and the
+connection string, and does not run on `pull_request_target`. Inputs, image
+sources, limits and the CLI steps for self-hosted runners are in
+[docs/github-action.md](docs/github-action.md). For development and test use
+only.
+
 ## Concepts
 
 | Term | Meaning |

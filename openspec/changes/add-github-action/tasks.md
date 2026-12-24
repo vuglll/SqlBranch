@@ -38,7 +38,7 @@ orchestrator pushes and records the run's URL in
 ## 5. Release
 
 - [ ] 5.1 Add the version check to `release.yml`, before the build, comparing the default in `action.yml` with the tag ("Action and tool are released together"); verify by running the step's script locally with a matching and a different version, expecting exit 0 and 1 with both versions named; add the release window and the failed-release steps of design D5 to the workflow's header comment
-- [ ] 5.2 Add a short "Use it in GitHub Actions" section to `README.md` that says the action needs v0.3.0, a `CHANGELOG.md` entry under 0.3.0, and the release steps "set the default version in `action.yml`" and "announce after the GitHub release exists" in the header comment of `release.yml`; verify that the README example uses only declared inputs through the test of 2.4
+- [x] 5.2 Add a short "Use it in GitHub Actions" section to `README.md` that says the action needs v0.3.0, a `CHANGELOG.md` entry under 0.3.0, and the release steps "set the default version in `action.yml`" and "announce after the GitHub release exists" in the header comment of `release.yml`; verify that the README example uses only declared inputs through the test of 2.4
 
 ## 6. Integration checks
 

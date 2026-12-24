@@ -1,6 +1,12 @@
 name: Release
 
 # Push a tag such as v0.2.2 on main to publish that version.
+# Before the tag, in the release pull request: set the default version in
+# action.yml to the new version, and with it the version in the inputs table of
+# docs/github-action.md (a test compares the two) and the --version example in
+# that document's self-hosted steps (nothing checks it).
+# Announce the release only after the GitHub release exists, which is this
+# workflow's last step.
 # Publishing uses NuGet trusted publishing: no API key is stored in this repository.
 # The tagged action can install its default version once the nuget environment
 # is approved, the workflow publishes the package, and nuget.org indexes it.
