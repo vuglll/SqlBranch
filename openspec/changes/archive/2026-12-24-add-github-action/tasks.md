@@ -42,7 +42,7 @@ orchestrator pushes and records the run's URL in
 
 ## 6. Integration checks
 
-- [ ] 6.1 `dotnet build SqlBranch.slnx --configuration Release` has zero warnings and `dotnet test` is green, `ActionScriptTests` included
-- [ ] 6.2 The integration suite is green with `SQLBRANCH_IT=1` and Docker; no product code changed, so one pool backend is enough
-- [ ] 6.3 `shellcheck action/run.sh` and `actionlint` report nothing, and the latest run of `action-test.yml` on the pull request is green
-- [ ] 6.4 `openspec validate add-github-action --strict` passes
+- [x] 6.1 `dotnet build SqlBranch.slnx --configuration Release` has zero warnings and `dotnet test` is green, `ActionScriptTests` included
+- [x] 6.2 The integration suite is green with `SQLBRANCH_IT=1` and Docker; no product code changed, so one pool backend is enough
+- [x] 6.3 `shellcheck action/run.sh` and `actionlint` report nothing, and the latest run of `action-test.yml` on the pull request is green
+- [x] 6.4 `openspec validate add-github-action --strict` passes
