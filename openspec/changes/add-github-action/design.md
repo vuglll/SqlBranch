@@ -186,6 +186,11 @@ Printed tool text goes between `::stop-commands::<random>` and its end marker, a
 annotation text has `%`, CR and LF escaped, so a SQL message cannot issue workflow
 commands. `GITHUB_OUTPUT` gets only values the script made or checked, in one write.
 
+Alternative: *fixed text only, never the tool's message* (second review, 2026-12-24).
+Rejected: a user needs the SQL error to fix a script, and the CLI prints the same
+message when a workflow calls it directly. A SQL error can quote a value from the
+user's own scripts, and the docs say so.
+
 Alternative: *expressions inside `run:`*, the usual form and the usual hole.
 
 ### D7. Masking
@@ -198,7 +203,8 @@ Alternative: *expressions inside `run:`*, the usual form and the usual hole.
 3. `sqlbranch branch list --format json` must show the branch as `online`.
    `branch conn` cannot tell: it exits 0 with only a warning for an offline database.
 4. Capture `sqlbranch branch conn "$branch_name" --format json`. Neither stream is
-   printed on any path; a failure shows the stage and `error.code` only.
+   printed on any path; a failure shows the stage and `error.code` only. A `warning:`
+   line on its standard error also fails the step: the branch went offline after step 3.
 5. Check that the string has no CR or LF. Mask it, then the password, then write the
    outputs.
 

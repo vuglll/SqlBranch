@@ -8,7 +8,7 @@ masked connection string.
 ## ADDED Requirements
 
 ### Requirement: One step gives a job a branch
-The action SHALL install the `sqlbranch` tool, initialize the engine, create one image from the given source and one branch from that image, and exit with code 0 only when the tool lists the branch as `online`.
+The action SHALL install the `sqlbranch` tool, initialize the engine, create one image from the given source and one branch from that image, and exit with code 0 only when the tool lists the branch as `online` and returns its connection string without a warning.
 
 #### Scenario: Pull request with a scripts folder
 - **WHEN** a `pull_request` run for pull request 142 on `ubuntu-latest` checks out a repository whose `db` folder creates table `dbo.Item` with 3 rows, and calls the action with `from-scripts: db`
@@ -26,6 +26,10 @@ The action SHALL install the `sqlbranch` tool, initialize the engine, create one
 #### Scenario: Branch is not online
 - **WHEN** `sqlbranch branch create` succeeds and `sqlbranch branch list` then shows the branch as `offline` (tested with a fake tool)
 - **THEN** the step fails with exit code 1, names the branch and its state, and sets no output
+
+#### Scenario: Branch goes offline before the connection string is read
+- **WHEN** `sqlbranch branch list` shows the branch as `online` and `sqlbranch branch conn` then exits 0 with a `warning:` line that the connection string will not work (tested with a fake tool)
+- **THEN** the step fails with exit code 1, names the branch, sets no output and prints neither stream of `branch conn`
 
 ### Requirement: Exactly one image source
 The action SHALL accept exactly one of `from-scripts` (a folder of SQL files), `from-bak` (a backup file or URL) and `from-archive` (an exported image file or URL), and MUST otherwise fail with exit code 2, naming the three inputs, before it installs anything.
