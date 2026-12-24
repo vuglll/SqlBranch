@@ -1,9 +1,77 @@
-# Credentials file integrity, 2026-12-24
+# Engine password file: facts, 2026-12-24
 
-**Observed in the supplied spike.** In a throwaway SQL Server 2022 CU28 container a database owner could direct a database backup over an existing UID 10001 file at mode 0600, including the stored credentials, damage another branch's record and create files under the writable pool. A root-owned 0600 file and a 0440 file resisted the overwrite. This demonstrates sabotage. The spike did not recover the password.
+Facts behind the change `harden-credentials-file`. No container was run for this
+note. The spike below ran earlier the same day.
 
-A non-owner with db_ddladmin, db_datareader, db_datawriter and EXECUTE was denied backup, restore, add-file and rename operations and did not become owner in the cases tried. Coverage of legitimate build SQL under those grants is unknown.
+## Spike: what a build script can overwrite
 
-**Checked in the local source.** EngineCredentials uses a UID 0 work container for the initial read and an engine exec with fallback for the later read. Both writers currently give the file to 10001:0. DirectoryPool recursively grants that owner to the pool. EngineInitializer mounts the engine directory a second time as SQL Server's home. Script and post-build paths use the build database owner. Branch records, catalogs and version IDs publish by rename. ImageSealer already sets sealed manifests to 0444. At tag v0.2.2 the reader uses PoolWork and expects a top-level password.
+SQL Server 2022 (RTM-CU28) 16.0.4325.4, `mcr.microsoft.com/mssql/server:2022-latest`,
+amd64 image on an arm64 Mac. The pool was a folder inside the container, not a
+mounted pool. `owner_l` owned database `a`, like a build script's login.
+`ddl_l` had only `db_ddladmin`, `db_datareader`, `db_datawriter`, `EXECUTE` and a
+few view rights.
 
-**Still to measure.** The spike did not test the proposed directory layout, alternate mount path, engine startup across supported images, mount permission enforcement on both backends, patched command timings, or old binaries on a hardened pool. Task 1.1 specifies the Docker gate. No new container experiment was run for this note.
+| File | Owner and mode | Before | `BACKUP` by `owner_l` | After |
+|---|---|---|---|---|
+| `engine/credentials.json` | 10001, 0600 | 20 bytes | allowed | 2936832 bytes |
+| `engine/rootfile.json` | root, 0600 | 9 bytes | denied | 9 bytes |
+| `images/shop/data/data.mdf` | 10001, 0440 | 10 bytes | denied | 10 bytes |
+| `images/shop/manifest.json` | 10001, default mode | 8 bytes | allowed | 2936832 bytes |
+| `branches/b/branch.json` | 10001, default mode | 8 bytes | allowed | 2936832 bytes |
+| `engine/new.bak` | did not exist | none | allowed | created |
+
+Output (shortened):
+
+```text
+ALLOWED [owner_l] BACKUP over engine/credentials.json
+denied  [owner_l] BACKUP over engine/rootfile.json :: Msg 3201 ... Operating system error 5(Access is denied.)
+ALLOWED [owner_l] ADD FILE outside
+denied  [owner_l] read file via OPENROWSET :: Msg 4834 ... You do not have permission to use the bulk load statement.
+denied  [owner_l] xp_cmdshell :: The EXECUTE permission was denied on the object 'xp_cmdshell' ...
+ALLOWED [owner_l] RESTORE another branch's backup over own, MOVE outside
+denied  [ddl_l] BACKUP over engine/credentials.json :: Msg 262 ... BACKUP DATABASE permission denied in database 'c'.
+denied  [ddl_l] create user without login / role :: Msg 15247 ... User does not have permission to perform this action.
+denied  [ddl_l] alter database scoped config :: Msg 15247 ...
+```
+
+What it shows: a script can destroy the password file. It does not show that a
+script can read the password: the one read that was tried (`OPENROWSET`) was
+denied. The `manifest.json` row does not match a real pool, where sealed
+manifests are read-only (0444). The last two lines are why the build login keeps
+its rights: normal scripts would break without them.
+
+## Sources, checked 2026-12-24
+
+| Fact | Source |
+|---|---|
+| In a folder with the sticky bit, only the file's owner, the folder's owner or a privileged process can rename or delete a file | [inode(7)](https://man7.org/linux/man-pages/man7/inode.7.html) |
+| `fs.protected_regular`: with value 1, opening an existing regular file of another user with `O_CREAT` is refused in a world-writable sticky folder, unless the folder's owner owns the file. Value 2 extends this to group-writable sticky folders | [Linux kernel documentation](https://docs.kernel.org/admin-guide/sysctl/fs.html) |
+| `BACKUP DATABASE` is allowed for `sysadmin`, `db_owner` and `db_backupoperator`. The account SQL Server runs as needs access to the file and folder, and a problem may show only when the file is opened | [BACKUP (Transact-SQL)](https://learn.microsoft.com/en-us/sql/t-sql/statements/backup-transact-sql) |
+| SQL Server 2019 and later containers start as a non-root user. The documentation uses UID 10001, and describes both group 0 and custom groups | [Secure SQL Server Linux containers](https://learn.microsoft.com/en-us/sql/linux/containers/security) |
+| `docker exec --user` takes a name or UID, with an optional group | [docker container exec](https://docs.docker.com/reference/cli/docker/container/exec/) |
+
+Measured in this project: on native Linux the exec user is
+`uid=10001(mssql) gid=10001(mssql) groups=10001(mssql)`, so it is **not** in
+group 0 ([run of 2026-11-20](2026-11-20-x86-64-release-gate-run.md)).
+
+## Read in the source
+
+| Fact | Where |
+|---|---|
+| A re-read of the password file is `docker inspect` plus `docker exec` as the engine's user | `EngineCredentials.ReadThroughEngineAsync`, `DockerRuntime.ExecAsync` |
+| `image list` reads the format with `grep` as the engine's user, and treats an unreadable file as format 1 | `ImageCatalog.ImageListingScript`, `FormatOf` |
+| The upgrade's cleanup runs as the engine's user with `set -e` and includes `credentials.json.new`. A resumed upgrade skips the first write | `UpgradeTemporaryFiles.CleanupScript`, `PoolUpgrader.UpgradeAsync` |
+| An error while a managed pool is prepared becomes a fallback to copy mode under `auto` | `PoolProvisioner.CreateManagedAsync` |
+| On a first `init`, `operation_failed` is reported as `init_failed` | `EngineInitializer.Describe` |
+| 0.2.2 reads the password file as root in a work container | tag v0.2.2, `EngineCredentials.ReadAsync` |
+| 0.2.2 `init` runs `chown -R 10001:0 /pool` when the engine container is missing, before it reads the password file | tag v0.2.2, `EngineInitializer.FirstInitAsync`, `DirectoryPool.InitializeAsync` |
+| 0.2.2 writes `branch.json` in place, as the engine's user. On a read-only record `branch reset` would replace the database, then exit 1, and again on every retry | tag v0.2.2, `BranchEngine.WriteRecordAsync`, `BranchResetter` |
+
+## Not verified
+
+| Question | Settled by |
+|---|---|
+| Do SQL Server 2022 and 2025 start and restart when root owns their home folder? | Task 1.1, check 1 |
+| Does a `BACKUP` over the protected file fail through both mounts, on both pool types? | Task 1.1, check 2 |
+| Does the released 0.2.2 tool work on a protected format-1 pool? | Task 1.1, check 4 |
+| Does a shared macOS folder on Docker Desktop enforce file ownership? No current Docker documentation was found for this | Task 5.2 |

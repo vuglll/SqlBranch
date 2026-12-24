@@ -2,26 +2,161 @@
 
 ## Context
 
-The same UID serves SQL I/O and ordinary engine shell commands. File ownership therefore matters even when SQL permissions correctly confine a login to one database. The engine directory is also mounted at /var/opt/mssql. Pool format 2 uses the credentials rewrite as a fence and commands re-read that fence after taking locks.
+Three facts cause the problem:
+
+1. SQL Server runs as Linux user 10001 and writes every backup as that user.
+2. `credentials.json` belongs to user 10001, so SQL Server can overwrite it.
+3. Its folder, `/pool/engine`, is mounted twice in the engine container: there and as SQL Server's home, `/var/opt/mssql`.
+
+Changing only the file's owner is not enough. Whoever may write a folder may also delete and replace the files in it, unless the folder has the *sticky bit*. In a sticky folder only the owner of a file, the owner of the folder, or root can delete or rename that file.
+
+Sources for these rules are in the [facts note](../../../docs/research/2026-12-24-credentials-file-facts.md).
 
 ## Goals / Non-Goals
 
-Protect the administrator credential against overwrite and replacement by UID 10001. Block the demonstrated class of direct overwrite on published metadata while preserving writable branch data, build DDL and existing storage formats. Clients with Docker or host administrator access are trusted.
+**Goal:** SQL that runs in the engine cannot overwrite, delete, rename or replace the password file.
+
+**Not goals:** protecting other pool files, limiting disk use, or defending against someone who controls Docker or the host.
 
 ## Decisions
 
-**D1. Protect every directory entry on the credential path.** Use root:root 0600 for credentials.json and credentials.json.new from creation, root:root 0755 for /pool/engine. Set /pool to root:root with the sticky bit, group create/traversal for the engine (GID 0), and no other write access (01775). This preserves existing top-level probe and staging creation while only root can remove or rename the root-owned engine entry. Precreate only the engine-home children required by the supported images as engine-writable, including data and log. Confirm the complete list at cold start and after restart in task 1.1. Replace recursive chown in DirectoryPool with targeted preparation. Keep the pool marker root-owned. Verify effective permissions on both mounts and fail init if the storage cannot enforce them. A file-only chmod leaves replacement through either writable parent possible. A read-only mount over just one alias leaves the second alias exposed. A non-writable pool root would require relocating probes and changing lazy directory creation.
+### D1. File layout
 
-**D2. Repair at init.** Fresh init hardens the parents before publishing secrets or admitting build work. Repeat init validates fixed settings, the stored password and managed pool identity, then repairs the marked pool, including after a stopped or removed engine. Treat installation alone as insufficient on an existing pool. Use a kernel advisory lock on the stable pool mount-root directory inode in the root helper (gate filesystem support). All patched initial publications, repairs, upgrade credential rewrites and credential-temp cleanup share this lock. Hold it inside the worker performing the filesystem operations, across inspection, write and rename. Existing SQL upgrade and resource locks remain outer locks. Never wait for a SQL lock while holding the filesystem lock. This covers pre-engine creation and a worker that outlives its caller. Concurrent fresh init must reserve the engine as today and recheck creation ownership before rollback so a losing run cannot delete a winner's file.
+| Path | Owner | Mode | Why |
+|---|---|---|---|
+| `/pool` | root : engine group | 1775 | SQL Server's user can still create folders here (`images`, `build`, `import`, `.probe`), but cannot rename or delete `/pool/engine` |
+| `/pool/engine` (also `/var/opt/mssql`) | root : engine group | 1775 | SQL Server can still create its own files here, but cannot rename or delete the password file |
+| `credentials.json` | root : root | 0600 | Only root reads or writes it |
+| `credentials.json.new` | root : root | 0600 | Exists only while a new password file is being written |
+| Everything else | 10001 | as today | SQL Server and the ordinary pool commands need it |
 
-When upgrade encounters a legacy path, its first credential rewrite performs the same parent hardening under the lock before creating its temp. On a legacy pool secure the parents top-down, operate relative to verified directory handles, reject links, unexpected types and multiply linked credential files before reading or modifying them. Publish a fresh root-owned inode with the exact validated live bytes, including unknown fields and unfinished upgrade state. A previously open writable handle then refers only to the retired inode. Remove a stale .new under the same lock without following it. Write exclusively with umask 077, sync the new file, rename within the directory, sync the directory and verify final metadata before reporting success. Distinguish a pre-rename failure from a post-rename sync error. Retry from the live file, never promote an orphan or reset a damaged password. Already compliant paths need only inspection. Repair released published metadata under its existing item locks, validating paths and skipping entries legitimately removed while waiting. Capture newly published records through the patched writers. Keep SQL data files outside the repair scan. Failure or cancellation leaves repeat init able to resume. Never recursively change owners or reset permissions in rollback. An implicit full repair on every command would add pool scans on branch creation. Requiring pool upgrade would exclude format 1.
+The engine group is what `id -g mssql` prints in the engine image, or 10001 if that fails. It is read, not assumed: it was 10001 on the image measured on 2026-11-20, while Microsoft's documentation describes containers that run in group 0.
 
-**D3. Read with the smallest privileged operation.** Keep the read-only root PoolWork path for cold/offline reads. Add a fixed credential-only read as UID 0 through exec in a verified managed running engine, including the post-lock re-read for create, reset, image removal and export. Use the existing read-only work container on execution/transport failure. A successful authoritative absence, invalid JSON, or unsupported format is a terminal result under the existing reader contract. Access failure must never parse as a missing file. Never accept arbitrary paths, commands or environment from a caller in a privileged read. Validate the path before reading on legacy pools too. Carry the parsed format into ImageCatalog, eliminating its unprivileged grep. For a standalone listing without a caller-supplied format use the same authoritative reader even on an empty format-2 pool. Preserve diagnostic/status behavior on damaged credentials and upgrade temporary entries. Keep ordinary listing and metadata cleanup unprivileged and split out removal of the credential temp for a locked root helper. A successful hot re-read costs one exec and zero new containers. Always falling back would add a run and removal per re-read. The UID 0 exec is an orchestrator action only. SQL Server itself continues running as UID 10001. A process-wide cache would miss concurrent format changes. Making credentials group-readable would widen access.
+Both mounts show the same folder and file on disk, so one change covers both paths.
 
-**D4. Seal published metadata.** Set branch.json, catalog.json and images/.ids/<name> to 0444 on the completed temporary inode before sync and rename. On retry discard a stale temp under the writer's existing lock and exclusively create its replacement. Use the same rule for all writers, including upgrade, reset, import and adoption. Seal manifests at every publication path, including import, and repair existing files at init. Perform metadata repair without privileged traversal of engine-writable trees, with no-follow checks on the opened object. Existing writers can still rename over a read-only record. This limits direct SQL writes to published inodes. Root-owning all metadata and its ancestor directories would move much of branch and image lifecycle into privileged code. Metadata is not a namespace integrity boundary. Files newly created in writable directories, staging collisions and disk exhaustion remain possible. Continue to treat repository SQL as trusted input for availability.
+*Alternatives:*
+- `/pool/engine` as root 0755, with SQL Server's folders created in advance. Rejected: it needs a complete list of what every SQL Server version creates there.
+- `/pool` with group 0. Rejected: user 10001 is not in group 0 on the measured image, so it could not create anything in the pool.
+- Move the password file to its own folder. Rejected: 0.2.2 looks for it at the current path.
 
-**D5. Preserve build and client contracts.** A narrower build login would deny operations used in the spike but may also break scripts that create users or roles or alter database options. Keep build ownership. Avoid a new pool format or marker. On format 1 the v0.2.2 root reader should still read the existing password. At v0.2.2 reset overwrites branch.json in place and can fail after reattaching the database when the record is 0444. Older creates may publish writable metadata, and an older init that reprovisions can recursively return credentials to engine ownership. Upgrade CLI and Testing together, drain old writers before repair and repeat patched init after old provisioning. On format 2 the missing top-level password still fences credential-dependent 0.2.x operations. Permissions cannot fence a client that controls Docker. Old binary behavior is a Docker gate.
+### D2. One repair script, `Harden`
+
+One fixed script, run as root. It changes owners and modes only and never copies the file. Steps, in this order:
+
+1. Stop with an error if `/pool/engine` or `credentials.json` is a symbolic link or not a normal folder or file. Root must not follow a link.
+2. For `/pool`, then `/pool/engine`: set mode 1775, then the owner.
+3. If `credentials.json` exists: set owner 0:0, then mode 0600.
+
+It does not touch `credentials.json.new`, because a running upgrade may own it.
+
+Mode comes before owner in step 2 so that SQL Server never loses write access, not even for a moment.
+
+| What happens | Result |
+|---|---|
+| It is killed between two steps | The engine and all readers still work. The next run finishes the job |
+| It runs twice, or two run at once | Same end state |
+| An upgrade renames a new password file into place meanwhile | Both the old and the new file are complete, and the new one already belongs to root |
+| The storage refuses the change | The script reports "refused" and exits 0. D4 turns that into a warning |
+| A link is in the way | `init` or the build fails and names the path |
+
+*What this gives up:* a `BACKUP` that already has the file open when the repair runs can finish writing to it. New attempts fail.
+
+*Alternative:* copy the file into a new one under a lock. That would close the open-handle case, but a copy can overwrite a newer file written by an upgrade, so it needs a lock across containers, and it needs free disk space. Not worth it.
+
+### D3. When the repair runs
+
+| Moment | How | Then |
+|---|---|---|
+| First `init` | In the work container that creates `/pool/engine`, before the engine starts | Check (D4) after the password file is written |
+| Repeat `init` | Root `docker exec`, after the engine is up and accepts the stored password | Check (D4) |
+| `image build` with scripts or post-scripts | Root `docker exec`, after the image lock and the re-read of the format, before the first script | Check (D4) |
+| `image build --from-bacpac` | Same, before SqlPackage runs. The package's objects are created as the database owner | Check (D4) |
+| `pool upgrade` that has work to do | Root `docker exec`, under the upgrade lock, before the first write | No check |
+
+A backup build without scripts runs no repository SQL, so it does nothing extra. A script or BACPAC build pays two extra `docker exec` calls. `branch create`, `branch reset` and the test fixtures pay nothing.
+
+The repair in the build is needed even after `init`: `init` from 0.2.2 gives the whole pool back to user 10001 when the engine container is missing.
+
+*Alternative:* repair only in `init`. Rejected: existing pools would stay exposed until someone happens to run it.
+
+`DirectoryPool` stops using `chown -R 10001:0 /pool`. It uses `find` and skips `/pool`, `/pool/engine` and `/pool/engine/credentials.json*`, so the password file never goes back to user 10001. The pool marker keeps its owner. Storage that refuses to give files to user 10001 at all still makes a first `init` fail, as today, because SQL Server could not run there.
+
+### D4. Check and warning
+
+After the repair, one `docker exec` runs **as SQL Server's user**. It compares owner and mode of the three paths with D1 and tries to open the password file for appending. It writes nothing. Any answer other than "protected", including a failed check, means a warning on standard error:
+
+```text
+warning: SQL Server can still write to the engine password file in <pool>, so a build script could destroy it and make the pool unusable. This usually means that the pool is a folder shared from macOS or Windows. Run only scripts you trust, or use a managed pool (poolBackend: loop-xfs).
+```
+
+- The command goes on, and the exit code and JSON do not change.
+- A build prints it before the first script runs, through the callback it already uses for progress lines.
+- **It cannot trigger the fallback to copy mode.** The fallback catches errors thrown while the managed pool is created. The check runs later, after the engine is up, and it throws nothing.
+
+*Alternative:* fail. Rejected by the maintainer (2026-12-24): a plain pool on a Docker Desktop folder works today and must keep working.
+
+*Not verified:* what Docker Desktop does with owners on a shared macOS folder. Our own runs only show that it accepts a `chown` that Linux refuses. Task 5.2 records whether the warning appears there. Either answer is fine for this design.
+
+### D5. Writing the file
+
+First `init` and `pool upgrade` use the same script: write `credentials.json.new`, set owner 0:0 and mode 0600, flush, rename. Two changes to today's code:
+
+- The first write goes through the temporary file too. Today it writes in place.
+- The script deletes an old `credentials.json.new` and then creates it with `set -C`, which fails if the file exists. SQL Server's user can create a file of that name, and root must not write into it.
+
+If `init` fails, its cleanup also deletes `credentials.json.new`.
+
+### D6. Who reads and writes the file
+
+| Code | Runs as today | Change |
+|---|---|---|
+| First read of `init`, `engine start`, `status`, branch, build, import, export, remove, upgrade (`ReadFileAsync`, work container) | root | None |
+| Re-read after a lock (`ReadThroughEngineAsync`, `docker exec`) | 10001 | Run the exec as root. If it fails, use a work container, as today |
+| `image list` (`grep` in the listing script) | 10001 | Remove the `grep`. When the caller has no parsed file, call `ReadThroughEngineAsync` |
+| Upgrade cleanup (`CleanupScript`) | 10001 | Drop `credentials.json.new` from its list (see below) |
+| `status` looks for `credentials.json.new` | 10001 | None. It tests that the file exists, which needs no access to its content |
+| First write (`WriteAsync`) and upgrade write (`RewriteScript`) | root | New owner (D5) |
+| `DirectoryPool` | root | Skips the file (D3) |
+| Cleanup after a failed `init` | root | Also deletes `credentials.json.new` |
+| `teardown` | root | None |
+
+**Root exec.** `IContainerRuntime` gets an exec that runs as user 0. Only two fixed scripts use it: the read and `Harden`. It checks the SqlBranch label first, like every exec.
+
+**Cost.** Each command's first read already starts one work container, and that stays. The re-read stays one `docker inspect` plus one `docker exec`. Without the root exec, every re-read would start a container.
+
+**Cleanup.** After a kill, `credentials.json.new` belongs to root. The cleanup runs as user 10001 and stops at the first error, so every rerun would fail there. It does not need the file: a rerun always ends with a write, and that write deletes the leftover as root.
+
+**`image list`.** Without the change, the `grep` could no longer read the file and every pool would count as format 1. That matters for a pool with no images: a format newer than this release would go unnoticed. A damaged file on a pool with no format-2 content must still list as format 1 and exit 0, as today.
+
+### D7. Older clients
+
+| Client | Format-1 pool | Format-2 pool |
+|---|---|---|
+| 0.2.2, normal commands | Expected to work: it reads the password as root and creates its folders through the group right on `/pool` | Refused, as today |
+| 0.2.2 `init`, engine container exists | Expected to work, changes no owner | Refused, as today |
+| 0.2.2 `init`, engine container missing | Works, but gives the pool back to user 10001. The next 0.3 `init` or scripted build repairs it | Same change of owner, and only then refused |
+| 0.2.2 scripted build | Runs without a repair. The file is safe if 0.3 repaired the pool and no old `init` undid it | Refused, as today |
+
+"Expected" comes from reading the v0.2.2 source. Task 1.1 runs the released tool.
+
+No new pool format: it would lock out 0.2.2, and it could not stop an old `init` anyway, because that changes the owners before it reads the format.
+
+### D8. A 0.2.x backport stays possible
+
+`Harden`, the check and the `find` in `DirectoryPool` depend only on running a script in a container, so they are written without format-2 types. The upgrade, `image list` and re-read parts exist only in 0.3 and would be left out.
+
+## What a build script can still do
+
+The user guide says this too. A script can still:
+
+- overwrite files that SQL Server's user may write, such as branch records and files under `/pool/engine/secrets`;
+- create new files in the pool, including `mssql.conf` or `credentials.json.new` in the engine folder. A stray `credentials.json.new` makes `status` report an upgrade leftover until someone deletes it;
+- fill the disk.
+
+Any of these can stop the engine or damage a branch. None of them destroys the password. So: run only scripts you trust.
 
 ## Risks / Trade-offs
 
-Task 1.1 gates the chosen layout on real mounts, UID/GID, engine-home initialization, locks and timings. If an image requires arbitrary top-level writes in its home, revisit the layout before implementation (a separate protected credential directory would require a deliberate legacy reader strategy). Never silently fall back to engine ownership. The repair cannot recover credentials already destroyed. Upgrading or discarding a damaged pool is a separate operator decision.
+- **SQL Server may not start with a home folder it does not own.** Not measured yet. Task group 1 tests it before any code is written. If it fails, work stops and the design is revised. There is no fallback to the old owner.
+- **Kernel setting `fs.protected_regular=2`.** In a sticky, group-writable folder it can refuse to open an existing file of another user with "create" intent, even for root. The writer always deletes the old temporary file first, so it does not depend on this. Task 1.1 records the host's value.
+- **A plain pool folder that everyone could write (0777) becomes 1775.** Someone who creates `<pool>/import` by hand on Linux may need `sudo`. The guide says so.

@@ -1,62 +1,94 @@
 ## MODIFIED Requirements
 
 ### Requirement: The credentials file stays private during the upgrade
-The live and temporary credentials MUST be readable and writable only by root. The engine UID MUST be unable to replace either entry or its containing directory. During upgrade the live file MUST contain the complete old or complete new credentials. The password MUST stay out of container arguments, environment variables, logs and upgrade output.
+The rewritten engine credentials MUST be readable and writable only by root, not by the engine's user. The engine password MUST NOT appear in any container argument, environment variable, log, or the output of `pool upgrade`, and at every moment the credentials file MUST hold either the complete old or the complete new content.
 
 #### Scenario: Password sentinel during upgrade
-- **WHEN** on thin and copy pools a recording runtime upgrades format 1 with a sentinel password and pauses before rename
-- **THEN** both files have UID 0 and mode 0600, UID 10001 cannot replace either, upgrade resumes with exit 0, and the sentinel and encoded credential payload are absent from arguments, environment, diagnostic logs and CLI output
+- **WHEN** the engine was initialized with `SQLBRANCH_SA_PASSWORD` set to `Sentinel-Pw-12345!` and the user runs `sqlbranch pool upgrade --yes` with a recording container runtime
+- **THEN** the command exits with code 0, the credentials file belongs to user 0 with mode 600, and no recorded argument, environment value, log line or output stream contains `Sentinel-Pw-12345!`
 
 #### Scenario: Killed while rewriting the credentials
-- **WHEN** on thin and copy pools with branch dev1 the upgrade client is killed at each credential write, sync and rename boundary
-- **THEN** the live bytes match one complete version, image list exits 0, a repeated upgrade exits 0 with no credential temporary file, and branch conn dev1 yields a working connection
+- **WHEN** the client running `sqlbranch pool upgrade --yes` is killed at each step of the credentials rewrite in turn (tested with a fake runtime)
+- **THEN** after each kill `sqlbranch image list` exits with code 0, and running `sqlbranch pool upgrade --yes` again exits 0 and `sqlbranch branch conn dev1` still connects
+
+#### Scenario: Leftover temporary file that belongs to root
+- **WHEN** the clone mode is `thin` or `copy`, an upgrade was killed after it wrote the final credentials to the temporary file and before it replaced the old file, so a temporary file of user 0 with mode 600 is left, and the user runs `sqlbranch pool upgrade --yes` again
+- **THEN** the command exits with code 0, no temporary credentials file is left, and `sqlbranch status --format json` exits 0 with `poolFormat` 2
+
+### Requirement: The upgrade changes only pool metadata
+`pool upgrade --yes` SHALL change only the engine credentials file, the image catalogs, the per-name version-ID records, the branch records, and the owner and mode of the pool's top folder and engine folder. It MUST NOT change, move or delete image data files or manifests, branch data files, attached databases or logins, and MUST NOT stop, restart or reconfigure the engine container.
+
+#### Scenario: Data untouched by the upgrade
+- **WHEN** the clone mode is `thin` or `copy`, the pool uses format 1 with images shop and crm and branches `dev1` (with an open connection) and `old1`, and the user runs `sqlbranch pool upgrade --yes` and then `sqlbranch pool upgrade --yes` again
+- **THEN** both exit 0, and after each the SHA-256 and modification time of every image data file, every `manifest.json` and every branch data file other than `dev1`'s are unchanged, and `dev1`'s data files (open, so the engine writes them in the background) keep their names and sizes
+- **AND** the engine container's start time from `docker inspect` is unchanged, the server logins are unchanged, and `dev1`'s open connection can commit a row
+
+### Requirement: Newer pool formats are refused
+When the pool uses a format above 2, every command that reads the engine credentials MUST exit 1 with `error.code` "operation_failed" before changing any file, and the message SHALL name the pool's format and tell the user to update the `sqlbranch` tool and the SqlBranch.Testing package.
+
+#### Scenario: Pool from a newer release
+- **WHEN** the pool says it uses format 3 and the user runs `sqlbranch branch list`
+- **THEN** the command exits with code 1, `error.code` is "operation_failed", and the message names format 3 and says to update `sqlbranch` and SqlBranch.Testing
+
+#### Scenario: Empty pool from a newer release
+- **WHEN** the clone mode is `thin` or `copy`, the pool says it uses format 3, holds no image, and the user runs `sqlbranch image list`
+- **THEN** the command exits with code 1, `error.code` is "operation_failed", and the message names format 3
 
 ## ADDED Requirements
 
-### Requirement: Init protects the credential path
-On thin and copy pools, successful init MUST protect the credential and both mount paths to it before the pool is used for builds. Init MUST preserve write access needed for SQL Server data and logs. If permissions cannot be enforced, init MUST fail with operation_failed.
+### Requirement: SQL cannot destroy the engine password file
+On storage that enforces file ownership, after `sqlbranch init` exits 0 and while `image build` runs scripts, post-scripts or a BACPAC import, SQL that runs in the engine MUST NOT be able to overwrite, delete, rename or replace the engine credentials file. SQL Server SHALL still be able to create its own files, and every command SHALL keep working.
 
-#### Scenario: Fresh engine and restarted engine
-- **WHEN** init creates a plain copy pool or a loop-xfs thin pool, then the managed engine stops and starts
-- **THEN** init and start exit 0, UID 10001 cannot open the credential for writing through /pool/engine or /var/opt/mssql, create credentials.json.new there, unlink the live file or rename /pool/engine, and a script build creating a table and a branch insert both succeed
+#### Scenario: Script backs up over the password file
+- **WHEN** the clone mode is `thin` (`loop-xfs` pool) or `copy` (`plain` pool on a Linux file system), and `sqlbranch image build shopdev --from-scripts db` runs a script with `BACKUP DATABASE` of its own database to `/pool/engine/credentials.json`, and in a second build to `/var/opt/mssql/credentials.json`
+- **THEN** each build exits with code 1 and `error.code` is "script_failed"
+- **AND** the SHA-256 of the credentials file is unchanged and `sqlbranch status` exits with code 0
 
-#### Scenario: Mount ignores mode changes
-- **WHEN** the fake runtime reports success for ownership changes but the final access check still permits a credential write by UID 10001 in thin or copy mode
-- **THEN** init exits 1 with operation_failed and does not report a ready pool
+#### Scenario: Owner and rights after init
+- **WHEN** the clone mode is `thin` (`loop-xfs` pool) or `copy` (`plain` pool on a Linux file system) and `sqlbranch init` exits with code 0 on a new pool
+- **THEN** the credentials file belongs to user 0 with mode 600
+- **AND** as the engine's user, writing to it, deleting it, renaming it and renaming its folder in the pool all fail
 
-### Requirement: Repair existing pools without a format change
-Patched init MUST repair an existing marked pool without rotating its password or rewriting its format or upgrade state. Repeat and concurrent repairs MUST converge, including after interruption. Repair MUST refuse invalid credentials and unsafe path types without modifying their referents.
+#### Scenario: Normal work after init
+- **WHEN** the clone mode is `thin` or `copy`, `sqlbranch init` ran on a new pool, and the user runs `sqlbranch engine stop`, `sqlbranch engine start`, `sqlbranch image build shopdev --from-scripts db`, `sqlbranch branch create dev1 --from shopdev` and `sqlbranch branch reset dev1`
+- **THEN** every command exits with code 0
 
-#### Scenario: Repair matrix
-- **WHEN** patched init runs twice on legacy permissions for each combination of thin or copy mode and format 1, format 2 done or format 2 running, with a valid stored password
-- **THEN** both repairs complete with the same credential bytes, mode 0600 and root owner, the second performs no credential replacement, and the original password still authenticates
+### Requirement: Existing pools are repaired
+`sqlbranch init` on an existing pool, and every `image build` that runs scripts, post-scripts or a BACPAC import, SHALL repair the protection of the credentials file before repository SQL runs. The repair MUST NOT change the content of the credentials file or the pool format, and running it again SHALL change nothing. If the credentials file or its folder is a symbolic link, the command MUST fail, name the path, and leave the link's target unchanged.
 
-#### Scenario: Overlap with upgrade and interruption
-- **WHEN** on thin and copy pools two init repairs overlap a patched upgrade paused before its credential rename, and a repair worker is killed before or after each of its filesystem mutations
-- **THEN** no live writer loses its temporary file, the credential always parses with the original password, and retrying init and upgrade ends in format 2 done with root-only credentials and no credential temp
+#### Scenario: Init repairs a pool made by 0.2.2
+- **WHEN** the clone mode is `thin` or `copy`, the credentials file belongs to user 10001 as 0.2.2 left it, the pool uses format 1, format 2, or format 2 with an unfinished upgrade, and the user runs `sqlbranch init` twice
+- **THEN** both exit with code 0, the credentials file belongs to user 0 with mode 600, and its SHA-256 is the same as before
 
-#### Scenario: Damaged file or unsafe name
-- **WHEN** in thin or copy mode a marked pool has malformed credentials, or its engine directory or credential name is a symlink to a sentinel, or the live credential has a second hard link
-- **THEN** init exits 1 with operation_failed, preserves the damaged bytes or sentinel contents and owner, and never generates a replacement password
+#### Scenario: Build repairs a pool without init
+- **WHEN** the clone mode is `thin` or `copy`, the credentials file belongs to user 10001, `sqlbranch init` was not run again, and a script of `sqlbranch image build shopdev --from-scripts db` runs `BACKUP DATABASE` to `/pool/engine/credentials.json`
+- **THEN** the build exits with code 1, `error.code` is "script_failed", the SHA-256 of the credentials file is unchanged, and the file belongs to user 0
 
-### Requirement: Authoritative reads on protected pools
-Credential-dependent commands MUST read protected formats 1 and 2 with the engine running or via the existing offline reader. A successful post-lock read on a running managed engine MUST start zero work containers. Failure of that exec MUST allow the root work-container fallback. An unreadable file MUST NOT be treated as absent or format 1.
+#### Scenario: Repair killed half-way
+- **WHEN** the repair is stopped after each of its steps in turn (tested by running the real script with one command replaced by a failing one)
+- **THEN** the content of the credentials file is unchanged after each stop, and the next run of the repair completes
 
-#### Scenario: Read after a branch lock
-- **WHEN** a fake runtime changes format 1 to format 2 running between the initial read and the post-lock read of branch create or reset on a thin or copy pool
-- **THEN** the command exits 3 with pool_upgrade_required before modifying the branch, and the successful re-read records one exec and zero work-container runs
+#### Scenario: Symbolic link instead of the password file
+- **WHEN** the clone mode is `thin` or `copy`, `/pool/engine/credentials.json` is a symbolic link to another file in the pool that holds valid credentials and belongs to user 10001, and the user runs `sqlbranch init`
+- **THEN** with an existing engine container the command exits with code 1 and `error.code` "operation_failed", and with no engine container it exits with code 1 and `error.code` "init_failed"
+- **AND** the message names `/pool/engine/credentials.json`, and the owner, mode and content of the link's target are unchanged
 
-#### Scenario: Read fallback and empty catalog
-- **WHEN** image list runs against an empty format-2 thin or copy pool and its credential exec is unavailable with no earlier parsed credentials
-- **THEN** the read-only root fallback returns format 2 and listing succeeds, while injecting a permission failure into that fallback produces exit 1 instead of a format-1 listing
+#### Scenario: Damaged password file
+- **WHEN** the clone mode is `thin` or `copy`, the credentials file holds `not json`, and the user runs `sqlbranch init`
+- **THEN** with an existing engine container the command exits with code 1 and `error.code` "operation_failed", and with no engine container it exits with code 1 and `error.code` "init_failed"
+- **AND** the file still holds `not json`
 
-### Requirement: Seal published pool records
-After successful init repair or publication, branch records, image catalogs, sealed manifests and per-name version-ID records MUST deny direct writes by SQL Server. Patched CLI writers MUST still be able to publish valid successors.
+### Requirement: Warn when the storage cannot protect the password file
+When the engine's user can still write to the credentials file after the repair, `sqlbranch init` and an `image build` that runs scripts, post-scripts or a BACPAC import SHALL print a warning on standard error and go on. The warning SHALL name the pool, say that a build script could destroy the engine password file, and name `poolBackend: loop-xfs`. It MUST NOT change the exit code, the JSON output or the choice of clone mode.
 
-#### Scenario: Existing and newly published records
-- **WHEN** patched init repairs a thin or copy pool containing shop and branch dev1, followed by branch reset and, on format 2, a shop replacement build
-- **THEN** each published branch.json, manifest.json and, where present, catalog.json and .ids/shop has mode 0444 and denies a direct writable open by UID 10001, reset exits 0 and the format-2 catalog and ID record describe the new current version
+#### Scenario: Plain pool that ignores ownership
+- **WHEN** `poolBackend` is `plain`, the storage accepts changes of owner but the engine's user can still open the credentials file for writing (tested with a fake runtime), and the user runs `sqlbranch init --format json`, then runs it again
+- **THEN** both exit with code 0, standard error of each contains "engine password file" and `poolBackend: loop-xfs`, and standard output parses as JSON
 
-#### Scenario: Retried publication
-- **WHEN** a branch, catalog or ID writer is killed after sealing its temporary file and before rename on a thin or copy pool of a format that uses that record
-- **THEN** the previous published record still parses and retry under its lock publishes the complete successor at mode 0444
+#### Scenario: No fallback to copy mode
+- **WHEN** `poolBackend` is `auto`, the managed pool was created, and the check on the credentials file says the engine's user can still write it (tested with a fake runtime)
+- **THEN** `sqlbranch init` exits with code 0, reports backend `loop-xfs` and clone mode `thin`, prints the warning, and does not print "Falling back to copy mode"
+
+#### Scenario: Build on such a pool
+- **WHEN** the clone mode is `copy`, the engine's user can still write the credentials file after the repair (tested with a fake runtime), and the user runs `sqlbranch image build shopdev --from-scripts db`
+- **THEN** the warning is on standard error before the first script runs, and the command exits with code 0
