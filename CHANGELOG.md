@@ -22,7 +22,7 @@ Pool format upgrade and image refresh ship together in this release.
   It gives no hint to upgrade. With the engine stopped, 0.2.x `branch list`
   exits 3 `engine_stopped` as before.
 
-- **With the engine running, 0.2.2 `image list` and `image export` still run on
+- **With the engine running, 0.2.x `image list` and `image export` still run on
   an upgraded pool but read only the first version of an image.** After
   `image build --replace` they list and export that first, older version, not
   the current one. Once `image prune` removes it, the name no longer shows in
