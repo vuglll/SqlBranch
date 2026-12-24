@@ -219,6 +219,14 @@ public sealed class SettingsLoaderTests : IDisposable
         Assert.Throws<ConfigException>(() => Load());
     }
 
+    // GHSA-r5w3-c3gf-w53h: before YamlDotNet 18.1.2 this file ended the process with a stack overflow.
+    [Fact]
+    public void A_key_that_contains_itself_is_a_config_error()
+    {
+        RepoFile("? &a [*a]\n: x\n");
+        Assert.Throws<ConfigException>(() => Load());
+    }
+
     [Fact]
     public void A_list_at_the_top_is_a_config_error()
     {
