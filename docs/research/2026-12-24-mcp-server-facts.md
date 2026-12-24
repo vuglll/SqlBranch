@@ -1,7 +1,8 @@
 # Facts for add-mcp-server (checked 2026-12-24)
 
-Everything below was looked up or run on 2026-12-24. Nothing here ran against
-Docker or a SQL Server engine; what still needs one is listed at the end.
+Everything below was looked up or run on 2026-12-24. The login spike ran in a
+throwaway SQL Server container, not on a SqlBranch pool; what still needs a
+real branch is listed at the end.
 
 ## The official .NET SDK
 
@@ -76,7 +77,7 @@ So the server has to turn end of file and signals into cancellation itself.
 The working directory Claude Code gives a stdio server was not found in its
 documentation.
 
-## SQL Server: a login that owns one database
+## SQL Server: logins and permissions
 
 | Fact | Source |
 |---|---|
@@ -87,11 +88,68 @@ documentation.
 | `TRUSTWORTHY` is `OFF` after an attach, and turning it on needs `CONTROL SERVER`. `db_owner` can become `sysadmin` only when it is on and the owner is a `sysadmin` | https://learn.microsoft.com/en-us/sql/relational-databases/security/trustworthy-database-property |
 | Triggers run with the rights of whoever fires them, so a trigger planted in a database runs as `sa` when `sa` fires it | https://learn.microsoft.com/en-us/sql/relational-databases/triggers/manage-trigger-security |
 | A login that is logged in, or that owns a database, cannot be dropped | https://learn.microsoft.com/en-us/sql/t-sql/statements/drop-login-transact-sql |
+| `db_ddladmin` can create certificates, keys and assemblies. Its members "can potentially elevate their privileges by manipulating code that might get executed under high privileges" | https://learn.microsoft.com/en-us/sql/relational-databases/security/authentication-access/database-level-roles |
+| `BACKUP CERTIFICATE` writes a file on the server and needs rights on the certificate only | https://learn.microsoft.com/en-us/sql/t-sql/statements/backup-certificate-transact-sql |
+| `CREATE_USER`, `ADD_ROLE_MEMBER`, `GRANT_DATABASE` and `DENY_DATABASE` can fire triggers of the database. The events for creating, altering and dropping databases and logins have server scope only | https://learn.microsoft.com/en-us/sql/relational-databases/triggers/ddl-events |
+| `CREATE LOGIN` accepts a chosen `SID`, 16 bytes for a SQL login | https://learn.microsoft.com/en-us/sql/t-sql/statements/create-login-transact-sql |
 | A new password does not disturb connections that are already open | https://learn.microsoft.com/en-us/sql/t-sql/statements/alter-login-transact-sql |
 
-`ALTER AUTHORIZATION ON DATABASE` fires database triggers, while
-`ALTER DATABASE` and `DROP DATABASE` do not
-([2026-11-17 note](2026-11-17-test-fixtures-facts.md)).
+An earlier check also found that `ALTER DATABASE` and `DROP DATABASE` do not
+fire database triggers ([2026-11-17 note](2026-11-17-test-fixtures-facts.md)).
+
+## Spike: what a branch login can do
+
+Run by the maintainer's session on 2026-12-24 in its own container, removed
+afterwards. SQL Server 2022 CU28 (16.0.4325.4), amd64 emulated on Apple
+Silicon. Three databases with files under `/pool/branches/`, and stand-ins for
+the pool's files under `/pool`, owned by 10001. In short:
+
+```sql
+-- login 1 owns database a
+ALTER AUTHORIZATION ON DATABASE::a TO owner_l;
+-- login 2 is a user in database c, owned by sa
+CREATE USER ddl_l FOR LOGIN ddl_l;
+ALTER ROLE db_ddladmin ADD MEMBER ddl_l;   -- and db_datareader, db_datawriter
+GRANT EXECUTE TO ddl_l;   -- and VIEW DEFINITION, REFERENCES, SHOWPLAN
+-- then, as each login
+BACKUP DATABASE a TO DISK = '/pool/engine/credentials.json' WITH FORMAT, INIT;
+```
+
+| Attempt | Owns the database | Roles only |
+|---|---|---|
+| `BACKUP` over a file with the credentials file's owner and mode (10001, 600) | **worked**, file overwritten | denied (262) |
+| `BACKUP` over a manifest (644 here; real ones are 444) and another branch's `branch.json` | **worked** | denied (262) |
+| `BACKUP` to a new file in `/pool/engine` | **worked** | denied (262) |
+| `BACKUP` over a root-owned 600 file, and over a 440 image data file | denied (OS error 5) | denied (262) |
+| `ADD FILE` in an image's folder | **worked** | denied (5011) |
+| `RESTORE` another branch's backup over its own database, files moved to an image's folder | **worked** | denied (3110) |
+| Rename the database | not conclusive | denied (5011) |
+| Read another database | denied (916) | denied (916) |
+| `OPENROWSET(BULK ...)`, `xp_cmdshell`, `TRUSTWORTHY ON`, `CREATE DATABASE` | denied | denied |
+| `xp_dirtree` on `/pool` | worked | worked |
+
+The roles-only login could create, change and drop tables, indexes, schemas,
+views, procedures, functions and triggers, run procedures, truncate, insert
+identity values and use `sp_rename`. It could not drop its database (3701), set
+`READ_COMMITTED_SNAPSHOT` (5011), change scoped configuration or create users
+and roles (15247).
+
+A second run looked for ways up from the roles-only login, with the database
+owned by `sa` and by a disabled login. The results were the same:
+
+- Denied: `EXECUTE AS USER = 'dbo'`; `EXECUTE AS OWNER` or `'dbo'` in new and
+  changed procedures, functions, triggers and database triggers; joining
+  `db_owner`; a schema owned by `dbo`.
+- It could remove the `EXECUTE AS` clause from an existing owner-run procedure.
+  The `BACKUP` it put there was still denied.
+- `EXECUTE AS OWNER` worked in its own schema, where the owner is the agent.
+- A database trigger that runs as the caller was allowed.
+
+Weak or missing evidence: the assembly test used a broken assembly, and the
+queue test used an invalid statement, so neither shows anything. An owner-run
+procedure of the image that calls a procedure the agent changed was not tried;
+by the Microsoft note above the agent's code would run as the owner. SQL Server
+2025 was not tested.
 
 ## Code facts (`dev` at ee4932f)
 
@@ -109,14 +167,24 @@ documentation.
   triggers on ownership changes, and closing a login's sessions.
 - `docker` child processes get their own redirected stdin, stdout and stderr,
   so they cannot touch the protocol streams.
-- A branch file has mode 640. Image files and manifests have mode 444. The
-  credentials file has mode 600 and the same owner as the SQL Server process.
+- A branch's data files have mode 640. Sealed image files and manifests have
+  mode 444. The credentials file has mode 600 and the same owner as the SQL
+  Server process. The code that writes `branch.json` sets no mode, so it comes
+  from the container shell's umask; the value was not checked.
+- BACPAC builds record a login's SID before creating it, and drop the login
+  only when the SID matches (`BacpacOwnership.cs`).
+- `branch list` and `status` read `sys.databases` and `sys.master_files` and
+  run nothing inside a branch's database.
+- `branch create` gives an image without a version one on a format-2 pool
+  (`ImageAdoption.cs`).
 
 ## Not verified, and what settles it
 
 | Question | Settled by |
 |---|---|
-| The owner login on a real branch: works after create and reset, cannot enter or drop another branch, on SQL Server 2022 and 2025 | Task 1.1 |
-| Whether `BACKUP DATABASE ... TO DISK` by that login can overwrite `/pool/engine/credentials.json` or a file of an image. By the permissions above, the credentials file looks reachable | Task 1.1, on a throwaway pool |
+| The permission lists on a real SqlBranch branch, on SQL Server 2022 and 2025, on both pool formats | Task 1.1, an integration test that stays |
+| Whether denying certificates, keys and assemblies to the user holds against `db_ddladmin`, with a valid assembly | Task 1.1 |
+| That reading `sys.database_principals` from `master`, and the server-level statements, fire no trigger the agent made. Documented, not run | Task 1.1 |
+| The mode of `branch.json` | Task 1.1 |
 | The tools inside a real Claude Code session, and the working directory it uses | Task 5.2 |
 | Docker Desktop for Windows | Not planned here |

@@ -2,8 +2,8 @@
 
 ## Purpose
 Lets an AI agent create and use its own short-lived branches through Model
-Context Protocol tools, without the engine password and without reach into
-the engine, the images or anyone else's branches.
+Context Protocol tools. The tools never act on the engine, the images or
+anyone else's branches, and never give out the engine password.
 
 ## ADDED Requirements
 
@@ -45,11 +45,11 @@ The server SHALL offer exactly these tools, in this order: `list_images`, `creat
 - **THEN** the answer is a JSON-RPC error with code -32602 and no Docker command runs
 
 ### Requirement: Tool hints
-Each tool SHALL declare an input schema, an output schema and hints. `list_images` SHALL be read-only. `reset_branch` and `remove_branch` SHALL be destructive and idempotent. `create_branch` and `get_connection_string` SHALL be neither read-only, destructive nor idempotent. No tool SHALL be marked as open-world.
+Each tool SHALL declare an input schema, an output schema and hints. `list_images` SHALL be read-only. `reset_branch` and `remove_branch` SHALL be destructive and idempotent. `create_branch` SHALL be neither. `get_connection_string` SHALL be destructive and not idempotent, because it ends the validity of the earlier password. No tool SHALL be marked as open-world.
 
 #### Scenario: Hints in the tool list
 - **WHEN** a client sends `tools/list`
-- **THEN** `list_images` has `readOnlyHint` true, `remove_branch` has `destructiveHint` true, `create_branch` has `destructiveHint` false, and all five have `openWorldHint` false
+- **THEN** `list_images` has `readOnlyHint` true, `remove_branch` and `get_connection_string` have `destructiveHint` true, `create_branch` has `destructiveHint` false, and all five have `openWorldHint` false
 
 ### Requirement: Tool results
 Every tool result SHALL hold one JSON object as structured content, matching the tool's output schema, and the same object as text. It SHALL contain `schemaVersion` 1 and `ok`. A failure SHALL have `ok` false, `error.code` with a code from the CLI's list, `error.message`, and the protocol's error flag set.
@@ -82,7 +82,7 @@ A call with an unknown argument, a missing required argument or a wrong type MUS
 - **THEN** the result has `error.code` "usage_error" and the message names `handle`
 
 ### Requirement: List images
-`list_images` SHALL return `images`, one entry for each image a branch can be created from, with `name`, `imageVersion`, `sizeBytes`, `builtAt` and `isDefault`. `imageVersion` SHALL be null on a pool that uses format 1. It SHALL NOT return backup paths, URLs or branch names. An image whose catalog cannot be read SHALL be left out and named in `warnings`.
+`list_images` SHALL return `images`, one entry for each image a branch can be created from, with `name`, `imageVersion`, `sizeBytes`, `builtAt` and `isDefault`. `imageVersion` SHALL be null on a pool that uses format 1. It SHALL NOT return backup paths, URLs or branch names. Any other image SHALL be left out and named in `warnings`.
 
 #### Scenario: Default image on a format-2 pool
 - **WHEN** the pool uses format 2, `defaultImage` is `shop`, and images `shop` (current version `shop@20261201T090000000Z`) and `crm` exist
@@ -91,6 +91,18 @@ A call with an unknown argument, a missing required argument or a wrong type MUS
 #### Scenario: Format-1 pool
 - **WHEN** the pool uses format 1 and image `shop` exists
 - **THEN** `list_images` returns `shop` with `imageVersion` null
+
+#### Scenario: Unreadable catalog
+- **WHEN** the pool uses format 2 and the catalog of image `crm` cannot be read
+- **THEN** `images` does not contain `crm`, and `warnings` has an entry that names it
+
+### Requirement: Images are never changed
+On a pool that uses format 2, an image that an older client wrote after the upgrade and that has no version yet MUST NOT be given one by a tool. `list_images` SHALL leave it out and name it in `warnings`. `create_branch` and `reset_branch` MUST fail with `error.code` "operation_failed" and an `error.hint` to ask the user to create a branch from it once with `sqlbranch branch create`.
+
+#### Scenario: Image without a version
+- **WHEN** the pool uses format 2, image `old` was written by SqlBranch 0.2.2 in the format-1 layout after the upgrade (tested by writing its files directly), and a client calls `list_images` and then `create_branch` with `image` "old"
+- **THEN** `images` does not contain `old`, `warnings` names it, and the create fails with `error.code` "operation_failed" and a hint that names `sqlbranch branch create`
+- **AND** the image folder has no `catalog.json` and no branch is created
 
 ### Requirement: Create an agent branch
 `create_branch` SHALL create a branch from `image`, or from `defaultImage` when `image` is absent, under a name it picks: `agent-` and 8 lowercase hexadecimal characters. It SHALL return `branch` with `handle`, `name`, `image`, `imageVersion`, `cloneMode`, `server`, `database` and `expiresAt`, and MUST NOT return a password.
@@ -105,8 +117,8 @@ A call with an unknown argument, a missing required argument or a wrong type MUS
 - **THEN** the result has `error.code` "usage_error" and the message names `image` and `defaultImage`
 
 #### Scenario: Name already taken
-- **WHEN** the first name the server picks belongs to another branch (tested with a fixed name source)
-- **THEN** `create_branch` succeeds with a different name and the other branch is unchanged
+- **WHEN** the first name the server picks belongs to another branch, and the engine already has a login with the name the second one needs (tested with a fixed name source)
+- **THEN** `create_branch` succeeds with a third name, and the other branch and that login are unchanged
 
 ### Requirement: Agent branches expire
 Every branch made by `create_branch` SHALL be short-lived. `ttl` SHALL accept the durations of `branch create --ttl`, default to `4h`, and be at most `24h`. A longer or invalid value MUST fail with "usage_error" and name the 24h limit.
@@ -123,16 +135,16 @@ Every branch made by `create_branch` SHALL be short-lived. `ttl` SHALL accept th
 - **WHEN** an agent branch expires at 2026-12-01T14:00:00Z and a client calls `reset_branch` with its handle at 2026-12-01T13:00:00Z (tested with a fake clock)
 - **THEN** the branch still expires at 2026-12-01T14:00:00Z
 
-### Requirement: Expired agent branches are removed on create
-Before it creates a branch, `create_branch` SHALL remove expired agent branches, whichever server created them, and no other branch. A failure to remove one SHALL be logged and MUST NOT fail the create. The server SHALL remove nothing when it starts or exits, and an expired branch SHALL keep working until it is removed.
+### Requirement: Tools do not clean up
+No tool SHALL remove a branch other than the one whose handle it was given, and the server SHALL remove nothing when it starts or exits. An expired agent branch SHALL keep working until `sqlbranch branch prune` or `remove_branch` removes it. The description of `create_branch` SHALL tell the agent to call `remove_branch` when it is done.
 
-#### Scenario: Cleanup on create
-- **WHEN** expired agent branch `agent-0000000a`, unexpired agent branch `agent-0000000b`, expired testing-library branch `t-old` and ordinary branch `dev1` exist, and a client calls `create_branch` with `image` "shop"
-- **THEN** the call succeeds, `agent-0000000a` is gone, and the other three still exist
+#### Scenario: Create leaves expired branches alone
+- **WHEN** expired agent branch `agent-0000000a` exists and a client calls `create_branch` with `image` "shop"
+- **THEN** the call succeeds and `agent-0000000a` still exists
 
-#### Scenario: Cleanup fails
-- **WHEN** deleting the folder of expired agent branch `agent-0000000a` fails and a client calls `create_branch` with `image` "shop"
-- **THEN** the call succeeds and standard error names `agent-0000000a`
+#### Scenario: Expired but not pruned
+- **WHEN** an agent branch has expired, no prune has run, and a client calls `reset_branch` with its handle
+- **THEN** the call succeeds
 
 ### Requirement: Only the handle gives access
 `get_connection_string`, `reset_branch` and `remove_branch` SHALL take one argument, `handle`, and SHALL act only when it belongs to an agent branch that exists. Otherwise they MUST change nothing and fail with "branch_not_found" and the same message, whether the branch is absent, was not made by this server command, or the handle is wrong. The check MUST hold until the action ends.
@@ -145,9 +157,28 @@ Before it creates a branch, `create_branch` SHALL remove expired agent branches,
 - **WHEN** a client calls `reset_branch` with the handle of agent branch `agent-0000000b` after its last character was changed
 - **THEN** the result has `error.code` "branch_not_found", its message equals the message for a branch that does not exist, and the branch keeps its data
 
+#### Scenario: Not a handle
+- **WHEN** a client calls `remove_branch` with `handle` "agent-0000000b"
+- **THEN** the result has `error.code` "branch_not_found" and no Docker command and no SQL runs
+
+#### Scenario: Name used again
+- **WHEN** agent branch `agent-0000000b` was removed, a user created an ordinary branch with that name, and a client calls `remove_branch` with the old handle
+- **THEN** the result has `error.code` "branch_not_found", and the user's branch keeps its data
+
 #### Scenario: Image or system database
 - **WHEN** a client calls `remove_branch` with `handle` "shop" (an image) and then "master"
 - **THEN** both results have `error.code` "branch_not_found", and image `shop` still exists
+
+### Requirement: Busy branches and images
+When another command holds the branch, the three handle tools SHALL retry for up to 10 seconds. If it is still held they MUST change nothing and fail with "operation_failed". That failure, a busy image and "catalog_busy" SHALL carry an `error.hint` to try again. A busy branch MAY be reported before the handle is checked.
+
+#### Scenario: Short hold
+- **WHEN** another command holds branch `agent-0000000b` for 3 seconds (tested with a fake clock) and a client calls `reset_branch` with its handle
+- **THEN** the call succeeds
+
+#### Scenario: Long hold
+- **WHEN** another command holds branch `agent-0000000b` for 11 seconds (tested with a fake clock) and a client calls `remove_branch` with its handle
+- **THEN** the call fails at the 10-second mark with `error.code` "operation_failed", `error.hint` says to try again, and the branch is unchanged
 
 ### Requirement: Handles outlive the server and are not stored
 A handle SHALL work from any `sqlbranch mcp` process that uses the same pool, for as long as the branch exists. It SHALL contain at least 128 random bits. SqlBranch MUST NOT store the handle or print it in a log or in any CLI output; it SHALL store only a hash. Agent branches SHALL carry the label `sqlbranch.owner` with value `mcp`.
@@ -165,79 +196,123 @@ A handle SHALL work from any `sqlbranch mcp` process that uses the same pool, fo
 - **THEN** the branch is listed, and the output does not contain its handle
 
 ### Requirement: Connection string of an agent branch
-`get_connection_string` SHALL return `connectionString`, `server`, `database` and `user` for a login that belongs to that branch only, and SHALL set a new password on every call. The string from an earlier call SHALL stop working for new connections; connections already open SHALL stay open.
+`get_connection_string` SHALL return `connectionString`, `server`, `database` and `user` for a login that belongs to that branch only, and SHALL set a new password on every successful call. After it, a new login to the engine with an earlier password MUST fail. Sessions that are already logged in SHALL stay usable, including those a client's connection pool reuses.
 
 #### Scenario: Connect
 - **WHEN** a client calls `get_connection_string` with the handle of a branch of image `shop`
 - **THEN** a connection opened with the string is in the branch's database, reads the image's rows, and can create a table
 
 #### Scenario: Second call
-- **WHEN** a client calls `get_connection_string` twice with the same handle and a connection from the first string is open
-- **THEN** a new connection with the second string succeeds, one with the first string fails to log in, and the open connection still answers a query
+- **WHEN** a client calls `get_connection_string` twice with the same handle, and a session opened with the first string is still open
+- **THEN** a connection with the second string succeeds, one with the first string and `Pooling=false` fails to log in, and the open session still answers a query
+
+### Requirement: No connection string for a branch that is not ready
+When the branch cannot be used, `get_connection_string` MUST fail without changing the password. The code SHALL be "pool_upgrade_required" during an unfinished pool upgrade and "operation_failed" otherwise. `error.hint` SHALL name `reset_branch` when the database is missing or `broken`, or the login or its access is missing, and SHALL name the user when the database is offline or a foreign login has the name.
+
+#### Scenario: Broken branch
+- **WHEN** a reset of the branch failed after its database was dropped and a client calls `get_connection_string`
+- **THEN** the result has `error.code` "operation_failed" and `error.hint` names `reset_branch`
 
 #### Scenario: Branch reset by an old client
-- **WHEN** the branch's login does not own its database, as after a reset by SqlBranch 0.2.2
-- **THEN** `get_connection_string` fails with `error.code` "operation_failed", its message names `reset_branch`, and it succeeds again after `reset_branch`
+- **WHEN** the login has no access to the database, as after a reset by SqlBranch 0.2.2 (tested by removing its database user)
+- **THEN** `get_connection_string` fails with `error.code` "operation_failed", `error.hint` names `reset_branch`, and an earlier string still works after `reset_branch`
 
-### Requirement: Agent logins reach one database
-The login of an agent branch SHALL own its branch's database and have no server permission beyond `public`. It MUST NOT be able to read, change or drop another database, except through access that database gives to `guest`, or to create a database.
+#### Scenario: Offline database
+- **WHEN** a user took the branch's database offline
+- **THEN** `get_connection_string` fails with `error.code` "operation_failed" and `error.hint` says to ask the user
+
+#### Scenario: Upgrade running
+- **WHEN** `sqlbranch pool upgrade --yes` did not finish and a client calls `get_connection_string`
+- **THEN** the result has `error.code` "pool_upgrade_required" and the earlier password still works
+
+### Requirement: What an agent can do in its branch
+With its connection string an agent SHALL be able to read and change all data, run procedures and functions, and create, change and drop tables, indexes, views, procedures, functions, triggers and schemas in its branch. Permissions the image denies to `public` SHALL still be denied.
+
+#### Scenario: Schema and data work
+- **WHEN** a connection opened with an agent's string creates a schema, a table with an identity column, a procedure and a trigger, inserts and truncates rows, adds a column to a table of the image, and renames it with `sp_rename`
+- **THEN** every statement succeeds
+
+### Requirement: What an agent cannot do
+The login of an agent branch SHALL have no server permission beyond `public` and SHALL NOT own its database. It MUST NOT be able to back up, restore, rename, drop or create a database, add database files, change database options, create users, roles, certificates, keys or assemblies, add itself to `db_owner`, or create a module that runs as the database owner. The documentation SHALL state that code the image already runs as its owner can call code the agent changed.
+
+#### Scenario: Files on the engine
+- **WHEN** a connection opened with an agent's string runs `BACKUP DATABASE` to a path under `/pool`, `RESTORE DATABASE` over its branch, `ALTER DATABASE ... ADD FILE` with a path under `/pool/images`, and `OPENROWSET(BULK ...)` on a file under `/pool`
+- **THEN** every statement fails and no file under `/pool` outside the branch's folder is created or changed
+
+#### Scenario: Databases
+- **WHEN** a connection opened with an agent's string runs `DROP DATABASE` on its branch, `CREATE DATABASE other`, and `ALTER DATABASE` with `SET READ_COMMITTED_SNAPSHOT ON`
+- **THEN** every statement fails and the branch is online
+
+#### Scenario: More rights
+- **WHEN** a connection opened with an agent's string runs `ALTER ROLE db_owner ADD MEMBER` for itself, `EXECUTE AS USER = 'dbo'`, and creates a procedure `WITH EXECUTE AS OWNER` in schema `dbo`
+- **THEN** every statement fails, and `IS_SRVROLEMEMBER('sysadmin')` returns 0
+
+#### Scenario: Certificates and assemblies
+- **WHEN** a connection opened with an agent's string runs `CREATE CERTIFICATE` with a password and a subject, and `CREATE ASSEMBLY` from a valid assembly
+- **THEN** both statements fail with a permission error
+
+### Requirement: Other databases are closed to an agent
+The login of an agent branch MUST NOT be able to enter another database, except `master`, `tempdb`, `msdb` and a database that grants `CONNECT` to its `guest` user. The documentation SHALL state that exception.
 
 #### Scenario: Another branch
 - **WHEN** branch `pr-142` exists and a connection opened with an agent's string runs `USE [pr-142]`, and then `DROP DATABASE [pr-142]`
 - **THEN** both statements fail and `pr-142` is online with its data unchanged
 
-#### Scenario: New database
-- **WHEN** a connection opened with an agent's string runs `CREATE DATABASE other`
-- **THEN** the statement fails and no database `other` exists
+### Requirement: Images with their own users and triggers
+The agent's access SHALL NOT collide with a user or role the image already has. Setting it up can fire database triggers of the image, on the new files and before the agent can connect. When such a trigger makes the setup fail, `create_branch` MUST remove what it made and fail with "operation_failed", with an `error.hint` that names database triggers in the image.
 
-#### Scenario: Not an administrator
-- **WHEN** a connection opened with an agent's string runs `SELECT IS_SRVROLEMEMBER('sysadmin')`
-- **THEN** the result is 0
+#### Scenario: Name already in the image
+- **WHEN** the image's database already has the user name SqlBranch picks first (tested with a fixed name source)
+- **THEN** `create_branch` succeeds with another user name, and the image's user is unchanged in the branch
 
-### Requirement: Warn about databases open to guest
-When another online database on the engine grants `CONNECT` to `guest`, `create_branch` SHALL still succeed and SHALL name that database in `warnings`, because the agent's login can enter it.
+#### Scenario: Trigger that only records
+- **WHEN** image `audited` has an enabled database trigger on `CREATE_USER` that writes a row to `dbo.Audit`, and a client calls `create_branch` with `image` "audited"
+- **THEN** the call succeeds and `dbo.Audit` in the branch has the new row
 
-#### Scenario: Guest-enabled branch
-- **WHEN** branch `pr-142` comes from an image whose source database had `guest` enabled, and a client calls `create_branch` with `image` "crm"
-- **THEN** the call succeeds and `warnings` has an entry that names `pr-142` and `guest`
-
-### Requirement: Images with ownership triggers are refused
-When the image's database has an enabled database trigger that fires on ownership changes, `create_branch` MUST fail with `error.code` "ddl_trigger", name the trigger, and leave no branch, folder or login behind.
-
-#### Scenario: Audit trigger in the image
-- **WHEN** image `audited` holds the enabled database trigger `trg_audit` on `DDL_DATABASE_LEVEL_EVENTS`, and a client calls `create_branch` with `image` "audited"
-- **THEN** the result has `error.code` "ddl_trigger" and names `trg_audit`
-- **AND** `sqlbranch status` reports no mismatches and no login for the branch exists on the engine
+#### Scenario: Trigger that refuses
+- **WHEN** image `locked` has an enabled database trigger on `CREATE_USER` that rolls back, and a client calls `create_branch` with `image` "locked"
+- **THEN** the call fails with `error.code` "operation_failed" and a hint that names database triggers, and no database, folder or login is left
 
 ### Requirement: The engine password stays out of the tools
-The engine password MUST NOT appear in any tool result, protocol message or log line of `sqlbranch mcp`. The password of an agent's login SHALL appear only in the result of `get_connection_string`, and SqlBranch MUST NOT store it. A failure text that holds either MUST show `***` instead.
+The engine password MUST NOT appear in any tool result, protocol message or log line of `sqlbranch mcp`. The password of an agent's login SHALL appear only in the result of `get_connection_string`, and SqlBranch MUST NOT store it. A failure text that holds either MUST show `***` instead. An unexpected failure SHALL be reported with a fixed text, without the raw error of the engine or of Docker.
 
 #### Scenario: Whole session
 - **WHEN** a client calls all five tools and one call fails with an error text that echoes the engine password (tested with a fake connector)
 - **THEN** neither standard output nor standard error contains the engine password, and the failure's message contains `***`
 
+#### Scenario: Failure while setting the password
+- **WHEN** the statement that sets the agent's password fails with an engine error that echoes the statement (tested with a fake connector)
+- **THEN** neither standard output nor standard error contains the password
+
+#### Scenario: Connection string is the agent's
+- **WHEN** a client calls `get_connection_string`
+- **THEN** the user in the string is not `sa`, and the structured content and the text block hold the same string
+
 #### Scenario: Agent password in the log
 - **WHEN** a client calls `get_connection_string`
 - **THEN** standard error contains neither the password nor the handle
 
-### Requirement: Reset and remove an agent branch
-`reset_branch` SHALL act as `sqlbranch branch reset <name>` and `remove_branch` as `sqlbranch branch rm <name>`, each returning `branch.name`. A connection string SHALL keep working after `reset_branch`. When the image version of a branch is gone, `reset_branch` SHALL fail with "image_not_found" and tell the agent to use `remove_branch` and `create_branch`.
+### Requirement: Reset an agent branch
+`reset_branch` SHALL act as `sqlbranch branch reset <name>` and return `branch.name` and `connectionStringValid`. A connection string SHALL keep working after it, and `connectionStringValid` SHALL be true. The exception is a login that was missing: it SHALL be created again, `connectionStringValid` SHALL be false, and `hint` SHALL tell the agent to call `get_connection_string`.
 
 #### Scenario: Reset keeps the connection string
 - **WHEN** the clone mode is `thin` or `copy`, an agent dropped a table in its branch, and a client calls `reset_branch`
-- **THEN** a new connection with the string from before the reset succeeds and finds the table with the image's rows
+- **THEN** `connectionStringValid` is true, and a new connection with the string from before the reset finds the table with the image's rows
+
+#### Scenario: Login was missing
+- **WHEN** an administrator dropped the login of the branch and a client calls `reset_branch` and then `get_connection_string`
+- **THEN** the reset succeeds with `connectionStringValid` false and a `hint` that names `get_connection_string`, and the returned string works
+
+#### Scenario: Image removed
+- **WHEN** image `shop` was removed with `--force` and a client calls `reset_branch` for a branch of it
+- **THEN** the result has `error.code` "image_not_found", `error.hint` names `remove_branch` and `create_branch`, the branch keeps its data, and the agent's connection string still works
+
+### Requirement: Remove an agent branch
+`remove_branch` SHALL act as `sqlbranch branch rm <name>` and return `branch.name`. Afterwards the database, the files and the login SHALL be gone.
 
 #### Scenario: Remove
 - **WHEN** a client calls `remove_branch` while a connection with the agent's string is open
 - **THEN** the call succeeds, the branch, its files and its login are gone, and a second `remove_branch` with the same handle has `error.code` "branch_not_found"
-
-#### Scenario: Agent dropped its own database
-- **WHEN** the agent ran `DROP DATABASE` on its own branch and a client calls `reset_branch`
-- **THEN** the call succeeds and a new connection with the earlier string reads the image's rows
-
-#### Scenario: Image removed
-- **WHEN** image `shop` was removed with `--force` and a client calls `reset_branch` for a branch of it
-- **THEN** the result has `error.code` "image_not_found", `error.hint` names `remove_branch` and `create_branch`, and the branch keeps its data
 
 ### Requirement: Environment problems go to the user
 The server SHALL start and list its tools when Docker, the pool or the engine is not ready. A call that needs them SHALL then fail with the CLI's code, and for "not_initialized", "engine_stopped" and "pool_upgrade_required" `error.hint` SHALL tell the agent to ask the user to run the command that fixes it. Each call SHALL check again, so a fixed problem needs no restart of the server.
@@ -255,11 +330,19 @@ The server SHALL start and list its tools when Docker, the pool or the engine is
 - **THEN** the call succeeds and `branch.imageVersion` is not null
 
 ### Requirement: Cancelled calls clean up
-When a client cancels a call, the server SHALL stop it and send no result for it. A cancelled `create_branch` MUST leave no database, folder or login. After a cancelled `reset_branch` or `remove_branch` the branch SHALL be either unchanged or fixed by calling the same tool again.
+When a client cancels a call, the server SHALL stop it and send no result for it. A cancelled `create_branch` MUST leave no database, folder or login while the engine can be reached. If the engine cannot be reached, the branch SHALL stay listed with its expiry, so that `branch prune` can remove it. After a cancelled `reset_branch` or `remove_branch` the branch SHALL be either unchanged or fixed by calling the same tool again.
 
 #### Scenario: Cancelled create
 - **WHEN** a client cancels `create_branch` while the image's files are being cloned (tested with a fake runtime)
 - **THEN** no answer is sent for that call, no `agent-` folder, database or login is left, and the next call is answered
+
+#### Scenario: Engine lost during the cleanup
+- **WHEN** `create_branch` is cancelled after the database was attached and every later command to the engine fails (tested with a fake runtime)
+- **THEN** the branch's record with its expiry is still in the pool, and `sqlbranch branch prune` after the expiry removes the database, login and folder
+
+#### Scenario: Cancelled reset before the drop
+- **WHEN** a client cancels `reset_branch` while the new files are being cloned (tested with a fake runtime)
+- **THEN** the branch keeps its data and the agent's connection string still works
 
 #### Scenario: Cancelled reset
 - **WHEN** a client cancels `reset_branch` after the old database was dropped (tested with a fake runtime)
@@ -275,6 +358,18 @@ When standard input ends, or the process gets SIGINT or SIGTERM, while a call is
 #### Scenario: Interrupt during a create
 - **WHEN** the process gets SIGINT while `create_branch` is cloning files on Linux or macOS
 - **THEN** the process exits with code 0 and `sqlbranch status` reports no mismatches
+
+### Requirement: A killed create can be cleaned up
+From the moment `create_branch` has made the branch's folder, the branch SHALL be listed with its expiry, so that a server killed at any later step leaves nothing that `sqlbranch branch prune` cannot remove after the expiry.
+
+#### Scenario: Killed while copying
+- **WHEN** the clone mode is `copy`, and the server gets SIGKILL while `create_branch` with `ttl` "1m" copies the image's files
+- **THEN** `sqlbranch branch list` shows the branch as `broken` with its expiry
+- **AND** `sqlbranch branch prune` after the expiry exits with code 0, and then `sqlbranch status` reports no mismatches
+
+#### Scenario: Killed after the login was created
+- **WHEN** the process dies right after the login was created and before the call was answered (tested with a fake runtime)
+- **THEN** `sqlbranch branch prune` after the expiry removes the database, the login and the folder
 
 ### Requirement: One log line per call
 For each tool call the server SHALL write one line to standard error with the tool, the branch name when known, the outcome (`ok`, `cancelled` or the error code) and the time taken. It MUST NOT log arguments or results.

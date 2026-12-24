@@ -11,4 +11,4 @@ The generated SKILL.md SHALL tell an agent that has the `create_branch` tool of 
 
 #### Scenario: Reference entry
 - **WHEN** the skill is generated
-- **THEN** a reference file has an entry for `sqlbranch mcp` that says a client starts it, and that it removes expired agent branches when one is created
+- **THEN** a reference file has an entry for `sqlbranch mcp` that says a client starts it and that expired agent branches stay until `sqlbranch branch prune`
