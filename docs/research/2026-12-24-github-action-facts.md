@@ -88,6 +88,15 @@ Source: <https://docs.github.com/en/actions/reference/workflows-and-actions/depe
 - `pull_request` runs from forks get no secrets and a read-only token.
   `pull_request_target` runs get both, and must not run the pull request's code.
   <https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows>
+- **The runner prints a step's inputs and `env:` before the step's program
+  starts** (`PrepareExecution` calls `PrintActionDetails`). A mask registered by
+  the program is too late for that text. Repository secrets are masked from the
+  start of the job.
+  <https://github.com/actions/runner/blob/main/src/Runner.Worker/Handlers/Handler.cs>
+- Command data uses `%25`, `%0D` and `%0A` for `%`, CR and LF.
+  <https://github.com/actions/runner/blob/main/src/Runner.Common/ActionCommand.cs>
+- `workflow_dispatch` works only when the workflow file is on the default
+  branch, which is `dev` here (same page as `pull_request_target`).
 - `env:` on the step that calls a composite action is merged into its inner
   steps, by the runner's source.
   <https://github.com/actions/runner/blob/main/src/Runner.Worker/Handlers/CompositeActionHandler.cs>
@@ -115,6 +124,25 @@ nuget.org lists 0.2.0, 0.2.1 and 0.2.2
 open pull request and 0.3.0 is unreleased. The v0.2.2 source has every command
 the action needs: `init`, `image build --from-scripts` and `--from-bak`,
 `image import --as`, `branch create`, `branch conn`.
+
+## Tool behavior the script depends on
+
+Read from the v0.2.2 source, or run locally, on 2026-12-24:
+
+- `PasswordPolicy` accepts a password with a CR or LF.
+- `branch conn` exits 0 with a `warning:` on standard error when the database is
+  missing or offline. `branch list --format json` reports `state`.
+- `NameRules` refuses the `sqlbranch_` prefix for images and branches, and
+  `master`, `model`, `msdb` and `tempdb` for branches.
+- `branch create --ttl` needs `--ephemeral`, and only `branch prune` deletes an
+  expired branch.
+- An `https://` archive URL may name any host, and the SAS token goes to it.
+- `dotnet tool install SqlBranch --version '0.2.*'` installed 0.2.2, so a range is
+  accepted; `--version 0.2.1` installed exactly 0.2.1.
+  <https://learn.microsoft.com/en-us/dotnet/core/tools/dotnet-tool-install>
+- `docker context inspect --format '{{.Endpoints.docker.Host}}'` prints the value of
+  `DOCKER_HOST` when it is set, otherwise the current context's endpoint (Docker
+  29.9.3 on a Mac).
 
 ## Not verified
 

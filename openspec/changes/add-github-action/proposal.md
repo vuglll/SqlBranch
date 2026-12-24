@@ -29,15 +29,18 @@ Prerequisite ("Needs first": 0.2 archived, gate G4 passed):
   `run-<run id>` when the event has no pull request), `require-thin`,
   `pool-size` and `version`.
 - Outputs: `connection-string`, `clone-mode` and `branch-name`.
-- The password and connection string are masked before they can reach a log.
+- The password and connection string are masked before the action returns them.
   Inputs are never pasted into a script.
+- It refuses `pull_request_target`, where text chosen by a pull request could
+  reach secrets.
 - It runs only on GitHub-hosted x64 Linux virtual machines and refuses every
-  other runner before it installs anything.
+  other runner it recognizes before it installs anything.
 - **Differs from the draft:** there is no post step. Composite actions cannot
   have one, and a hosted runner's machine is discarded after the job, so
   nothing is left to remove.
 - The release workflow refuses a tag whose action would install a different
-  tool version.
+  tool version. The tag-then-publish order stays, so the action's newest tag
+  works only once the package is on nuget.org.
 - A test workflow runs the action on hosted runners.
 
 ## Capabilities
