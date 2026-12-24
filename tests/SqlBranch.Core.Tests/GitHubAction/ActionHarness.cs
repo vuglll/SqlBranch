@@ -103,6 +103,8 @@ public sealed class FakePrograms : IDisposable
         All = Folder("all", ("dotnet", Dotnet), ("docker", Docker), ("sqlbranch", SqlBranch));
         WithoutDotnet = Folder("no-dotnet", ("docker", Docker));
         WithoutDocker = Folder("no-docker", ("dotnet", Dotnet));
+        WithoutJq = Folder("no-jq", ("dotnet", Dotnet), ("docker", Docker), ("sqlbranch", SqlBranch));
+        File.Delete(Path.Combine(WithoutJq, "jq"));
     }
 
     public string All { get; }
@@ -110,6 +112,8 @@ public sealed class FakePrograms : IDisposable
     public string WithoutDotnet { get; }
 
     public string WithoutDocker { get; }
+
+    public string WithoutJq { get; }
 
     public void Dispose() => Directory.Delete(_root, recursive: true);
 

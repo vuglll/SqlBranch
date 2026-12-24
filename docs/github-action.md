@@ -234,13 +234,14 @@ A step that fails sets no output.
 ## Supported runners
 
 The action runs only on GitHub-hosted x64 Linux virtual machines, such as
-`ubuntu-latest` and `ubuntu-24.04`, with a local Docker daemon and the .NET 10
-SDK. It refuses these before it installs anything:
+`ubuntu-latest` and `ubuntu-24.04`, with a local Docker daemon, `jq` and the
+.NET 10 SDK. It refuses these before it installs anything:
 
 - self-hosted runners;
 - Windows, macOS and arm64 runners;
 - container jobs (`container:`);
-- a Docker endpoint that is not a local socket, or a daemon that does not answer.
+- a Docker endpoint that is not a local socket, or a daemon that does not answer;
+- a runner without `jq`.
 
 The check is best effort: it relies on what the runner and Docker report. If
 .NET 10 is missing, add `actions/setup-dotnet` with `dotnet-version: 10.0.x`
@@ -345,6 +346,7 @@ warnings are printed in the log. Its other output is not.
 | `SQLBRANCH_SA_PASSWORD` with a line break | 2 | Store the password as a single line |
 | Self-hosted, not Linux, not x64, or a container job | 3 | Run on `ubuntu-latest` without `container:`, or use the CLI |
 | Docker not available, not local, or not answering | 3 | Use the hosted runner's own Docker |
+| `jq` not found | 3 | Run on a hosted Ubuntu runner, which has it |
 | `RUNNER_TEMP` not usable | 3 | Run on a hosted runner and leave the variable alone |
 | No .NET 10 SDK or runtime | 3 | Add `actions/setup-dotnet` with `dotnet-version: 10.0.x` |
 | `require-thin` and the clone mode is not `thin` | 3 | Read the warning above the error, or leave `require-thin` off |

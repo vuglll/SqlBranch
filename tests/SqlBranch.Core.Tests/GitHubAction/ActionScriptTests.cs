@@ -119,6 +119,16 @@ public sealed class ActionScriptTests(FakePrograms fakes) : IClassFixture<FakePr
         Assert.DoesNotContain("CRET", result.Output, StringComparison.Ordinal);
     }
 
+    [ScriptTheory]
+    [InlineData("packages/@acme/db")]
+    [InlineData("@acme/db")]
+    public async Task A_folder_with_an_at_sign_is_named_whole(string folder)
+    {
+        _run.Environment["INPUT_FROM_SCRIPTS"] = folder;
+
+        AssertRefused(await _run.RunAsync(), 2, $"'{folder}'");
+    }
+
     // Inputs are checked before any action
 
     [ScriptFact]
@@ -320,6 +330,14 @@ public sealed class ActionScriptTests(FakePrograms fakes) : IClassFixture<FakePr
         AssertRunnerRefused(result, "Docker must be local", endpoint);
         Assert.NotEmpty(result.Calls);
         Assert.All(result.Calls, call => Assert.Equal(["docker", "context"], call.Take(2)));
+    }
+
+    [ScriptFact]
+    public async Task A_missing_jq_is_named_before_anything_is_installed()
+    {
+        _run.Environment["PATH"] = fakes.WithoutJq;
+
+        AssertRunnerRefused(await _run.RunAsync(), "'jq'");
     }
 
     // Missing .NET is explained

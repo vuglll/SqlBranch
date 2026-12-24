@@ -34,8 +34,12 @@ shown() {
     scheme=${value%%://*}://
     value=${value#*://}
   fi
+  # Without a scheme, a ':' before the '@' tells user:password@ from a folder such as @scope.
   # Through the last '@', since a password may hold one or a '/'.
-  printf '%s' "$scheme${value##*@}"
+  if [[ -n $scheme || ${value%@*} == *:* ]]; then
+    value=${value##*@}
+  fi
+  printf '%s' "$scheme$value"
 }
 
 check_event() {
@@ -204,6 +208,9 @@ check_runner() {
   if ! docker version >/dev/null 2>&1; then
     fail 3 "Docker does not answer at '$endpoint'. $needs"
   fi
+  if ! command -v jq >/dev/null 2>&1; then
+    fail 3 "The program 'jq' was not found, and the action reads the tool's results with it. $needs"
+  fi
 }
 
 # Run from the folder the install uses, so that a global.json in the workspace has no say.
@@ -238,12 +245,22 @@ check_dotnet() {
 # Tool text with the values of every secret the action was given replaced by ***. The
 # quoted pattern keeps '*', '?' and '[' in a secret literal.
 redact() {
-  local text=$1 secret
+  local text=$1 i j swap
   local token=${SQLBRANCH_AZURE_SAS_TOKEN:-}
-  for secret in "${SQLBRANCH_SA_PASSWORD:-}" "$token" "${token#\?}" \
-    "${SQLBRANCH_S3_ACCESS_KEY_ID:-}" "${SQLBRANCH_S3_SECRET_ACCESS_KEY:-}"; do
-    if [[ -n $secret ]]; then
-      text=${text//"$secret"/***}
+  local secrets=("${SQLBRANCH_SA_PASSWORD:-}" "$token" "${token#\?}"
+    "${SQLBRANCH_S3_ACCESS_KEY_ID:-}" "${SQLBRANCH_S3_SECRET_ACCESS_KEY:-}")
+
+  # Longest first, so a secret that contains another is replaced whole.
+  for ((i = 0; i < ${#secrets[@]}; i++)); do
+    for ((j = i + 1; j < ${#secrets[@]}; j++)); do
+      if ((${#secrets[j]} > ${#secrets[i]})); then
+        swap=${secrets[i]}
+        secrets[i]=${secrets[j]}
+        secrets[j]=$swap
+      fi
+    done
+    if [[ -n ${secrets[i]} ]]; then
+      text=${text//"${secrets[i]}"/***}
     fi
   done
   printf '%s' "$text"
@@ -422,6 +439,10 @@ mask_connection() {
   fi
   mask "$connection"
   mask "$password"
+  # SqlClient quotes a value that holds both kinds of quote with '"' and doubles each '"'.
+  if [[ $password == *\"* && $password == *\'* ]]; then
+    mask "${password//\"/\"\"}"
+  fi
 }
 
 # Only values the script made or checked, in one write.

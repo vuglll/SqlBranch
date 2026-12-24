@@ -145,13 +145,16 @@ public sealed class ActionInstallAndRunTests(FakePrograms fakes) : IClassFixture
     [ScriptFact]
     public async Task A_warning_from_branch_conn_fails_and_neither_stream_is_printed()
     {
-        _run.Environment["FAKE_ERR_conn"] = "warning: The database of branch 'pr-142' is offline, so this connection string will not work.";
+        // The wording of BranchConnector.
+        _run.Environment["FAKE_ERR_conn"] =
+            "warning: The database of branch 'pr-142' is offline, not online, so this connection string will not work until it is brought back.";
 
         var result = await _run.RunAsync();
 
         AssertFailed(result, 1, "'pr-142'", "warning");
         Assert.DoesNotContain("will not work until", result.Output, StringComparison.Ordinal);
         Assert.DoesNotContain("is offline", result.Output, StringComparison.Ordinal);
+        Assert.DoesNotContain("brought back", result.Output, StringComparison.Ordinal);
         Assert.DoesNotContain(Password, result.Output, StringComparison.Ordinal);
     }
 
@@ -380,6 +383,82 @@ public sealed class ActionInstallAndRunTests(FakePrograms fakes) : IClassFixture
     }
 
     [ScriptTheory]
+    [InlineData("SQLBRANCH_S3_ACCESS_KEY_ID", "minio", "SQLBRANCH_S3_SECRET_ACCESS_KEY", "minio-Tail9")]
+    [InlineData("SQLBRANCH_SA_PASSWORD", "Aa1-pass", "SQLBRANCH_AZURE_SAS_TOKEN", "sv=1&sig=Aa1-passTail9")]
+    public async Task A_secret_that_holds_another_is_replaced_whole(string inner, string innerValue, string outer, string outerValue)
+    {
+        _run.Environment[inner] = innerValue;
+        _run.Environment[outer] = outerValue;
+        _run.Environment["FAKE_EXIT_image"] = "1";
+        _run.Environment["FAKE_OUT_image"] = Error("operation_failed", $"Refused {outerValue}.");
+        _run.Environment["FAKE_ERR_image"] = $"warning: sent {outerValue}";
+
+        var tool = await _run.RunAsync();
+        Directory.Delete(_run.ToolFolder(), recursive: true);
+        _run.Environment["FAKE_INSTALL_ERROR"] = $"error: proxy said {outerValue}";
+        var install = await _run.RunAsync();
+
+        AssertFailed(tool, 1, "Refused ***.");
+        Assert.Contains("warning: sent ***\n", tool.Output, StringComparison.Ordinal);
+        Assert.Contains("error: proxy said ***\n", install.Output, StringComparison.Ordinal);
+        Assert.DoesNotContain("Tail9", Unmasked(tool.Output), StringComparison.Ordinal);
+        Assert.DoesNotContain("Tail9", Unmasked(install.Output), StringComparison.Ordinal);
+    }
+
+    [ScriptFact]
+    public async Task Failing_install_output_is_redacted_and_cannot_command_the_runner()
+    {
+        _run.Environment["SQLBRANCH_S3_SECRET_ACCESS_KEY"] = "made-up-key";
+        _run.Environment["FAKE_INSTALL_ERROR"] = "::warning::x made-up-key";
+
+        var result = await _run.RunAsync();
+
+        Assert.Contains("::warning::x ***\n", result.Output, StringComparison.Ordinal);
+        Assert.DoesNotContain("made-up-key", result.Output, StringComparison.Ordinal);
+        Assert.StartsWith("::error::", Assert.Single(RunnerLines(result.Output)), StringComparison.Ordinal);
+    }
+
+    [ScriptFact]
+    public async Task The_edition_notice_is_redacted_and_cannot_command_the_runner()
+    {
+        _run.Environment["SQLBRANCH_S3_SECRET_ACCESS_KEY"] = "made-up-key";
+        _run.Environment["FAKE_OUT_init"] =
+            """{"ok":true,"engine":{"edition":"Developer"},"pool":{"cloneMode":"thin"},"notice":"::warning::x made-up-key"}""";
+
+        var result = await _run.RunAsync();
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.Contains("::warning::x ***\n", result.Output, StringComparison.Ordinal);
+        Assert.DoesNotContain("made-up-key", result.Output, StringComparison.Ordinal);
+        Assert.DoesNotContain(RunnerLines(result.Output), line => line.StartsWith("::warning::", StringComparison.Ordinal));
+    }
+
+    [ScriptFact]
+    public async Task The_stop_commands_token_differs_between_runs()
+    {
+        var first = StopTokens((await _run.RunAsync()).Output);
+        var second = StopTokens((await _run.RunAsync()).Output);
+
+        Assert.NotEmpty(first);
+        Assert.NotEmpty(second);
+        Assert.Empty(first.Intersect(second));
+    }
+
+    [ScriptTheory]
+    [InlineData("0")]
+    [InlineData("1")]
+    public async Task No_captured_error_stream_stays_on_disk(string exit)
+    {
+        _run.Environment["FAKE_EXIT_conn"] = exit;
+        _run.Environment["FAKE_ERR_conn"] = "made-up diagnostics";
+
+        var result = await _run.RunAsync();
+
+        Assert.Equal(int.Parse(exit, System.Globalization.CultureInfo.InvariantCulture), result.ExitCode);
+        Assert.Empty(Directory.GetFiles(_run.Environment["RUNNER_TEMP"], "sqlbranch-stderr-*"));
+    }
+
+    [ScriptTheory]
     [InlineData("init")]
     [InlineData("image")]
     public async Task Output_that_is_not_json_is_not_printed(string command)
@@ -401,6 +480,14 @@ public sealed class ActionInstallAndRunTests(FakePrograms fakes) : IClassFixture
 
         Assert.Equal("", _run.Read("GITHUB_STEP_SUMMARY"));
     }
+
+    private static string Unmasked(string output) =>
+        string.Join('\n', output.Split('\n').Where(line => !line.StartsWith("::add-mask::", StringComparison.Ordinal)));
+
+    private static string[] StopTokens(string output) =>
+        [.. output.Split('\n')
+            .Where(line => line.StartsWith("::stop-commands::", StringComparison.Ordinal))
+            .Select(line => line["::stop-commands::".Length..])];
 
     private static string Error(string code, string message) =>
         System.Text.Json.JsonSerializer.Serialize(new { ok = false, error = new { code, message } });

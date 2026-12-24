@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Microsoft.Data.SqlClient;
 
 namespace SqlBranch.Core.Tests.GitHubAction;
 
@@ -40,11 +41,22 @@ public sealed class ActionMaskingTests(FakePrograms fakes) : IClassFixture<FakeP
         AssertOnlyMasked(result, Generated, GeneratedConnection);
     }
 
-    [ScriptFact]
-    public async Task A_given_password_is_masked_from_the_variable_and_escaped()
+    // What SqlClient writes for a password with one kind of quote, and with both.
+    [ScriptTheory]
+    [InlineData("Aa1;\"%x-long", "Aa1;\"%x-long")]
+    [InlineData("Aa1;'%x-long", "Aa1;'%x-long")]
+    [InlineData("Aa1;\"'%x-long", "Aa1;\"\"'%x-long")]
+    public async Task A_given_password_is_masked_from_the_variable_and_escaped(string password, string written)
     {
-        const string password = "Aa1;\"%x-long";
-        const string connection = "Data Source=127.0.0.1,14330;Initial Catalog=pr-142;User ID=sa;Password=\"Aa1;\"\"%x-long\";Encrypt=True";
+        var connection = new SqlConnectionStringBuilder
+        {
+            DataSource = "127.0.0.1,14330",
+            InitialCatalog = "pr-142",
+            UserID = "sa",
+            Password = password,
+            TrustServerCertificate = true,
+        }.ConnectionString;
+        Assert.Contains(written, connection, StringComparison.Ordinal);
         _run.Environment["SQLBRANCH_SA_PASSWORD"] = password;
         _run.Environment["FAKE_OUT_conn"] = Connection(connection);
 
@@ -53,9 +65,10 @@ public sealed class ActionMaskingTests(FakePrograms fakes) : IClassFixture<FakeP
         Assert.Equal(0, result.ExitCode);
         var lines = result.Output.Split('\n').ToList();
         // First before any program is installed or run.
-        Assert.InRange(lines.IndexOf(Mask + "Aa1;\"%25x-long"), 0, lines.FindIndex(line => line.StartsWith("install:", StringComparison.Ordinal)) - 1);
-        Assert.Contains(Mask + connection.Replace("%", "%25", StringComparison.Ordinal), lines);
-        Assert.DoesNotContain(lines, line => line.Contains("%x-long", StringComparison.Ordinal));
+        Assert.InRange(lines.IndexOf(Mask + Escaped(password)), 0, lines.FindIndex(line => line.StartsWith("install:", StringComparison.Ordinal)) - 1);
+        Assert.Contains(Mask + Escaped(written), lines);
+        Assert.Contains(Mask + Escaped(connection), lines);
+        AssertOnlyMasked(result, "%x-long", "%25x-long");
         Assert.Contains($"connection-string={connection}\n", result.Outputs, StringComparison.Ordinal);
     }
 
@@ -120,6 +133,8 @@ public sealed class ActionMaskingTests(FakePrograms fakes) : IClassFixture<FakeP
         Assert.True(result.ExitCode == 0, result.Output);
         AssertOnlyMasked(result, Generated, GeneratedConnection);
     }
+
+    private static string Escaped(string value) => value.Replace("%", "%25", StringComparison.Ordinal);
 
     private static string Connection(string connectionString) => JsonSerializer.Serialize(new { ok = true, connectionString });
 

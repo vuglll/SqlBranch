@@ -144,6 +144,57 @@ Read from the v0.2.2 source, or run locally, on 2026-12-24:
   `DOCKER_HOST` when it is set, otherwise the current context's endpoint (Docker
   29.9.3 on a Mac).
 
+## Local runs
+
+Made on 2026-12-24 for tasks 2.1, 3.1 and 3.3. They are not runs on a GitHub
+runner: the hosted-runner variables were set by hand, so they settle nothing in
+"Not verified" below.
+
+**Environment.** macOS 26.6.2 on arm64, Docker Desktop (server 29.10.2,
+linux/arm64, so SQL Server ran under emulation), .NET SDK 10.0.400 with runtime
+10.0.11, Bash 3.2.57, jq 1.7.1, `sqlbranch` 0.2.2 from nuget.org, image
+`mcr.microsoft.com/mssql/server:2022-latest`. No engine or pool existed before,
+and `sqlbranch teardown --force` removed both afterwards.
+
+**`action/run.sh`.** Run as `/bin/bash action/run.sh` in a temporary workspace
+with `GITHUB_EVENT_NAME=pull_request`, `EVENT_PR_NUMBER=142`,
+`RUNNER_ENVIRONMENT=github-hosted`, `RUNNER_OS=Linux`, `RUNNER_ARCH=X64`,
+temporary `RUNNER_TEMP`, `GITHUB_OUTPUT` and `GITHUB_PATH`,
+`INPUT_VERSION=0.2.2` and `INPUT_POOL_SIZE=10GB`. The workspace had a
+`db/001_seed.sql` (table `dbo.Item`, 3 rows) and a `global.json` pinning SDK
+8.0.100 with `rollForward: disable`.
+
+| Case | Result |
+|---|---|
+| `dotnet --version` in the workspace | Exit 155, SDK 8.0.100 not found |
+| Install, from `RUNNER_TEMP` (task 2.1) | 0.2.2 installed |
+| `from-scripts: db` | Exit 0, thin, `pr-142` with 3 rows in `dbo.Item` |
+| `from-bak` naming a backup file called `--help`, second call | Exit 0, no second install |
+| `from-archive` naming an archive called `--help` | Exit 0 |
+| A script holding `CREATE TABLE (` | Exit 1, `script_failed` with the file name |
+| The image name `ci` again | Exit 1, `image_exists` |
+| Generated password | 32 characters, only inside `::add-mask::` lines |
+| `SQLBRANCH_SA_PASSWORD` of `Aa1;"%x-long` | Exit 0, only inside `::add-mask::` lines; the string holds `Password='Aa1;"%x-long'` |
+| `SQLBRANCH_SA_PASSWORD` of `Aa1;"'%x-long` | Exit 0, only inside `::add-mask::` lines; the string holds `Password="Aa1;""'%x-long"` |
+
+The rows from the backup to the duplicate name were run before the review fixes
+of groups 2 and 3, which did not change how a source is passed or a failure
+reported. The rows for the pin, the install, `from-scripts` and the passwords
+were run again after those fixes.
+
+**Self-hosted steps (task 3.3).** The `run:` blocks of "Self-hosted runners" in
+`docs/github-action.md` were read from the file and run in order with
+`bash -eo pipefail`, with a temporary `HOME`, `BRANCH=ci-1-1`, a stand-in
+`run-tests.sh`, and `GITHUB_ENV` and `GITHUB_PATH` carried between steps.
+
+| Step | Result |
+|---|---|
+| Install (`dotnet tool update`), `init`, `image build ci`, `branch create --ephemeral --ttl 6h`, `branch conn`, tests, `branch rm`, `branch prune` | All exit 0, default 60 GB pool, thin |
+| All of them again | All exit 0; the tool, engine and image were reused |
+| A branch with `--ttl 1m`, then `image rm ci` | Exit 1: the image is used by a branch |
+| 75 s later, `branch list` | The expired branch is still there and `online` |
+| `branch prune`, then `image rm ci` | The branch and then the image are removed |
+
 ## Not verified
 
 Each has a task in `add-github-action`:
