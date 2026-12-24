@@ -205,3 +205,31 @@ Each has a task in `add-github-action`:
 4. `env:` on the calling step reaching the tool in a real run.
 5. The password and connection string being masked in a real log.
 6. A container job and `ubuntu-slim` being recognized and refused.
+
+## Live runs on GitHub-hosted runners (2026-12-24)
+
+[Run 51669035044](https://github.com/vuglll/SqlBranch/actions/runs/51669035044)
+of `action-test.yml` on pull request 32, commit `4ee6b2e`. The tool was packed
+from that commit as `0.0.0-ci`; no job that calls the action uses
+`actions/setup-dotnet`.
+
+| Case | Runner image | Free disk before | Action step | Result |
+| --- | --- | --- | --- | --- |
+| Scripts, defaults, `ubuntu-latest` | ubuntu26 20261214.36.1 | 86 GB of 145 GB | 53 s | thin, 3 rows |
+| Scripts, defaults, `ubuntu-24.04` | ubuntu24 20261129.29.1 | 89 GB of 145 GB | 62 s | thin, 3 rows |
+| Scripts, port 15000, 10 GB pool, SDK 8 pin | ubuntu26 20261214.36.1 | 90 GB of 145 GB | 47 s | thin, 3 rows, port 15000 |
+| Archive, second call in that job | same | | 5 s | thin, 3 rows |
+| Backup, third call in that job | same | | 4 s | thin, 3 rows |
+| Default version 0.2.2 from nuget.org | `ubuntu-latest` | | 57 s | passed, `sqlbranch --version` matched |
+
+- `ubuntu-latest` is already Ubuntu 26, so the two labels cover two releases.
+- Every unsupported runner was refused with exit 3 and the message of the spec:
+  Arm names ARM64, Windows names Windows, the container job names `container:`.
+  `ubuntu-slim` is refused because Docker does not answer there.
+- Both canaries, the connection string shape and the value with `%`, appear as
+  `MARK:***` in the raw log.
+- The job that checks the canary log failed in this run: `gh api` refuses to
+  print a log that holds terminal escape sequences. It needs
+  `--allow-escape-sequences`, added in `a878006`.
+- [Run 51669453346](https://github.com/vuglll/SqlBranch/actions/runs/51669453346) on
+  `a878006`: all twelve jobs green, the canary check included.
