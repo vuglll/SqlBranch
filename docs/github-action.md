@@ -248,6 +248,75 @@ before the action.
 
 The action does not run on the `pull_request_target` event. Use `pull_request`.
 
+## Self-hosted runners
+
+The action does not run on a self-hosted runner: the machine keeps its state, so
+a second run would find the image name taken and a killed job would leave its
+branch behind. Use the CLI there instead. The machine needs Linux, Docker,
+.NET 10 and `jq`. Give every job its own branch name, make the branch ephemeral,
+and remove it even when the job fails.
+
+```yaml
+on: pull_request
+
+jobs:
+  test:
+    runs-on: self-hosted
+    env:
+      BRANCH: ci-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install sqlbranch
+        run: |
+          dotnet tool update SqlBranch --version 0.2.2 --tool-path "$HOME/.sqlbranch-tool"
+          echo "$HOME/.sqlbranch-tool" >> "$GITHUB_PATH"
+
+      - name: Prepare the engine and the image
+        run: |
+          sqlbranch init
+          sqlbranch image list --format json | jq -e 'any(.images[]; .name == "ci")' > /dev/null ||
+            sqlbranch image build ci --from-scripts db
+
+      - name: Create the branch
+        run: |
+          sqlbranch branch create "$BRANCH" --from ci --ephemeral --ttl 6h
+          connection=$(sqlbranch branch conn "$BRANCH" --quiet)
+          echo "::add-mask::$connection"
+          echo "ConnectionStrings__Default=$connection" >> "$GITHUB_ENV"
+
+      - name: Test
+        run: ./run-tests.sh
+
+      - name: Remove the branch
+        if: always()
+        run: sqlbranch branch rm "$BRANCH"
+```
+
+The image stays between runs. When the scripts change, remove it with
+`sqlbranch image rm ci` so that the next run builds it again; an image that still
+has branches is not removed without `--force`.
+
+A job that is killed never reaches the last step. The time limit of
+`--ttl 6h` alone deletes nothing: run `sqlbranch branch prune` on a schedule to
+remove expired branches.
+
+```yaml
+on:
+  schedule:
+    - cron: '0 * * * *'
+
+jobs:
+  prune:
+    runs-on: self-hosted
+    steps:
+      - run: '"$HOME/.sqlbranch-tool/sqlbranch" branch prune'
+```
+
+The mask covers the whole connection string. A generated password is not masked
+on its own: do not print it. Code from a pull request runs on your machine, so
+GitHub advises against self-hosted runners for public repositories.
+
 ## Exit codes
 
 | Code | Meaning |
