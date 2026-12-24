@@ -23,7 +23,7 @@ Versions are those of release 0.2.1.
 | Microsoft.IdentityModel.* and System.IdentityModel.Tokens.Jwt | 8.22.0 to 8.23.0 | https://github.com/AzureAD/azure-activedirectory-identitymodel-extensions-for-dotnet |
 | Microsoft.Bcl.*, Microsoft.Extensions.*, System.Configuration.ConfigurationManager, System.Diagnostics.EventLog, System.IO.Hashing, System.Memory.Data, System.Security.Cryptography.*, System.Threading.RateLimiting | 9.0 to 11.0 | https://github.com/dotnet/runtime |
 | System.CommandLine **(direct, tool only)** | 3.0.0 | https://github.com/dotnet/command-line-api |
-| YamlDotNet **(direct)** | 18.1.0 | https://github.com/aaubry/YamlDotNet |
+| YamlDotNet **(direct)** | 18.1.2 | https://github.com/aaubry/YamlDotNet |
 | ZstdSharp.Port **(direct)** | 0.8.8 | https://github.com/oleg-st/ZstdSharp |
 
 ## Apache License 2.0
