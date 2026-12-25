@@ -1,5 +1,8 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
 using Microsoft.Data.SqlClient;
 using SqlBranch.Core;
 using SqlBranch.Core.Branches;
@@ -378,6 +381,68 @@ public abstract class BranchPauseIntegrationTests(PauseFixture fixture, ITestOut
         await UntilAsync(async () => await notification.ReceivedAsync() > 0, "the notification to arrive");
     }
 
+    [IntegrationFact]
+    public async Task An_event_notification_to_a_copy_with_the_same_broker_id_is_not_this_databases()
+    {
+        await using var holder = await Database.CreateAsync(this);
+        await using var copy = new Database(this, $"pause_{Guid.NewGuid().ToString("N")[..8]}");
+        await using var master = await ConnectAsync("master");
+        var file = $"/var/opt/mssql/data/{copy.Name}";
+        await ExecuteAsync(master, $"BACKUP DATABASE [{holder.Name}] TO DISK = N'{file}.bak' WITH INIT");
+        await ExecuteAsync(master,
+            $"RESTORE DATABASE [{copy.Name}] FROM DISK = N'{file}.bak' WITH MOVE N'{holder.Name}' TO N'{file}.mdf', " +
+            $"MOVE N'{holder.Name}_log' TO N'{file}_log.ldf'");
+        await ExecuteAsync(master, $"ALTER DATABASE [{copy.Name}] SET DISABLE_BROKER WITH ROLLBACK IMMEDIATE");
+        await using var notification = await EventNotification.CreateAsync(this, holder, byGuid: true);
+        Assert.Equal(2, await CountAsync(
+            $"SELECT COUNT(*) FROM sys.databases WHERE service_broker_guid = (SELECT service_broker_guid FROM sys.databases WHERE name = N'{holder.Name}')"));
+        await using var session = await new SqlClientEngineConnector().ConnectAsync(World.Endpoint, World.Password, CancellationToken.None);
+
+        await Assert.ThrowsAsync<SqlBranchException>(() => PauseTriggers.RefuseAsync(session, holder.Name, CancellationToken.None));
+        await PauseTriggers.RefuseAsync(session, copy.Name, CancellationToken.None);
+        await PauseAsync(copy, new ActionCopy());
+
+        await copy.WriteAsync().WaitAsync(Patience);
+        await UntilAsync(async () => await notification.ReceivedAsync() > 0, "the notification to arrive");
+    }
+
+    /// <summary>
+    /// The pause connection breaks while the client lives and the trigger holds the pause statement. The engine does not
+    /// notice, so the session and its pause stay until the client's <c>KILL</c>.
+    /// </summary>
+    [IntegrationFact]
+    public async Task A_pause_connection_that_breaks_under_a_blocking_trigger_is_followed_by_a_kill()
+    {
+        await using var database = await Database.CreateAsync(this);
+        await using var trigger = await ServerTrigger.CreateBlockingAsync(this, database);
+        await using var proxy = new CuttableProxy(World.Port);
+        var connector = new ProxiedPauseConnector(proxy.Port);
+        var write = Task.CompletedTask;
+        var session = default((int Id, string LoginTime));
+        var clock = new Stopwatch();
+        var copy = new ActionCopy(async () =>
+        {
+            session = await PauseSessionAsync(database);
+            write = database.WriteAsync();
+            clock.Start();
+            proxy.Cut();
+            // The copy would outlast the test's patience: only the broken connection can end this attempt.
+            await Task.Delay(TimeSpan.FromMinutes(5));
+        });
+
+        await using var main = await connector.ConnectAsync(World.Endpoint, World.Password, CancellationToken.None);
+        var error = await Assert.ThrowsAsync<SqlBranchException>(() => new BranchPause(connector, TimeProvider.System)
+            .RunAsync(main, World.Endpoint, World.Password,
+                new PauseRequest(database.Name, Guid.NewGuid().ToString("N")[..8], 0, CloneMode.Thin, TimeSpan.FromSeconds(60)),
+                copy, _ => Task.FromResult(false), CancellationToken.None)).WaitAsync(Patience);
+
+        await write.WaitAsync(Patience);
+        output.WriteLine($"{error.Message} The write finished {clock.Elapsed.TotalSeconds:0.00} s after the cut.");
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(30), $"{clock.Elapsed}");
+        Assert.Equal(0, await PausedAsync(database));
+        await UntilGoneAsync(session);
+    }
+
     /// <summary>
     /// What such a notification does when it is created after the check: delivery has to write to the paused database, so
     /// the pause statement does not return and the client has to end its session, as for a blocking trigger.
@@ -530,6 +595,86 @@ public abstract class BranchPauseIntegrationTests(PauseFixture fixture, ITestOut
         }
 
         public Task StopAsync() => Task.CompletedTask;
+    }
+
+    /// <summary>The real connector, with the pause connection alone going through another port.</summary>
+    private sealed class ProxiedPauseConnector(int port) : IEngineConnector
+    {
+        private readonly SqlClientEngineConnector _inner = new();
+
+        public Task<IEngineSession> ConnectAsync(EngineEndpoint endpoint, string password, CancellationToken cancellationToken) =>
+            _inner.ConnectAsync(endpoint, password, cancellationToken);
+
+        public Task<IEngineSession> ConnectLoginAsync(EngineEndpoint endpoint, string login, string password, string database, CancellationToken cancellationToken) =>
+            _inner.ConnectLoginAsync(endpoint, login, password, database, cancellationToken);
+
+        public Task<IEnginePauseSession> ConnectPauseAsync(EngineEndpoint endpoint, string password, CancellationToken cancellationToken) =>
+            _inner.ConnectPauseAsync(EngineEndpoint.Loopback(port), password, cancellationToken);
+    }
+
+    /// <summary>Forwards TCP connections to the engine until it is cut, which closes both ends of each.</summary>
+    private sealed class CuttableProxy : IAsyncDisposable
+    {
+        private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+        private readonly ConcurrentBag<TcpClient> _sockets = [];
+        private readonly Task _accepting;
+
+        public CuttableProxy(int target)
+        {
+            _listener.Start();
+            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            _accepting = AcceptAsync(target);
+        }
+
+        public int Port { get; }
+
+        public void Cut()
+        {
+            foreach (var socket in _sockets)
+            {
+                socket.Dispose();
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            _listener.Stop();
+            await _accepting;
+            Cut();
+        }
+
+        private async Task AcceptAsync(int target)
+        {
+            try
+            {
+                while (true)
+                {
+                    var client = await _listener.AcceptTcpClientAsync();
+                    var engine = new TcpClient();
+                    await engine.ConnectAsync(IPAddress.Loopback, target);
+                    _sockets.Add(client);
+                    _sockets.Add(engine);
+                    _ = ForwardAsync(client.GetStream(), engine.GetStream());
+                    _ = ForwardAsync(engine.GetStream(), client.GetStream());
+                }
+            }
+            catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
+            {
+                // The listener was stopped.
+            }
+        }
+
+        private static async Task ForwardAsync(Stream from, Stream to)
+        {
+            try
+            {
+                await from.CopyToAsync(to);
+            }
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException)
+            {
+                // The connection was cut.
+            }
+        }
     }
 
     /// <summary>A database of the test's own with a table to write to; dropped at the end.</summary>

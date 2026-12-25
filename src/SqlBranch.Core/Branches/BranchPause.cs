@@ -185,7 +185,7 @@ internal sealed class BranchPause(IEngineConnector connector, TimeProvider clock
         }
 
         failure?.Throw();
-        if (attempt!.KillSent || !attempt.Batch.IsCompleted)
+        if (attempt!.Stalled && (attempt.KillSent || !attempt.EndConfirmed))
         {
             throw Failed(attempt.EndConfirmed
                 ? $"The pause of branch {request.Database} did not end in time, so sqlbranch ended its own pausing session and discarded the copy. " +
@@ -197,7 +197,8 @@ internal sealed class BranchPause(IEngineConnector connector, TimeProvider clock
         if (attempt.ConnectionFailure is not null || reply is null || !reply.StartsWith(Prefix, StringComparison.Ordinal))
         {
             throw new SqlBranchException(ErrorCodes.OperationFailed,
-                $"A connection to the engine failed while branch {request.Database} was paused, so the copy was discarded. Run the command again.",
+                $"A connection to the engine failed while branch {request.Database} was paused, so the copy was discarded. " +
+                (attempt.EndConfirmed ? "Run the command again." : Recovery(attempt.Identity)),
                 attempt.ConnectionFailure ?? attempt.Batch.Exception?.InnerException);
         }
 
@@ -215,7 +216,7 @@ internal sealed class BranchPause(IEngineConnector connector, TimeProvider clock
 
         if (result.StartsWith(FailedPrefix + "5069 ", StringComparison.Ordinal))
         {
-            throw await RefusedAsync(main, request.Database, changedSinceFirstCheck).ConfigureAwait(false);
+            throw await RefusedAsync(main, request.Database, changedSinceFirstCheck, cancellationToken).ConfigureAwait(false);
         }
 
         if (result != "held")
@@ -302,20 +303,35 @@ internal sealed class BranchPause(IEngineConnector connector, TimeProvider clock
     /// 5069 is a general failure of <c>ALTER DATABASE</c>, so the client looks once before it words the message.
     /// </summary>
     private static async Task<SqlBranchException> RefusedAsync(
-        IEngineSession main, string database, Func<CancellationToken, Task<bool>> changedSinceFirstCheck)
+        IEngineSession main, string database, Func<CancellationToken, Task<bool>> changedSinceFirstCheck, CancellationToken cancellationToken)
     {
-        var owner = await main.ScalarAsync(OwnerSql, new Dictionary<string, object?> { ["database"] = database }, CancellationToken.None)
-            .ConfigureAwait(false);
-        if (owner is not null)
+        try
         {
-            var session = Convert.ToInt32(owner, CultureInfo.InvariantCulture);
-            return Failed(string.Create(CultureInfo.InvariantCulture,
-                $"SQL Server refused to pause branch {database}: it is already paused by session {session} (sys.dm_server_suspend_status). Check that this is a stuck SqlBranch snapshot and not a backup before you run 'KILL {session}'."));
+            var owner = await main.ScalarAsync(OwnerSql, new Dictionary<string, object?> { ["database"] = database }, cancellationToken)
+                .ConfigureAwait(false);
+            if (owner is not null)
+            {
+                var session = Convert.ToInt32(owner, CultureInfo.InvariantCulture);
+                return Failed(string.Create(CultureInfo.InvariantCulture,
+                    $"SQL Server refused to pause branch {database}: it is already paused by session {session} (sys.dm_server_suspend_status). Check that this is a stuck SqlBranch snapshot and not a backup before you run 'KILL {session}'."));
+            }
+
+            if (await changedSinceFirstCheck(cancellationToken).ConfigureAwait(false))
+            {
+                return Failed($"Branch {database} changed while the snapshot started; run it again.");
+            }
+        }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            // These questions only pick the message; a failure of one must not hide the refusal.
+        }
+        catch (Exception ex)
+        {
+            throw new OperationCanceledException(
+                $"The snapshot was cancelled, so the copy was discarded. Writes to branch {database} go on.", ex, cancellationToken);
         }
 
-        return Failed(await changedSinceFirstCheck(CancellationToken.None).ConfigureAwait(false)
-            ? $"Branch {database} changed while the snapshot started; run it again."
-            : $"SQL Server refused to pause branch {database} (error 5069). A backup or another ALTER DATABASE of it is probably running.");
+        return Failed($"SQL Server refused to pause branch {database} (error 5069). A backup or another ALTER DATABASE of it is probably running.");
     }
 
     /// <summary>
@@ -331,6 +347,16 @@ internal sealed class BranchPause(IEngineConnector connector, TimeProvider clock
         /// <summary>A command on the main session was given up on: the session may still be running it.</summary>
         private bool _mainLost;
 
+        /// <summary>What the <c>KILL</c> batch answered; unknown when it could not be sent or did not answer.</summary>
+        private Kill _kill = Kill.Unknown;
+
+        private enum Kill
+        {
+            Unknown,
+            Sent,
+            Gone,
+        }
+
         public PauseSessionId Identity { get; } = identity;
 
         public Task<string?> Batch { get; set; } = null!;
@@ -339,11 +365,22 @@ internal sealed class BranchPause(IEngineConnector connector, TimeProvider clock
 
         public bool KillAttempted { get; private set; }
 
-        public bool KillSent { get; private set; }
+        /// <summary>The batch had not answered and not failed when the <c>KILL</c> was decided on.</summary>
+        public bool Stalled { get; private set; }
 
-        /// <summary>True when the pause session is known to be gone: it answered, or it ended after our <c>KILL</c>.</summary>
-        public bool EndConfirmed =>
-            Reply?.StartsWith(Prefix, StringComparison.Ordinal) == true || (KillSent && Batch.IsCompleted);
+        public bool KillSent => _kill == Kill.Sent;
+
+        /// <summary>
+        /// Only our own answer proves the end of the pause session: the batch also completes when nothing but its
+        /// connection breaks, and then the session and its pause can live on.
+        /// </summary>
+        private bool Answered => Reply?.StartsWith(Prefix, StringComparison.Ordinal) == true;
+
+        /// <summary>
+        /// True when the pause session is known to be gone: it answered, it was not there for the <c>KILL</c>, or a batch
+        /// that was still running ended after the <c>KILL</c>.
+        /// </summary>
+        public bool EndConfirmed => Answered || _kill == Kill.Gone || (KillSent && Stalled && Batch.IsCompleted);
 
         public bool LimitReached => Elapsed >= limit;
 
@@ -431,22 +468,48 @@ internal sealed class BranchPause(IEngineConnector connector, TimeProvider clock
 
         /// <summary>
         /// Ends the pause session with <c>KILL</c> when session id and login time are still its own: from the main session,
-        /// or from a new connection when the main session cannot be used. Once, and only while the batch has not answered.
+        /// or from a new connection when the main session cannot be used. Once, and not after the batch has answered.
         /// </summary>
         public async Task KillAsync()
         {
-            if (KillAttempted || Batch.IsCompleted)
+            if (KillAttempted || Answered)
             {
                 return;
             }
 
             KillAttempted = true;
+            Stalled = !Batch.IsCompleted;
+            _kill = await SendKillAsync().ConfigureAwait(false);
+            if (KillSent && !Stalled)
+            {
+                // The batch failed before the KILL, so it cannot show its effect: ask once more, for the same session.
+                await Task.Delay(PollInterval, clock).ConfigureAwait(false);
+                if (await SendKillAsync().ConfigureAwait(false) == Kill.Gone)
+                {
+                    _kill = Kill.Gone;
+                }
+            }
+        }
+
+        /// <summary>Waits for the batch to answer, and ends its session when it has stalled or failed.</summary>
+        public async Task EndBatchAsync()
+        {
+            Observe(Batch);
+            await WaitAsync(Remaining, Batch).ConfigureAwait(false);
+            if (!Answered)
+            {
+                await KillAsync().ConfigureAwait(false);
+                await WaitAsync(StallGrace, Batch).ConfigureAwait(false);
+            }
+        }
+
+        private async Task<Kill> SendKillAsync()
+        {
             if (!_mainLost)
             {
                 try
                 {
-                    KillSent = Killed(await OnMainAsync(token => KillOnAsync(main, token), StallGrace).ConfigureAwait(false));
-                    return;
+                    return Result(await OnMainAsync(token => KillOnAsync(main, token), StallGrace).ConfigureAwait(false));
                 }
                 catch (Exception ex)
                 {
@@ -456,7 +519,7 @@ internal sealed class BranchPause(IEngineConnector connector, TimeProvider clock
 
             try
             {
-                KillSent = Killed(await BoundedAsync(async token =>
+                return Result(await BoundedAsync(async token =>
                 {
                     var control = await connectControl(token).ConfigureAwait(false);
                     await using (control.ConfigureAwait(false))
@@ -467,24 +530,13 @@ internal sealed class BranchPause(IEngineConnector connector, TimeProvider clock
             }
             catch (Exception ex)
             {
-                // The session can end by itself just before; an engine that cannot be reached cannot end it.
+                // An engine that cannot be reached cannot end the session either.
                 ConnectionFailure ??= ex;
+                return Kill.Unknown;
             }
-        }
 
-        /// <summary>Waits for the batch to answer, and ends its session when it has stalled.</summary>
-        public async Task EndBatchAsync()
-        {
-            Observe(Batch);
-            await WaitAsync(Remaining, Batch).ConfigureAwait(false);
-            if (!Batch.IsCompleted)
-            {
-                await KillAsync().ConfigureAwait(false);
-                await WaitAsync(StallGrace, Batch).ConfigureAwait(false);
-            }
+            static Kill Result(object? answer) => Convert.ToInt32(answer, CultureInfo.InvariantCulture) == 1 ? Kill.Sent : Kill.Gone;
         }
-
-        private static bool Killed(object? answer) => Convert.ToInt32(answer, CultureInfo.InvariantCulture) == 1;
 
         private Task<object?> KillOnAsync(IEngineSession session, CancellationToken token) =>
             session.ScalarAsync(KillSql(Identity.SessionId), new Dictionary<string, object?> { ["login"] = Identity.LoginTime }, token);

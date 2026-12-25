@@ -332,7 +332,9 @@ public class BranchPauseTests
         var error = await world.FailsAsync();
 
         Assert.Equal(ErrorCodes.OperationFailed, error.Code);
-        Assert.Contains("could not be confirmed", error.Message, StringComparison.Ordinal);
+        // Nothing had that id and login time any more, so our session is gone and there is nothing to recover from.
+        Assert.Contains("Run the command again.", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("sqlbranch engine stop", error.Message, StringComparison.Ordinal);
         Assert.Single(world.Kills);
         world.AssertNothingLeft();
     }
@@ -401,7 +403,7 @@ public class BranchPauseTests
         var run = world.RunAsync();
         await Assert.ThrowsAsync<SqlBranchException>(() => WithinAsync(run));
 
-        Assert.Equal(["take", "batch", "poll", "copy", "release", "close", "stop"], world.Events);
+        Assert.Equal(["take", "batch", "poll", "copy", "release", "kill", "close", "stop"], world.Events);
     }
 
     [Fact]
@@ -442,7 +444,7 @@ public class BranchPauseTests
     [Fact]
     public async Task A_cancel_whose_kill_does_not_work_says_how_to_recover()
     {
-        var world = new PauseWorld { Holds = false, OnRelease = null, KillSends = false };
+        var world = new PauseWorld { Holds = false, OnRelease = null, KillFails = true };
         world.OnPoll = world.Cancellation.Cancel;
 
         var error = await Assert.ThrowsAsync<OperationCanceledException>(world.RunAsync);
@@ -479,6 +481,103 @@ public class BranchPauseTests
         Assert.Contains("copy limit of 2147483 s", error.Message, StringComparison.Ordinal);
         Assert.Equal(PauseLimit.Maximum, PauseLimit.For(CloneMode.Copy, long.MaxValue));
         world.AssertNothingLeft();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_pause_connection_that_breaks_is_no_proof_the_session_ended(bool faulted)
+    {
+        var world = new PauseWorld { OnRelease = null };
+        // Sent for the KILL itself, and nothing left under that id when asked again.
+        world.KillAnswers.Enqueue(1);
+        world.KillAnswers.Enqueue(0);
+        world.Copy.OnRun = () =>
+        {
+            if (faulted)
+            {
+                world.Reply.SetException(new EngineSqlException("The connection was lost.", [64], 20));
+            }
+            else
+            {
+                world.Answer(null);
+            }
+
+            return world.Copy.UntilStopped();
+        };
+
+        var error = await world.FailsAsync();
+
+        Assert.Equal(2, world.Kills.Count);
+        Assert.Contains("A connection to the engine failed", error.Message, StringComparison.Ordinal);
+        Assert.Contains("Run the command again.", error.Message, StringComparison.Ordinal);
+        world.AssertNothingLeft();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_kill_that_cannot_be_confirmed_after_a_broken_connection_says_how_to_recover(bool stillThere)
+    {
+        // Either the session is still there when asked again, or the KILL cannot be sent at all.
+        var world = new PauseWorld { OnRelease = null, KillSends = stillThere, KillFails = !stillThere };
+        if (stillThere)
+        {
+            world.KillAnswers.Enqueue(1);
+            world.KillAnswers.Enqueue(1);
+        }
+
+        world.Copy.OnRun = () =>
+        {
+            world.Answer(null);
+            return world.Copy.UntilStopped();
+        };
+
+        var error = await world.FailsAsync();
+
+        Assert.Contains("could not be confirmed", error.Message, StringComparison.Ordinal);
+        Assert.Contains("sqlbranch engine stop", error.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_refused_pause_keeps_its_message_when_the_question_after_it_fails(bool ownerFails)
+    {
+        var world = new PauseWorld { Holds = false, OnRelease = null };
+        world.OnPoll = () => world.Answer("sqlbranch pause failed 5069 ALTER DATABASE statement failed.");
+        if (ownerFails)
+        {
+            world.OwnerFailure = new InvalidOperationException("The connection was lost.");
+        }
+        else
+        {
+            world.ChangedCheck = _ => throw new InvalidOperationException("The connection was lost.");
+        }
+
+        var error = await world.FailsAsync();
+
+        Assert.Contains("(error 5069)", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_cancel_during_the_question_after_a_refusal_is_a_cancel_and_reaches_it()
+    {
+        var world = new PauseWorld { Holds = false, OnRelease = null };
+        world.OnPoll = () => world.Answer("sqlbranch pause failed 5069 ALTER DATABASE statement failed.");
+        var reached = false;
+        world.ChangedCheck = token =>
+        {
+            world.Cancellation.Cancel();
+            reached = token.IsCancellationRequested;
+            token.ThrowIfCancellationRequested();
+            return false;
+        };
+
+        var error = await Assert.ThrowsAsync<OperationCanceledException>(world.RunAsync);
+
+        Assert.True(reached, "The check got another token than the command's.");
+        Assert.Contains("Writes to branch dev1 go on.", error.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -554,6 +653,12 @@ public class BranchPauseTests
 
         public List<object?> Kills { get; } = [];
 
+        /// <summary>The <c>KILL</c> batch fails instead of answering.</summary>
+        public bool KillFails { get; init; }
+
+        /// <summary>What the <c>KILL</c> batch answers, one per call, before <see cref="KillSends"/> counts.</summary>
+        public Queue<int> KillAnswers { get; } = new();
+
         public List<TimeSpan> KilledAt { get; } = [];
 
         public FakeCopy Copy { get; }
@@ -567,6 +672,10 @@ public class BranchPauseTests
         public bool Holds { get; set; } = true;
 
         public int? Owner { get; init; }
+
+        public Exception? OwnerFailure { get; set; }
+
+        public Func<CancellationToken, bool>? ChangedCheck { get; set; }
 
         public bool Changed { get; init; }
 
@@ -592,7 +701,7 @@ public class BranchPauseTests
             var endpoint = EngineEndpoint.Loopback(14330);
             await using var main = await Engine.ConnectAsync(endpoint, "pw", CancellationToken.None);
             await new BranchPause(Engine, Clock).RunAsync(
-                main, endpoint, "pw", Request, Copy, _ => Task.FromResult(Changed), Cancellation.Token);
+                main, endpoint, "pw", Request, Copy, token => Task.FromResult(ChangedCheck?.Invoke(token) ?? Changed), Cancellation.Token);
         }
 
         public Task<SqlBranchException> FailsAsync() => Assert.ThrowsAsync<SqlBranchException>(RunAsync);
@@ -627,7 +736,7 @@ public class BranchPauseTests
 
             if (sql == BranchPause.OwnerSql)
             {
-                return Owner;
+                return OwnerFailure is null ? Owner : throw OwnerFailure;
             }
 
             Assert.Equal(BranchPause.KillSql(57), sql);
@@ -638,6 +747,16 @@ public class BranchPauseTests
             Kills.Add(parameters["login"]);
             KilledAt.Add(Clock.Elapsed);
             Events.Add("kill");
+            if (KillFails)
+            {
+                throw new InvalidOperationException("The KILL could not be sent.");
+            }
+
+            if (KillAnswers.TryDequeue(out var answer))
+            {
+                return answer;
+            }
+
             if (KillSends)
             {
                 Answer(null);
