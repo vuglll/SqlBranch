@@ -8,7 +8,7 @@ Measurements and sources: [facts note](../../../docs/research/2026-12-25-branch-
 
 ## Goals / Non-Goals
 
-**Goals:** a consistent copy of a branch in use; no failure loses data of the source branch or leaves it needing repair; a pause that always ends; no hidden leftovers; reuse of the image build.
+**Goals:** a consistent copy of a branch in use; no failure loses data of the source branch or leaves it needing repair; a pause that ends by itself, with one rare exception (D2); no hidden leftovers; reuse of the image build.
 
 **Non-Goals:** a branch made directly from a branch, replacing images, scripts on a snapshot, SQL Server 2019.
 
@@ -28,61 +28,73 @@ Measurements and sources: [facts note](../../../docs/research/2026-12-25-branch-
 
 ### D2. The engine ends the pause, not the client
 
-A stopped client keeps its session, and with it the pause. So one batch does everything from start to end, on its own session. Two sessions take part:
+A stopped client keeps its session, and with it the pause. So one batch does everything from start to end, on its own session. Two sessions take part, both as `sa` in `master`, because an application lock belongs to a database, a principal and a name:
 
 - **Main session:** holds the command's locks, and an exclusive application lock `sqlbranch:pause:<build id>` that means "still copying".
 - **Pause session:** used for this batch only, `Pooling = false`, `ConnectRetryCount = 0`, no command timeout.
 
 ```sql
+SET NOCOUNT ON; SET LOCK_TIMEOUT 10000;
+DECLARE @r int, @result nvarchar(2000) = N'failed';
 BEGIN TRY
   ALTER DATABASE [b] SET SUSPEND_FOR_SNAPSHOT_BACKUP = ON (MODE = COPY_ONLY);
   EXEC @r = sp_getapplock @Resource = N'sqlbranch:pause:<id>', @LockMode = 'Shared',
                           @LockOwner = 'Session', @LockTimeout = <limit in ms>;
+  SET @result = CASE
+    WHEN NOT <this session holds the pause> OR @r = 0 THEN N'lost'
+    WHEN @r = 1  THEN N'held'
+    WHEN @r = -1 THEN N'limit'
+    ELSE CONCAT(N'failed lock ', @r) END;
 END TRY
 BEGIN CATCH
-  IF <this session does not hold the pause> THROW;
-  -- else @result = 'failed <number> <message>'
-END CATCH
--- held:  this session still holds the pause, and @r >= 0
--- limit: it holds the pause, and @r < 0
--- lost:  it does not hold the pause any more
-RAISERROR(@result, 20, 1) WITH LOG;
+  SET @result = CONCAT(N'failed ', ERROR_NUMBER(), N' ', ERROR_MESSAGE());
+END CATCH;
+SET @result = CONCAT(N'sqlbranch pause ', @result);
+RAISERROR(N'%s', 20, 1, @result) WITH LOG;
 ```
 
-"Holds the pause" is a row in `sys.dm_server_suspend_status` with this database, `suspend_session_id = @@SPID` and `is_write_io_frozen = 1`.
+"Holds the pause" is a row in `sys.dm_server_suspend_status` with this database, `suspend_session_id = @@SPID` and `is_write_io_frozen = 1`. `@r = 0` means that the lock was free at once: the main session has lost it, so nobody says "still copying" any more. That is `lost`.
 
 The client:
 
-1. starts the batch, and polls that view from the main session until the pause session has the pause;
-2. checks the files (D3) and copies them;
-3. releases the application lock, which ends the batch;
-4. goes on only when the copy succeeded, the release succeeded, and the batch ended with `held`.
+1. takes the application lock and checks that `sp_getapplock` returned 0 or more; reads the session id and login time of the pause session; notes the time and sends the batch;
+2. polls the view from the main session until the pause session holds the pause. The polling also stops when the batch ends, a connection fails or a cancel comes. Then the attempt is over;
+3. checks the files (D3) and copies them;
+4. when the copy worker has exited with 0 and there was no cancel, does the **normal release** of the application lock, which ends the batch;
+5. goes on only when `sp_releaseapplock` returned 0 and the batch ended with `held`.
 
-Anything else discards the copy. A lost reply is not `held`.
+`held` counts only after a normal release. Anything else discards the copy and releases all locks of the command. A lost reply is not `held`.
 
-**Ending by severity 20.** The error ends the session, and SQL Server then resumes the database. This can only end our own pause. `SUSPEND_FOR_SNAPSHOT_BACKUP = OFF` ends the pause of any session, so a check before it leaves a gap in which we could end somebody else's. The command never sends `OFF`. Measured: with a pause by another session, and with one that replaced ours, theirs stayed. The price is a line "Error: 50000, Severity: 20" and "sqlbranch pause held" in the engine's error log for each snapshot. The documentation says so.
+**Ending by severity 20.** Every path ends with an error that ends the session, and SQL Server then resumes the database. This can only end our own pause. `SUSPEND_FOR_SNAPSHOT_BACKUP = OFF` ends the pause of any session, so a check before it leaves a gap in which we could end somebody else's. The command never sends `OFF`. The text is passed as an argument, because a message of a trigger can contain `%` (measured). The price is two lines in the engine's error log for each snapshot, "Error: 50000, Severity: 20, State: 1." and "sqlbranch pause held". The documentation says so.
 
-**Cancel.** The batch is never cancelled from the client: that would leave the session open with the pause. Ctrl+C releases the application lock instead.
+**Another pause or a backup.** SQL Server reports 3081 and then 5069. `CATCH` sees only the last one, so the result is "failed 5069 ALTER DATABASE statement failed." (measured). The client turns 5069 into "SQL Server refused to pause branch dev1. A backup or another pause of it is probably running."
 
-**Limit**, counted from the start of the pause:
+**Cancel.** Ctrl+C is recorded as the final result first, and nothing later can turn it into a success, also not a copy that exits with 0 after it. Then the client releases the application lock, so that writes resume, and then it stops the `cp`. The batch itself is never cancelled: that would leave the session open with the pause.
+
+**Limit**, counted by the engine from the start of the pause:
 
 | Clone mode | Limit |
 |---|---|
 | `thin` | 30 s |
-| `copy` | total size of the files at 20 MiB/s, at least 60 s |
+| `copy` | total size of the files at 10 MiB/s, at least 60 s |
 
-20 MiB/s is a quarter of what a Mac under emulation reached (80 MiB/s). 10 GiB give 512 s.
+10 GiB give 1024 s. 10 MiB/s is an eighth of what a Mac under emulation reached (80 MiB/s). At the limit the message says: "Copying 10 GiB took longer than the limit of 1024 s, so the copy was discarded and writes to branch dev1 go on. On a thin pool this takes seconds." The last sentence is left out in `thin` mode.
 
 Measured with a 10 s limit: with the client under SIGSTOP and with the engine's network cut, a waiting write finished when the limit was reached, and the branch was no longer paused.
 
-**Triggers.** A server-level DDL trigger for `ALTER_DATABASE` runs inside this batch, while the branch is already paused:
+**Triggers.** A server-level DDL trigger for `ALTER_DATABASE` runs inside the first statement of the batch, while the branch is already paused:
 
-- one that raises an error jumps to `CATCH`. Without the check there, the session stayed open and the pause had no limit;
-- one that writes to the paused branch waits for itself, and the limit is never reached. Only `KILL` ended it.
+- one that raises an error jumps to `CATCH`, and the batch ends its session;
+- one that writes to the paused branch waits for itself, and the batch never reaches its limit.
 
-So a snapshot is refused while an enabled server trigger for `ALTER_DATABASE` exists (`sys.server_triggers` with `sys.server_trigger_events`, which also lists the events of trigger groups). Database triggers did not fire.
+So there are two steps:
 
-*Alternatives:* a client-side timer (rejected: it stops with the client); a second engine session that ends the first with `KILL` (rejected: it also covers the trigger, but adds a session and `KILL` by number for a rare case); polling in the batch instead of a lock (rejected: slower and more code).
+1. A snapshot is refused while an enabled server trigger for `ALTER_DATABASE` exists (`sys.server_triggers` with `sys.server_trigger_events`, which also lists the events of trigger groups). Database triggers do not fire. Event notifications run later and outside the statement, so they are allowed (measured).
+2. A trigger can be enabled between this check and the pause. If the batch has not answered 10 s after the limit, counted from just before it was sent, the client ends the pause session with `KILL` from the main session. It does so only when session id and login time still match, because SQL Server uses session ids again. Measured on both versions: the pause ended and the waiting write finished.
+
+**What remains:** a trigger enabled in that short moment, that writes to the branch, **and** a client that is stopped, killed or cut off at the same time. Then writes to the branch stay blocked until the client goes on and ends its pause session, or until someone does that with `KILL`. Ending the client is not enough: on 2025 the branch was still paused two minutes after `kill -9`, and only `KILL` freed it (measured), because the engine does not notice a lost client while the trigger waits. The number for `KILL` is `suspend_session_id` in `sys.dm_server_suspend_status`. The documentation says this plainly.
+
+*Alternatives:* a client-side timer alone (rejected: it stops with the client); a second engine session that always waits and ends the first with `KILL` (rejected: it covers the remaining case, but adds a third session to every snapshot for something this rare); polling in the batch instead of a lock (rejected: slower and more code).
 
 ### D3. Files are read under the pause and named one by one
 
@@ -113,7 +125,7 @@ The files go to `/pool/build/<id>` and are attached as `sqlbranch_build_<id>`. C
 - The recovery model stays as it is in the branch, as with `--keep-recovery-model`. No flag.
 - No script login is made. `requireThin` is ignored, as for builds.
 
-The copy runs in the container under `timeout` with the limit of D2, and writes its process id to the build folder. After a cancel or a failure, the cleanup stops it and waits for it before it deletes the folder, as `ImageImporter` does with its worker. Ctrl+C also reaches the `docker` client, so a copy that fails after a cancel counts as cancelled, as in `ImageBuilder` today.
+The copy runs in the container under `timeout` with the limit of D2, and writes its process id to the build folder. After a cancel or a failure, the client first ends the pause (D2), then stops the worker and waits for it, and then deletes the folder, as `ImageImporter` does with its worker. Ctrl+C also reaches the `docker` client, so a copy that fails after a cancel counts as cancelled, as in `ImageBuilder` today.
 
 *Alternative:* seal straight from the branch's files. Rejected: the log must be rebuilt, which needs an attached copy.
 
@@ -129,7 +141,7 @@ Nothing waits, except the batch of D2 for its own lock.
 - After the locks, the pool format is read again, as in other commands. An unfinished upgrade refuses.
 - `branch reset`, `rm` and a second snapshot of the source fail with `operation_failed` while its lock is held, and `branch prune` skips it. In the other order the snapshot fails the same way. A taken image name is `image_exists`.
 - This also holds for `ResetAsync` and dispose in SqlBranch.Testing: dispose logs the branch, and a later prune removes it.
-- A stopped client keeps the source's lock until it ends. Then the branch can be used, but not reset or removed.
+- When the limit ends the pause of a stopped client, writes to the source work again. Reset and removal stay blocked until the main session of that client ends, because it still holds the source's lock.
 
 ### D6. State after a failure
 
@@ -137,8 +149,9 @@ The files of the source are only read.
 
 | Failure | Source branch | Left behind | Who repairs |
 |---|---|---|---|
-| Client killed during the pause | Writes resume at once | Build folder | `status` lists it; delete it by hand, as for a killed build |
-| Client stopped, or its network cut | Writes resume at the limit | Build folder, if the client never goes on | The same |
+| Client killed during the pause | Writes resume at once, except in the case under "What remains" in D2 | Build folder | `status` lists it; delete it by hand, as for a killed build |
+| Client stopped, or its network cut | Writes resume at the limit; reset and removal stay blocked until its main session ends | Build folder, if the client never goes on | `status` shows the build as in progress while the session lives. Delete the folder only once `status` lists it as a mismatch |
+| Trigger enabled in between that writes to the branch (D2) | Writes resume at the limit plus 10 s; if the client is stopped or killed too, only after `KILL` (D2) | Nothing, or the build folder of a killed client | Disable the trigger and run the command again |
 | Client killed later | Not affected | Build folder, maybe `sqlbranch_build_<id>` | The same |
 | Engine stopped or killed | Online after `engine start` | Build folder | The same |
 | Pool full | The pause ends; a write works once there is space | Nothing | The user makes room |
@@ -180,7 +193,7 @@ The parent is information only. Nothing looks it up, so removing or never import
 
 In copy mode the command first prints to standard error, for 10 GiB:
 
-> Copying 10 GiB. Writes to branch dev1 wait until the copy ends, at most 512 s. Clients with a shorter command timeout (often 30 s) can fail.
+> Copying 10 GiB. Writes to branch dev1 wait until the copy ends, at most 1024 s. Clients with a shorter command timeout (often 30 s) can fail.
 
 | Case | Code | Exit |
 |---|---|---|
@@ -190,15 +203,15 @@ In copy mode the command first prints to standard error, for 10 GiB:
 | Image name taken | `image_exists` | 1 |
 | Older than SQL Server 2022, TDE, FILESTREAM, memory-optimized, a file elsewhere, an `ALTER_DATABASE` server trigger | `unsupported_feature` | 1 |
 | No room | `pool_full` | 1 |
-| Broken, offline, read-only, not MULTI_USER or busy branch; a pause by someone else or a running backup (error 3081); the limit; a lost pause; changed files; Ctrl+C | `operation_failed` | 1 |
+| Broken, offline, read-only, not MULTI_USER or busy branch; a pause by someone else or a running backup; the limit; a lost pause; changed files; Ctrl+C | `operation_failed` | 1 |
 
-Error 3081 has the same number for a pause by someone else and for a running backup, so the message names both.
+SQL Server gives the same error for a pause by someone else and for a running backup, so the message names both.
 
 ## Risks / Trade-offs
 
 - **Unmasked data** can get into an image that is then exported (D7).
 - **Long pause in copy mode.** 82 s for 6.5 GiB on a Mac. The notice, the limit and the documentation say so.
-- **A slow disk** below 20 MiB/s cannot take a snapshot in copy mode. It fails safely, at the limit.
+- **A slow disk** below 10 MiB/s cannot take a snapshot in copy mode. It fails safely, at the limit.
 - **More copy-on-write.** After a clone on a thin pool, the source's next writes to shared blocks need new space, as for any branch.
 
 ## Migration Plan

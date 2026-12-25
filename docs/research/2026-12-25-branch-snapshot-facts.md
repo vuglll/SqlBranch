@@ -148,6 +148,18 @@ sqlbranch pause held rc 1
 `sys.server_trigger_events` lists `ALTER_DATABASE` also for a trigger on the group
 `DDL_SERVER_LEVEL_EVENTS`.
 
+**The final batch.** A third round tested the batch of design D2 as written there (without
+the prefix "sqlbranch pause"), with `RAISERROR(N'%s', 20, 1, @result) WITH LOG`. The same on both versions:
+
+| Case | Result |
+|---|---|
+| Already frozen by another session | "failed 5069 ALTER DATABASE statement failed.": `CATCH` sees 5069, not 3081. The other freeze stays |
+| Server trigger that raises an error with `%`, `%s` and `%d` in its text | "failed 50000 100% bad %s %d here"; the session is gone, the branch is not frozen |
+| Server trigger that writes to the frozen branch, limit 4 s, client runs | No answer after 14 s. `KILL` from the main session, with session id and login time checked, freed the branch within 0.1 s. A write that waited finished after 11.1 s (2022) and 11.3 s (2025), counted from its own start |
+| The same trigger, client stopped with SIGSTOP and later killed with `kill -9` | **Still frozen** 22 s after the start, and also 10 s (2022) and more than 2 minutes (2025) after the client was killed: the engine does not notice the lost client. On 2025, `KILL` of the session in `sys.dm_server_suspend_status` freed the branch |
+| Event notification for `ALTER_DATABASE` | The freeze works, one notification arrives |
+| Triggers on `DDL_EVENTS`, `DDL_DATABASE_EVENTS`, `DDL_SERVER_LEVEL_EVENTS`, `ALTER_DATABASE` | All four are listed with the event `ALTER_DATABASE` |
+
 **Reads.** An `UPDATE` waited with `WRITELOG`. Reading another row took 0 ms. Reading
 the same row waited until the freeze ended (8.4 s), on both versions, with
 READ_COMMITTED_SNAPSHOT off.
@@ -194,10 +206,10 @@ the branch would be closed for the same time.
 | Fact | Settled by |
 |---|---|
 | Times and behavior on native x86-64 Linux, and with a 50 GB branch | Tasks 4.1, 4.2 |
-| SIGSTOP and a cut network during a real copy; `plain` pool | Tasks 1.6, 2.6 |
+| SIGSTOP during a real copy; `plain` pool | Tasks 1.7, 2.6 |
 | Full disk during the attach of a clone | Task 2.7 |
 | Change data capture, full-text indexes | Not tested, not claimed |
 | Loss of commits with delayed durability in a copy | Not tested; the change does not promise them |
 
-In both rounds the containers, the pool files and the empty pool folder of these runs were
+In all rounds the containers, the pool files and the empty pool folder of these runs were
 removed. No other container, volume or pool was touched.

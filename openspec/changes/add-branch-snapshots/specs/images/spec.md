@@ -50,7 +50,7 @@ A snapshot SHALL get a new minimal log like any other image, and SHALL keep the 
 - **THEN** a branch created from `base1` has user `app` with the same SID and grant
 - **AND** after an export and an import into an engine without login `app`, that login does not exist there
 
-#### Scenario: Triggers do not fire
+#### Scenario: The copied database trigger does not fire
 - **WHEN** the clone mode is `thin` or `copy`, `dev1` has a trigger for `DDL_DATABASE_LEVEL_EVENTS` that writes to `dbo.audit`, the server has one for `CREATE_DATABASE` that writes to a table in `master`, and `sqlbranch branch snapshot dev1 --as base1` exits with code 0
 - **THEN** `dbo.audit` has no new row, neither in `dev1` nor in the files of `base1`, and the manifest lists the database trigger
 

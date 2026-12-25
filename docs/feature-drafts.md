@@ -299,6 +299,11 @@ the image later.
   Test with an `image prune` that scans meanwhile, a new version, and the removal of the
   source right after: the new branch must still reset to the old version. A shared catalog
   lock while the record is written, as in create and reset, may be simpler.
+- **Space.** The main spec says creating a branch grows a thin pool by less than 16 MiB.
+  Keep that for `--from-branch` with an idle source, or change the requirement with a
+  measured number, because recovery of the copy also writes.
+- **Ctrl+C.** `BranchCommands` has no Ctrl+C handling, and `BranchCreator` drops its list
+  of leftovers on a cancel. Both have to change, because the pause must end on a cancel.
 - **Lock conflicts.** A busy source is `operation_failed`, a taken name is `branch_exists`.
   Test both orders.
 - A source whose image was removed can still be copied; `branch reset` of the copy then
