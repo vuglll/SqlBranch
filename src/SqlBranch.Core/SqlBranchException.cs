@@ -39,4 +39,7 @@ public sealed class SqlBranchException : Exception
     public ErrorCode Code { get; }
 
     internal bool IsUnsupportedPoolFormat { get; init; }
+
+    /// <summary>Why an agent branch could not be set up, so the tool server can choose its own text. Null for other failures.</summary>
+    internal Branches.AgentRefusal? Refusal { get; init; }
 }

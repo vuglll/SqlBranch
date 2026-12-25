@@ -1,0 +1,250 @@
+using System.Globalization;
+using SqlBranch.Core.Engine;
+using SqlBranch.Core.Images;
+using SqlBranch.Core.Output;
+
+namespace SqlBranch.Core.Branches;
+
+/// <summary>
+/// The time one removal may take (design D3): the database and the login's sessions share it. It starts when it is first
+/// asked, so a caller can make it before it knows whether anything has to be removed.
+/// </summary>
+internal sealed class RemovalDeadline(TimeProvider time, TimeSpan limit)
+{
+    public static readonly TimeSpan Default = TimeSpan.FromSeconds(30);
+
+    private long? _started;
+
+    public TimeSpan Limit => limit;
+
+    public TimeSpan Remaining
+    {
+        get
+        {
+            _started ??= time.GetTimestamp();
+            var left = limit - time.GetElapsedTime(_started.Value);
+            return left > TimeSpan.Zero ? left : TimeSpan.Zero;
+        }
+    }
+
+    public bool Expired => Remaining == TimeSpan.Zero;
+
+    /// <summary>A token for one statement, so that none runs past the limit.</summary>
+    public CancellationTokenSource Token(CancellationToken cancellationToken)
+    {
+        var remaining = Remaining;
+        var source = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        if (remaining == TimeSpan.Zero)
+        {
+            source.Cancel();
+            return source;
+        }
+
+        var timer = new CancellationTokenSource(remaining, time);
+        source.Token.Register(timer.Dispose);
+        timer.Token.Register(source.Cancel);
+        return source;
+    }
+}
+
+/// <summary>A database with at least one file under a branch's folder.</summary>
+/// <param name="Id">The database ID.</param>
+/// <param name="Name">The database's name.</param>
+/// <param name="State">Its <c>state_desc</c>.</param>
+/// <param name="IsBranchs">It has the branch's name, or its primary file is the branch's own primary file.</param>
+internal sealed record FolderDatabase(int Id, string Name, string State, bool IsBranchs);
+
+/// <summary>The databases that hold files of a branch, and which of them are the branch's (design D4).</summary>
+internal static class BranchDatabases
+{
+    public const string FilesSql =
+        "SELECT d.database_id AS id, d.name AS name, d.state_desc AS state, f.file_id AS file_id, f.physical_name AS path " +
+        "FROM sys.databases AS d JOIN sys.master_files AS f ON f.database_id = d.database_id;";
+
+    /// <summary>
+    /// The databases with a file under the folder of <paramref name="branch"/>. Paths are compared byte for byte, never by the
+    /// server's collation. <paramref name="primaryPath"/> is null when it cannot be known.
+    /// </summary>
+    public static async Task<IReadOnlyList<FolderDatabase>> FindAsync(
+        IEngineSession session, string branch, string? primaryPath, CancellationToken cancellationToken)
+    {
+        var rows = await session.QueryRowsAsync(FilesSql, new Dictionary<string, object?>(), cancellationToken).ConfigureAwait(false);
+        var folder = BranchPaths.Branch(branch) + "/";
+        var found = new List<FolderDatabase>();
+        foreach (var database in rows.GroupBy(r => Convert.ToInt32(r["id"], CultureInfo.InvariantCulture)))
+        {
+            var files = database.Select(r => (Id: Convert.ToInt32(r["file_id"], CultureInfo.InvariantCulture), Path: (string)r["path"]!)).ToArray();
+            if (!files.Any(f => f.Path.StartsWith(folder, StringComparison.Ordinal)))
+            {
+                continue;
+            }
+
+            var name = (string)database.First()["name"]!;
+            var ours = string.Equals(name, branch, StringComparison.Ordinal) ||
+                (primaryPath is not null && files.Any(f => f.Id == 1 && string.Equals(f.Path, primaryPath, StringComparison.Ordinal)));
+            found.Add(new FolderDatabase(database.Key, name, (string)database.First()["state"]!, ours));
+        }
+
+        return found;
+    }
+
+    /// <summary>The path a branch's clone gives the primary file of <paramref name="manifest"/>: the first data file is file 1.</summary>
+    public static string? PrimaryPath(string branch, ImageManifest manifest) =>
+        manifest.Files.FirstOrDefault(f => string.Equals(f.Type, "data", StringComparison.Ordinal)) is { } primary
+            ? $"{BranchPaths.Data(branch)}/{primary.FileName}"
+            : null;
+}
+
+/// <summary>
+/// Removes the database of a branch that someone may hold (design D3). Each round finds the database by its files, evicts
+/// what uses it with <c>SINGLE_USER WITH ROLLBACK IMMEDIATE</c> and drops it. Only a session that still holds a single-user
+/// database after that is ended with <c>KILL</c>.
+/// </summary>
+internal sealed class AgentDatabaseRemover(IEngineConnector connector, EngineEndpoint endpoint, string password, TimeProvider? time = null)
+{
+    public static readonly TimeSpan Pause = TimeSpan.FromMilliseconds(200);
+
+    /// <summary>The user sessions, other than the asking one, that hold the database.</summary>
+    public static string HoldersStatement(int databaseId) =>
+        "SELECT DISTINCT l.request_session_id FROM sys.dm_tran_locks AS l JOIN sys.dm_exec_sessions AS s ON s.session_id = l.request_session_id " +
+        $"WHERE l.resource_type = N'DATABASE' AND l.resource_database_id = {databaseId.ToString(CultureInfo.InvariantCulture)} " +
+        "AND s.is_user_process = 1 AND l.request_session_id <> @@SPID;";
+
+    private readonly TimeProvider _time = time ?? TimeProvider.System;
+
+    /// <summary>One batch: the check that the session still holds the single-user database, and the <c>KILL</c>.</summary>
+    public static string KillStatement(int databaseId, int sessionId)
+    {
+        var id = databaseId.ToString(CultureInfo.InvariantCulture);
+        var session = sessionId.ToString(CultureInfo.InvariantCulture);
+        return "BEGIN TRY IF EXISTS (SELECT 1 FROM sys.databases AS d JOIN sys.dm_tran_locks AS l ON l.resource_database_id = d.database_id " +
+            "JOIN sys.dm_exec_sessions AS s ON s.session_id = l.request_session_id " +
+            $"WHERE d.database_id = {id} AND d.user_access = 1 AND l.resource_type = N'DATABASE' AND l.request_session_id = {session} AND s.is_user_process = 1) " +
+            $"KILL {session}; END TRY BEGIN CATCH END CATCH;";
+    }
+
+    /// <summary>
+    /// Drops the branch's database, however it is named. Throws, having dropped nothing, when a database that is not provably
+    /// the branch's has a file in its folder; and when the database is not gone before <paramref name="deadline"/>.
+    /// </summary>
+    public async Task RemoveAsync(string branch, string? primaryPath, RemovalDeadline deadline, CancellationToken cancellationToken)
+    {
+        IEngineSession? session = null;
+        var left = $"the database of the branch '{branch}'";
+        Exception? last = null;
+        try
+        {
+            while (true)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (deadline.Expired)
+                {
+                    throw new SqlBranchException(ErrorCodes.OperationFailed,
+                        $"{left} could not be removed within {deadline.Limit.TotalSeconds.ToString(CultureInfo.InvariantCulture)} seconds and is left. " +
+                        $"Run the command again.{(last is null ? string.Empty : " Last error: " + last.Message)}", last);
+                }
+
+                try
+                {
+                    session ??= await RunAsync(deadline, t => connector.ConnectAsync(endpoint, password, t), cancellationToken).ConfigureAwait(false);
+                    var open = session;
+                    var found = await RunAsync(deadline, t => BranchDatabases.FindAsync(open, branch, primaryPath, t), cancellationToken).ConfigureAwait(false);
+                    var others = found.Where(d => !d.IsBranchs).ToArray();
+                    if (others.Length > 0)
+                    {
+                        throw new NotTheBranchsException(
+                            $"The database {string.Join(", ", others.Select(d => $"'{d.Name}'"))} has a file in {BranchPaths.Branch(branch)} and is not " +
+                            $"provably the database of the branch '{branch}', so nothing was dropped or deleted. Move its file elsewhere, then run the command again.");
+                    }
+
+                    if (found.Count == 0)
+                    {
+                        return;
+                    }
+
+                    left = "The database " + string.Join(", ", found.Select(d => $"'{d.Name}'"));
+                    foreach (var database in found)
+                    {
+                        await DropAsync(open, database, deadline, cancellationToken).ConfigureAwait(false);
+                    }
+                }
+                catch (NotTheBranchsException ex)
+                {
+                    throw new SqlBranchException(ErrorCodes.OperationFailed, ex.Message);
+                }
+#pragma warning disable CA1031 // Any failure of a round is tried again, on a new session, until the deadline.
+                catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+#pragma warning restore CA1031
+                {
+                    last = ex;
+                    if (session is not null)
+                    {
+                        await session.DisposeAsync().ConfigureAwait(false);
+                        session = null;
+                    }
+                }
+
+                if (!deadline.Expired)
+                {
+                    await Task.Delay(Pause, _time, cancellationToken).ConfigureAwait(false);
+                }
+            }
+        }
+        finally
+        {
+            if (session is not null)
+            {
+                await session.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static async Task DropAsync(IEngineSession session, FolderDatabase database, RemovalDeadline deadline, CancellationToken cancellationToken)
+    {
+        var name = Quoting.Identifier(database.Name);
+        try
+        {
+            // An offline or unrecovered database cannot be altered, and nobody can use it.
+            if (database.State is "ONLINE" or "EMERGENCY")
+            {
+                await ExecuteAsync(session, $"ALTER DATABASE {name} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;", deadline, cancellationToken).ConfigureAwait(false);
+            }
+
+            await ExecuteAsync(session, $"DROP DATABASE {name};", deadline, cancellationToken).ConfigureAwait(false);
+        }
+        catch (EngineSqlException ex) when (!ex.OutcomeUnknown)
+        {
+            // The server refused: another session may hold the single slot. After a timeout or a lost connection nothing
+            // is assumed, and the next round looks the database up first.
+            var holders = await RunAsync(deadline, t => session.QueryAsync(HoldersStatement(database.Id), t), cancellationToken).ConfigureAwait(false);
+            foreach (var holder in holders)
+            {
+                try
+                {
+                    await ExecuteAsync(session, KillStatement(database.Id, Convert.ToInt32(holder[0], CultureInfo.InvariantCulture)), deadline, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (EngineSqlException gone) when (!gone.OutcomeUnknown)
+                {
+                    // It left on its own; the others still have to be ended.
+                }
+            }
+        }
+    }
+
+    private static async Task ExecuteAsync(IEngineSession session, string sql, RemovalDeadline deadline, CancellationToken cancellationToken)
+    {
+        using var source = deadline.Token(cancellationToken);
+        source.Token.ThrowIfCancellationRequested();
+        await session.ExecuteAsync(sql, source.Token).ConfigureAwait(false);
+    }
+
+    private static async Task<T> RunAsync<T>(RemovalDeadline deadline, Func<CancellationToken, Task<T>> run, CancellationToken cancellationToken)
+    {
+        using var source = deadline.Token(cancellationToken);
+        source.Token.ThrowIfCancellationRequested();
+        return await run(source.Token).ConfigureAwait(false);
+    }
+
+    private sealed class NotTheBranchsException(string message) : Exception(message);
+}

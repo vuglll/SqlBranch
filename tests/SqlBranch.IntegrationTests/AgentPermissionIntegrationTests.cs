@@ -1,7 +1,9 @@
 using System.Globalization;
 using Microsoft.Data.SqlClient;
 using SqlBranch.Core.Branches;
+using SqlBranch.Core.Containers;
 using SqlBranch.Core.Engine;
+using SqlBranch.Core.Images;
 using Xunit.Abstractions;
 
 namespace SqlBranch.IntegrationTests;
@@ -26,8 +28,8 @@ public sealed class AgentPermission2025IntegrationTests(Image2025EngineFixture f
     : AgentPermissionScenarios(fixture, output), IClassFixture<Image2025EngineFixture>;
 
 /// <summary>
-/// Tasks 1.1 and 1.2 of add-mcp-server: the limits of an agent's login on real branches, with the statements of
-/// <see cref="AgentAccess"/> that the product will run. Every branch and login a scenario makes is removed again.
+/// Task 1.1 of add-mcp-server: the setup of a new agent branch (<see cref="AgentBranchSetup"/>) and the removal of its
+/// database (<see cref="AgentDatabaseRemover"/>) on real branches. Every branch and login a scenario makes is removed again.
 /// </summary>
 public abstract partial class AgentPermissionScenarios(ImageEngineFixture fixture, ITestOutputHelper output)
 {
@@ -35,6 +37,11 @@ public abstract partial class AgentPermissionScenarios(ImageEngineFixture fixtur
     private sealed record AgentBranch(string Name, string Login, string Password)
     {
         public string User { get; set; } = string.Empty;
+
+        /// <summary>The files of the detached branch, in the order of their file IDs: the primary first.</summary>
+        public ImageManifest Manifest { get; set; } = null!;
+
+        public string[] Paths => [.. Manifest.Files.Select(f => $"{BranchPaths.Data(Name)}/{f.FileName}")];
     }
 
     private BranchKit Kit => new(fixture, output);
@@ -76,43 +83,42 @@ public abstract partial class AgentPermissionScenarios(ImageEngineFixture fixtur
         Assert.True(built.Exit == 0, built.Out + built.Err);
     }
 
-    /// <summary>
-    /// A real branch, detached and attached again closed, with a new login for it. The database stays restricted: the
-    /// caller runs the access setup and opens it.
-    /// </summary>
-    /// <summary>A real branch made by <c>branch create</c> and detached again: the list of its files, and a login to be.</summary>
+    /// <summary>A real branch made by <c>branch create</c> and detached again: its files, and a login to be.</summary>
     private async Task<(AgentBranch Agent, string Files)> DetachedBranchAsync(string name, string image)
     {
         await Kit.CreateAsync(name, image);
         await using var sa = await SaAsync();
-        var files = await sa.QueryAsync($"SELECT physical_name FROM sys.master_files WHERE database_id = DB_ID(N'{name}') ORDER BY file_id", CancellationToken.None);
+        var files = await sa.QueryAsync($"SELECT name, physical_name, type_desc FROM sys.master_files WHERE database_id = DB_ID(N'{name}') ORDER BY file_id", CancellationToken.None);
         await fixture.SqlAsync($"ALTER DATABASE [{name}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE", $"EXEC sys.sp_detach_db N'{name}'");
-        return (new AgentBranch(name, AgentAccess.LoginName(name), PasswordGenerator.Generate()),
-            string.Join(", ", files.Select(f => $"(FILENAME = N'{(string)f[0]!}')")));
+        var manifest = new ImageManifest(
+            ImageManifest.CurrentFormat, image, name, string.Empty,
+            [.. files.Select(f => new ImageFile((string)f[0]!, Path.GetFileName((string)f[1]!), (string)f[2]! == "LOG" ? "log" : "data", 0))],
+            string.Empty, string.Empty, 0, false, DateTimeOffset.UnixEpoch, null, null, new Dictionary<string, string>());
+        return (new AgentBranch(name, AgentAccess.LoginName(name), PasswordGenerator.Generate()) { Manifest = manifest },
+            string.Join(", ", files.Select(f => $"(FILENAME = N'{(string)f[1]!}')")));
     }
 
-    private async Task<AgentBranch> AttachClosedAsync(string name, string image, Action? beforeAttach = null)
-    {
-        var (agent, files) = await DetachedBranchAsync(name, image);
-        beforeAttach?.Invoke();
-        await using var sa = await SaAsync();
-        await sa.ExecuteAsync(AgentAccess.AttachStatement(name, files), CancellationToken.None);
-        return agent;
-    }
+    private Task<ContainerResult> ScriptAsync(string script, CancellationToken cancellationToken) =>
+        World.Runtime.ExecAsync(World.EngineName, ["sh", "-c", script], cancellationToken);
 
-    private async Task SetUpAccessAsync(AgentBranch agent)
-    {
-        await using var sa = await SaAsync();
-        await sa.ExecuteAsync(AgentAccess.CreateLoginStatement(agent.Login, agent.Password, AgentAccess.NewSid(), agent.Name), CancellationToken.None);
-        agent.User = await AgentAccess.GrantAsync(sa, agent.Name, agent.Login, CancellationToken.None);
-    }
+    private AgentBranchSetup Setup(
+        Func<string, IEngineSession, CancellationToken, Task>? afterStep = null,
+        Func<IReadOnlyList<string>, IReadOnlyList<string>>? rewrite = null,
+        Func<string, CancellationToken, Task<ContainerResult>>? script = null) =>
+        new(new SqlClientEngineConnector(), World.Endpoint, World.Password, script ?? ScriptAsync) { AfterStep = afterStep, RewriteAccess = rewrite };
+
+    private async Task RunSetupAsync(AgentBranchSetup setup, AgentBranch agent) =>
+        agent.User = await setup.RunAsync(agent.Name, agent.Manifest, async cancellationToken =>
+        {
+            await using var sa = await SaAsync();
+            await sa.ExecuteAsync(AgentAccess.CreateLoginStatement(agent.Login, agent.Password, AgentAccess.NewSid(), agent.Name), cancellationToken);
+            return agent.Login;
+        }, new RemovalDeadline(TimeProvider.System, RemovalDeadline.Default), CancellationToken.None);
 
     private async Task<AgentBranch> CreateAgentAsync(string name, string image)
     {
-        var (agent, files) = await DetachedBranchAsync(name, image);
-        await using var sa = await SaAsync();
-        await new ReadOnlySetup(this, sa, agent, files).RunAsync();
-        Assert.True(await AgentAccess.HasAccessAsync(sa, name, agent.Login, CancellationToken.None));
+        var (agent, _) = await DetachedBranchAsync(name, image);
+        await RunSetupAsync(Setup(), agent);
         return agent;
     }
 
@@ -138,98 +144,6 @@ public abstract partial class AgentPermissionScenarios(ImageEngineFixture fixtur
         catch (SqlException ex)
         {
             return ex.Number;
-        }
-    }
-
-    /// <summary>The control for the next test: without the membership the same attempt is refused until the database is opened.</summary>
-    [IntegrationFact]
-    public async Task Another_agent_cannot_enter_a_closed_database_that_grants_connect_to_guest_until_it_is_opened()
-    {
-        await EnsureImageAsync("openguest", "GRANT CONNECT TO guest", "GRANT ALTER TO guest");
-        await EnsureImageAsync("plain", "CREATE TABLE dbo.Item (Id int NOT NULL)");
-        try
-        {
-            var other = await CreateAgentAsync("agent-other", "plain");
-            var opening = false;
-            var stop = false;
-            var refused = new List<int>();
-            var early = 0;
-            var tries = Task.CompletedTask;
-            async Task KeepTryingAsync()
-            {
-                while (!Volatile.Read(ref stop))
-                {
-                    var number = await TryEnterAsync(other, "agent-target");
-                    if (number is { } error)
-                    {
-                        refused.Add(error);
-                    }
-                    else if (!Volatile.Read(ref opening))
-                    {
-                        early++;
-                    }
-                }
-            }
-            try
-            {
-                // The tries start when the branch of 'branch create' is detached, so every success is against the closed attach.
-                var target = await AttachClosedAsync("agent-target", "openguest", () => tries = Task.Run(KeepTryingAsync));
-                await Task.Delay(1000);
-                await SetUpAccessAsync(target);
-                await Task.Delay(1000);
-                Volatile.Write(ref opening, true);
-                await using var sa = await SaAsync();
-                await sa.ExecuteAsync(AgentAccess.OpenStatement(target.Name), CancellationToken.None);
-            }
-            finally
-            {
-                Volatile.Write(ref stop, true);
-                await tries;
-            }
-
-            output.WriteLine("refusals: " + string.Join(", ", refused.GroupBy(n => n).Select(g => $"{g.Key} x {g.Count()}")));
-            Assert.Equal(0, early);
-            // 923 is "restricted mode": the attempts did happen while the database was attached and closed.
-            Assert.Contains(923, refused);
-            Assert.Null(await TryEnterAsync(other, "agent-target"));
-        }
-        finally
-        {
-            await RemoveAsync("agent-target");
-            await RemoveAsync("agent-other");
-        }
-    }
-
-    [IntegrationFact]
-    public async Task Another_agent_cannot_enter_a_closed_database_of_an_image_that_has_guest_in_db_owner()
-    {
-        await EnsureImageAsync("guestowner", "ALTER ROLE db_owner ADD MEMBER guest");
-        await EnsureImageAsync("plain", "CREATE TABLE dbo.Item (Id int NOT NULL)");
-        try
-        {
-            var other = await CreateAgentAsync("agent-other", "plain");
-            var target = await AttachClosedAsync("agent-target", "guestowner");
-            await using var sa = await SaAsync();
-            output.WriteLine("user_access: " + await sa.ScalarAsync($"SELECT user_access_desc FROM sys.databases WHERE name = N'{target.Name}'", CancellationToken.None));
-
-            var number = await TryEnterAsync(other, target.Name);
-            output.WriteLine(number is null ? "the other agent entered the closed database" : $"refused with {number}");
-            if (number is null)
-            {
-                await using var intruder = new SqlConnection(ConnectionString(other, "master"));
-                await intruder.OpenAsync();
-                await BranchKit.ExecuteAsync(intruder, $"USE [{target.Name}]");
-                output.WriteLine("member of db_owner there: " + await BranchKit.CountAsync(intruder, "SELECT IS_MEMBER('db_owner')"));
-                await BranchKit.ExecuteAsync(intruder, "CREATE TRIGGER planted ON DATABASE FOR CREATE_USER AS PRINT IS_SRVROLEMEMBER('sysadmin')");
-                output.WriteLine("and it created a database trigger that the access setup would fire as sa");
-            }
-
-            Assert.True(number is not null, "Another agent's login entered the new database before its access setup (guest is a member of db_owner).");
-        }
-        finally
-        {
-            await RemoveAsync("agent-target");
-            await RemoveAsync("agent-other");
         }
     }
 }

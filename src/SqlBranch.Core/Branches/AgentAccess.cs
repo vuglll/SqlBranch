@@ -39,7 +39,7 @@ internal static class AgentAccess
 
     /// <summary>
     /// The attach that leaves the new database closed to everyone but members of <c>db_owner</c>, <c>dbcreator</c> and
-    /// <c>sysadmin</c> until <see cref="OpenStatement"/> runs. <paramref name="files"/> is the list of <c>(FILENAME = ...)</c>.
+    /// <c>sysadmin</c> until <see cref="AgentBranchSetup"/> opens it. <paramref name="files"/> is the list of <c>(FILENAME = ...)</c>.
     /// </summary>
     public static string AttachStatement(string database, string files) =>
         $"CREATE DATABASE {Quoting.Identifier(database)} ON {files} FOR ATTACH WITH RESTRICTED_USER;";
@@ -47,6 +47,10 @@ internal static class AgentAccess
     public static string CreateLoginStatement(string login, string password, byte[] sid, string database) =>
         $"CREATE LOGIN {Quoting.Identifier(login)} WITH PASSWORD = {Quoting.Literal(password)}, SID = 0x{Convert.ToHexString(sid)}, " +
         $"DEFAULT_DATABASE = {Quoting.Identifier(database)}, CHECK_POLICY = ON;";
+
+    public static string DisableTriggerStatement(string trigger) => $"DISABLE TRIGGER {Quoting.Identifier(trigger)} ON DATABASE;";
+
+    public static string EnableTriggerStatement(string trigger) => $"ENABLE TRIGGER {Quoting.Identifier(trigger)} ON DATABASE;";
 
     /// <summary>The statements that run inside the branch's database, in order: the user, its roles, its grants, its denials.</summary>
     public static IReadOnlyList<string> SetupStatements(string user, string login, AgentSecurables securables)
@@ -91,29 +95,6 @@ internal static class AgentAccess
 
         return new AgentSecurables(Of("P"), Of("C"), Of("A"), Of("S"));
     }
-
-    /// <summary>
-    /// Adds the user of <paramref name="login"/> to <paramref name="database"/> with its roles, grants and denials, and returns
-    /// the user's name. The name is picked again while the image has it.
-    /// </summary>
-    public static async Task<string> GrantAsync(
-        IEngineSession session, string database, string login, CancellationToken cancellationToken, Func<string>? newUserName = null)
-    {
-        var securables = await ReadSecurablesAsync(session, database, cancellationToken).ConfigureAwait(false);
-        var taken = new HashSet<string>(securables.Principals, StringComparer.OrdinalIgnoreCase);
-        string user;
-        do
-        {
-            user = (newUserName ?? NewUserName)();
-        }
-        while (taken.Contains(user));
-
-        await session.ExecuteAsync(SetupBatch(database, SetupStatements(user, login, securables)), cancellationToken).ConfigureAwait(false);
-        return user;
-    }
-
-    /// <summary>The last step: opens the database to the logins that have a user in it.</summary>
-    public static string OpenStatement(string database) => $"ALTER DATABASE {Quoting.Identifier(database)} SET MULTI_USER;";
 
     /// <summary>What <c>HAS_DBACCESS</c> says about the database when the login asks it, run from <c>master</c>.</summary>
     public static async Task<bool> HasAccessAsync(IEngineSession session, string database, string login, CancellationToken cancellationToken)

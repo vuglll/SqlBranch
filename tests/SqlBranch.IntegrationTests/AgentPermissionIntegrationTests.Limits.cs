@@ -4,7 +4,7 @@ using SqlBranch.Core.Engine;
 
 namespace SqlBranch.IntegrationTests;
 
-/// <summary>Task 1.1 and the rest of 1.2: what an agent's login can and cannot do in a branch made by the read-only setup.</summary>
+/// <summary>What an agent's login can and cannot do in a branch made by the setup of a new agent branch.</summary>
 public abstract partial class AgentPermissionScenarios
 {
     private const string CommittedDatabasePermissions =
@@ -207,7 +207,7 @@ public abstract partial class AgentPermissionScenarios
             }
 
             Assert.False(await AccessAsync("restricted database"));
-            await sa.ExecuteAsync(AgentAccess.OpenStatement(agent.Name), CancellationToken.None);
+            await sa.ExecuteAsync($"ALTER DATABASE [{agent.Name}] SET MULTI_USER;", CancellationToken.None);
             Assert.True(await AccessAsync("normal user"));
             await sa.ExecuteAsync($"EXEC [{agent.Name}].sys.sp_executesql N'DENY CONNECT TO sqlbranch_probe'", CancellationToken.None);
             Assert.False(await AccessAsync("DENY CONNECT"));
