@@ -176,7 +176,9 @@ internal sealed partial class UpgradeWorld
         var run = World.Runtime.RunHandler;
         World.Runtime.RunHandler = spec =>
         {
-            var credentialsWrite = spec.Stdin is not null && FakeContainerRuntime.ScriptOf(spec).Contains("credentials.json.new", StringComparison.Ordinal);
+            // Only the upgrade's writes (format 2): init writes its format-1 file through the same script.
+            var credentialsWrite = spec.Stdin?.Contains("\"format\":2", StringComparison.Ordinal) == true &&
+                FakeContainerRuntime.ScriptOf(spec).Contains("credentials.json.new", StringComparison.Ordinal);
             if (credentialsWrite && !_inCredentialsHook && OnCredentialsWrite is { } hook)
             {
                 _inCredentialsHook = true;
@@ -216,7 +218,7 @@ internal sealed partial class UpgradeWorld
                 DeletedFiles.Add(EngineCredentials.Path + ".new");
             }
             var result = run(spec);
-            if (spec.Stdin is { } content && FakeContainerRuntime.ScriptOf(spec).Contains("credentials.json.new", StringComparison.Ordinal))
+            if (spec.Stdin is { } content && credentialsWrite)
             {
                 TemporaryFiles.Remove(EngineCredentials.Path + ".new");
                 Writes.Add(result.Succeeded

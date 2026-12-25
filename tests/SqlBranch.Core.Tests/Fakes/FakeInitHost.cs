@@ -209,26 +209,25 @@ internal sealed class FakeInitHost
             return CredentialsReply();
         }
 
-        if (spec.Stdin is { } rewritten && script.Contains("credentials.json.new", StringComparison.Ordinal) && script.Contains("mv -f", StringComparison.Ordinal))
+        // Both formats are written by one script (a temporary file, then a rename), so the content tells them apart: init
+        // writes format 1 and the pool upgrade writes format 2.
+        if (spec.Stdin is { } json && script.Contains("credentials.json.new", StringComparison.Ordinal) && script.Contains("mv -f", StringComparison.Ordinal))
         {
-            // The format-2 write (design D2): the old file stays when a step before the rename fails.
-            CredentialsRewrites.Add(rewritten);
-            if (CredentialsRewriteFailure is { } failure)
+            var upgradeWrite = json.Contains("\"format\":2", StringComparison.Ordinal);
+            if (upgradeWrite)
             {
-                return FakeContainerRuntime.Fail(1, failure);
+                CredentialsRewrites.Add(json);
+                if (CredentialsRewriteFailure is { } failure)
+                {
+                    return FakeContainerRuntime.Fail(1, failure);
+                }
             }
-
-            CredentialsJson = rewritten;
-            return FakeContainerRuntime.Ok();
-        }
-
-        if (spec.Stdin is { } json && script.Contains("cat > /pool/engine/credentials.json", StringComparison.Ordinal))
-        {
-            if (FailStep == "credentials")
+            else if (FailStep == "credentials")
             {
                 return FakeContainerRuntime.Fail(1, "no space left on device");
             }
 
+            // The old file stays when a step before the rename fails.
             CredentialsJson = json;
             return FakeContainerRuntime.Ok();
         }

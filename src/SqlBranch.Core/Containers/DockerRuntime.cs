@@ -143,6 +143,13 @@ public sealed class DockerRuntime : IContainerRuntime
         return await RunDockerAsync(["exec", container, .. command], null, cancellationToken).ConfigureAwait(false);
     }
 
+    public async Task<ContainerResult> ExecAsRootAsync(string container, IReadOnlyList<string> command, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(command);
+        await RequireManagedAsync(container, cancellationToken).ConfigureAwait(false);
+        return await RunDockerAsync(["exec", "--user", "0", container, .. command], null, cancellationToken).ConfigureAwait(false);
+    }
+
     public async Task<IStreamingProcess> ExecStreamAsync(string container, IReadOnlyList<string> command, StreamDirection direction, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(command);

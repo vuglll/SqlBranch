@@ -272,9 +272,10 @@ label is the user's own: it is not a pool, and `init`, `doctor` and
 ## The engine credentials file
 
 `/pool/engine/credentials.json` holds the engine's `sa` password. It is owned
-by the engine's user (10001) with mode 600 and is written through a short-lived
-work container, with the password on standard input only, never in an argument,
-an environment variable or a log. There are two formats:
+by root (0:0) with mode 600, so SQL Server's user cannot read or write it. The
+tool reads it as root, in a short-lived work container or by `docker exec`, and
+writes it in a work container, with the password on standard input only, never
+in an argument, an environment variable or a log. There are two formats:
 
 ```json
 {"user":"sa","password":"..."}
@@ -298,15 +299,16 @@ formats. A file that says a format above 2 is refused with `operation_failed`;
 the message names the format and tells the user to update the `sqlbranch` tool
 and the SqlBranch.Testing package.
 
-A format-2 file is written by a new path, not in place: the work container runs
-as root (the engine image's own user cannot change ownership), writes
-`credentials.json.new`, sets owner 10001:0 and mode 600, flushes it, renames it
-over `credentials.json` and flushes the directory. If a step before the rename
-fails, for example because the pool is full, the run deletes its own temporary
-file and leaves the old file as it was, so the pool keeps its format; a full pool
-is `pool_full`. A run that is killed before the rename leaves
-`credentials.json.new`, which `status` lists as an upgrade leftover (see
-[status](#sqlbranch-status)); after the rename none is left.
+Both formats are written the same way, not in place: the work container runs
+as root (the engine image's own user cannot change ownership), deletes an old
+`credentials.json.new`, creates it anew and fails if the file exists, sets owner
+0:0 and mode 600, flushes it, renames it over `credentials.json` and flushes the
+directory. If a step before the rename fails, for example because the pool is
+full, the run deletes its own temporary file and leaves the old file as it was,
+so the pool keeps its format; in `pool upgrade` a full pool is `pool_full`. A
+run that is killed before the rename leaves `credentials.json.new`, which
+`status` lists as an upgrade leftover (see [status](#sqlbranch-status)); the
+next write deletes it, and after the rename none is left.
 
 ## Pool layout
 

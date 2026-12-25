@@ -437,6 +437,8 @@ public sealed class PoolProvisionerTests
 
         public Task<ContainerResult> ExecAsync(string container, IReadOnlyList<string> command, CancellationToken cancellationToken) => throw new NotSupportedException();
 
+        public Task<ContainerResult> ExecAsRootAsync(string container, IReadOnlyList<string> command, CancellationToken cancellationToken) => throw new NotSupportedException();
+
         public Task<IStreamingProcess> ExecStreamAsync(string container, IReadOnlyList<string> command, StreamDirection direction, CancellationToken cancellationToken) => throw new NotSupportedException();
 
         public Task CopyToAsync(string container, string hostPath, string containerPath, string owner, CancellationToken cancellationToken) => throw new NotSupportedException();

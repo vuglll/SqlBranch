@@ -393,7 +393,7 @@ public sealed class EngineInitializer
                 var removals = new List<string>();
                 if (created.Credentials)
                 {
-                    removals.Add($"rm -f {EngineCredentials.Path}");
+                    removals.Add($"rm -f {EngineCredentials.Path} {EngineCredentials.TemporaryPath}");
                 }
 
                 if (created.EngineDir)

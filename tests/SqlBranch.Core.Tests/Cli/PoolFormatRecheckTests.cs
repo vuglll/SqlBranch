@@ -283,6 +283,9 @@ public sealed class PoolFormatRecheckTests
         Assert.Equal(2, file!.Format);
         Assert.Equal(UpgradeRecord.Running, file.Upgrade!.State);
         Assert.Empty(runtime.Runs);
+        // One exec, as root: the file belongs to root (design D6).
+        Assert.Single(runtime.RootExecs);
+        Assert.Equal(["exec sqlbranch-engine"], runtime.Calls);
     }
 
     [Fact]

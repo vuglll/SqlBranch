@@ -121,8 +121,10 @@ public sealed class EngineInitializerTests
         var write = _runtime.Runs.Single(r => r.Stdin is not null);
         var script = FakeContainerRuntime.ScriptOf(write);
         Assert.Contains("umask 077", script, StringComparison.Ordinal);
-        Assert.Contains("chmod 600 /pool/engine/credentials.json", script, StringComparison.Ordinal);
-        Assert.Contains("chown 10001:0 /pool/engine/credentials.json", script, StringComparison.Ordinal);
+        Assert.Contains("set -C; ", script, StringComparison.Ordinal);
+        Assert.Contains("chown 0:0 '/pool/engine/credentials.json.new'", script, StringComparison.Ordinal);
+        Assert.Contains("chmod 600 '/pool/engine/credentials.json.new'", script, StringComparison.Ordinal);
+        Assert.Contains("mv -f '/pool/engine/credentials.json.new' '/pool/engine/credentials.json'", script, StringComparison.Ordinal);
         Assert.False(write.Privileged);
         Assert.True(write.RemoveWhenDone);
     }

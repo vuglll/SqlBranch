@@ -32,7 +32,6 @@ public sealed class ImageListRemoveTests
     /// <summary>Manifests of nested versions: image name, version folder, manifest text.</summary>
     private readonly Dictionary<(string Name, string Dir), string> _nested = [];
 
-    private string? _credentialsLine;
     private bool _hasIds;
 
     /// <summary>Every script run in the engine, in order, apart from the clone probe and the status listing.</summary>
@@ -63,7 +62,7 @@ public sealed class ImageListRemoveTests
                 return inner(container, command);
             }
 
-            if (script.Contains("SQLBRANCH_PROBE", StringComparison.Ordinal))
+            if (script.Contains("SQLBRANCH_PROBE", StringComparison.Ordinal) || script == EngineCredentials.RereadScript)
             {
                 return inner(container, command);
             }
@@ -126,20 +125,6 @@ public sealed class ImageListRemoveTests
         return script[from..script.IndexOf('\'', from)];
     }
 
-    /// <summary>What the listing script prints for a credentials file: only the format number, 1 when there is none.</summary>
-    private static string FormatNumber(string credentialsJson)
-    {
-        try
-        {
-            using var document = JsonDocument.Parse(credentialsJson);
-            return document.RootElement.TryGetProperty("format", out var f) ? f.GetInt32().ToString(System.Globalization.CultureInfo.InvariantCulture) : "1";
-        }
-        catch (JsonException)
-        {
-            return "unreadable";
-        }
-    }
-
     private string Listing(bool batchBranches = false)
     {
         var lines = new List<string>();
@@ -147,11 +132,6 @@ public sealed class ImageListRemoveTests
         {
             lines.Add("SQLBRANCH_FORMAT2CONTENT");
         }
-        if (_credentialsLine is not null)
-        {
-            lines.Add($"SQLBRANCH_POOLCRED|{FormatNumber(_credentialsLine)}");
-        }
-
         foreach (var (name, json) in _catalogs)
         {
             lines.Add($"SQLBRANCH_CATALOG|{name}|{Convert.ToBase64String(Encoding.UTF8.GetBytes(json))}");
@@ -205,8 +185,7 @@ public sealed class ImageListRemoveTests
     /// <summary>Makes the pool a format-2 pool, as the helper writes it (design D2).</summary>
     private void UseFormat2()
     {
-        _credentialsLine = Format2Pool.Credentials();
-        _world.Host.CredentialsJson = _credentialsLine;
+        _world.Host.CredentialsJson = Format2Pool.Credentials();
     }
 
     private void AddVersion(string name, string source, string stamp = "20261201T090000000Z")
@@ -548,16 +527,49 @@ public sealed class ImageListRemoveTests
     }
 
     [Fact]
-    public void The_listing_script_never_sends_the_credentials_file_through_stdout()
+    public void The_listing_script_does_not_touch_the_credentials_file()
     {
-        Assert.DoesNotContain("base64 -w0 /pool/engine/credentials.json", ImageCatalog.ListingScript, StringComparison.Ordinal);
-        _credentialsLine = """{"format":2,"engine":{"user":"sa","password":"SENTINEL-PASSWORD"}}""";
-        _world.Host.CredentialsJson = _credentialsLine;
+        // The file belongs to root (design D6), and the listing runs as the engine's user.
+        Assert.DoesNotContain("credentials", ImageCatalog.ListingScript, StringComparison.Ordinal);
+        Assert.DoesNotContain("credentials", ImageCatalog.ListingWithBranchBatchScript, StringComparison.Ordinal);
+    }
 
-        var listing = Listing();
+    [Fact]
+    public void Image_list_reads_the_format_by_one_root_exec_and_starts_no_container_for_it()
+    {
+        _world.Host.CredentialsJson = Format2Pool.Credentials();
+        AddVersion("crm", "Crm");
 
-        Assert.Contains("SQLBRANCH_POOLCRED|2", listing, StringComparison.Ordinal);
-        Assert.DoesNotContain("SENTINEL", listing, StringComparison.Ordinal);
+        Assert.Equal(0, _world.Run("image", "list").Exit);
+
+        var root = Assert.Single(_world.Runtime.RootExecs);
+        Assert.Equal(EngineCredentials.RereadScript, root.Command[2]);
+        Assert.DoesNotContain(_world.Runtime.Runs, r => FakeContainerRuntime.ScriptOf(r).Contains("SQLBRANCH_CREDENTIALS=", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(false, 0)]
+    [InlineData(true, 1)]
+    public void Credentials_that_neither_the_exec_nor_a_container_can_read_count_as_format_1_only_without_format_2_content(bool ids, int exit)
+    {
+        _hasIds = ids;
+        AddImage("shop", "Shop");
+        var exec = _world.Runtime.ExecHandler;
+        _world.Runtime.ExecHandler = (container, command) => command[^1] == EngineCredentials.RereadScript
+            ? FakeContainerRuntime.Fail(126, "exec failed")
+            : exec(container, command);
+        var run = _world.Runtime.RunHandler;
+        _world.Runtime.RunHandler = spec => FakeContainerRuntime.ScriptOf(spec).Contains("SQLBRANCH_CREDENTIALS=", StringComparison.Ordinal)
+            ? FakeContainerRuntime.Fail(1, "no such image")
+            : run(spec);
+
+        var list = Json("image", "list");
+
+        Assert.Equal(exit, list.Exit);
+        if (exit == 1)
+        {
+            Assert.Equal("operation_failed", Code(list.Json));
+        }
     }
 
     [Fact]
@@ -578,7 +590,7 @@ public sealed class ImageListRemoveTests
     [Fact]
     public void A_pool_format_above_2_makes_the_list_exit_1_with_operation_failed()
     {
-        _credentialsLine = """{"format":3,"engine":{"user":"sa","password":"x"}}""";
+        _world.Host.CredentialsJson = """{"format":3,"engine":{"user":"sa","password":"x"}}""";
 
         var json = Json("image", "list");
 
@@ -842,8 +854,7 @@ public sealed class ImageListRemoveTests
     [InlineData(false, false)]
     public void Image_list_and_export_with_unreadable_credentials_refuse_format_2_content(bool ids, bool catalog)
     {
-        _credentialsLine = "{not json";
-        _world.Host.CredentialsJson = _credentialsLine;
+        _world.Host.CredentialsJson = "{not json";
         _hasIds = ids;
         AddImage("shop", "Shop");
         if (catalog)
