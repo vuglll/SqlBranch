@@ -107,6 +107,20 @@ public sealed class PoolUpgradeTests
         Assert.Empty(branches.GetProperty("removedBase").EnumerateArray());
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void The_upgrade_warns_when_the_storage_refuses_the_repair_and_still_succeeds(bool refused)
+    {
+        _pool.World.Host.HardenRefused = refused;
+
+        var run = Json();
+
+        Assert.Equal(0, run.Exit);
+        Assert.Equal(refused, run.Err.Contains("warning: SQL Server can still write to the engine password file in ", StringComparison.Ordinal));
+        Assert.Equal(2, run.Json.GetProperty("pool").GetProperty("format").GetInt32());
+    }
+
     [Fact]
     public void A_symbolic_link_instead_of_the_password_file_fails_the_upgrade_before_it_writes()
     {

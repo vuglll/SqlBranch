@@ -91,10 +91,13 @@ VM's own disk (ext4).
 | 3. The engine's user cannot delete, rename or append to the file, or rename `/pool/engine`; it can create a folder in `/pool` and a file in `/pool/engine` | pass | pass |
 | 4. 0.2.2 `branch create`, `branch reset`, `init` | exit 0; layout and hash unchanged | same |
 
-First start on an empty engine folder with the layout, login, stop, start, login:
-pass for `2022-latest` (16.0.4325.4) and `2025-latest` (17.0.5065.9), each on a Docker
-volume (ext4). Not run: a first start on XFS with this layout, and 2025 on a real pool.
-Task 3.4 covers the first.
+First start on an empty engine folder of a Docker volume (ext4), then login, stop,
+start, login: the sequence passed for `2022-latest` (16.0.4325.4) and `2025-latest`
+(17.0.5065.9). **It did not test the layout** (corrected 2026-12-25): Docker
+replaced the mode of the empty folder with the image's `770` on that first mount, so
+the engine ran without mode `1775` and the sticky bit. See "Empty folder of a Docker
+volume" below. Not run then: a first start on XFS with this layout, and 2025 on a
+real pool.
 
 **Control.** With 0.2.2's own owners and modes, the same build script succeeded (exit 0),
 the file's hash changed, and every later command failed with "The engine credentials file

@@ -305,8 +305,9 @@ warning: SQL Server can still write to the engine password file in <pool>, so a 
 
 To protect the file, keep the pool on a Linux file system: use a managed pool
 (`poolBackend: loop-xfs`, chosen at the first `init`), or on Linux a `plain`
-folder on a local disk. A folder shared into Docker Desktop from macOS or
-Windows accepts the changes of owner and does not enforce them.
+folder on a local disk. A folder shared into Docker Desktop from macOS
+accepts the changes of owner and does not enforce them. One shared from Windows
+may not enforce them either; that was not measured.
 
 On Linux, a `plain` pool folder belongs to root afterwards. To put a backup
 into `<pool>/import/` by hand, you may need to create that folder with `sudo`.

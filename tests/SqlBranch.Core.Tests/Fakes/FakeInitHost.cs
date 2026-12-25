@@ -273,8 +273,11 @@ internal sealed class FakeInitHost
         return FakeContainerRuntime.Ok();
     }
 
+    /// <summary>The repair script says the storage refused a change.</summary>
+    public bool HardenRefused { get; set; }
+
     private ContainerResult HardenReply() => LinkedPath is null
-        ? FakeContainerRuntime.Ok()
+        ? FakeContainerRuntime.Ok(HardenRefused ? "SQLBRANCH_HARDEN=refused\n" : string.Empty)
         : new ContainerResult(3, "SQLBRANCH_HARDEN_LINK=" + LinkedPath + "\n", string.Empty);
 
     /// <summary>What the read script prints: the file as base64, or <c>none</c>.</summary>

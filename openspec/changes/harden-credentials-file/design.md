@@ -34,6 +34,8 @@ The engine group is what `id -g mssql` prints in the engine image, or 10001 if t
 
 Both mounts show the same folder and file on disk, so one change covers both paths.
 
+The engine mounts the sub-folder of a volume pool with `volume-nocopy`. Without it Docker, on the first mount of an empty folder, replaces mode 1775 with the 770 of the image's `/var/opt/mssql`, and the sticky bit is gone (measured 2026-12-25).
+
 *Alternatives:*
 - `/pool/engine` as root 0755, with SQL Server's folders created in advance. Rejected: it needs a complete list of what every SQL Server version creates there.
 - `/pool` with group 0. Rejected: user 10001 is not in group 0 on the measured image, so it could not create anything in the pool.
@@ -71,7 +73,7 @@ Mode comes before owner in step 2 so that SQL Server never loses write access, n
 | Repeat `init` | Root `docker exec`, after the engine is up and accepts the stored password | Check (D4) |
 | `image build` with scripts or post-scripts | Root `docker exec`, after the image lock and the re-read of the format, before the first script | Check (D4) |
 | `image build --from-bacpac` | Same, before SqlPackage runs. The package's objects are created as the database owner | Check (D4) |
-| `pool upgrade` that has work to do | Root `docker exec`, under the upgrade lock, before the first write | No check |
+| `pool upgrade` that has work to do | Root `docker exec`, under the upgrade lock, before the first write | No check. It prints the D4 warning when the repair reports "refused" |
 
 A backup build without scripts runs no repository SQL, so it does nothing extra. A script or BACPAC build pays two extra `docker exec` calls. `branch create`, `branch reset` and the test fixtures pay nothing.
 
@@ -143,7 +145,7 @@ No new pool format: it would lock out 0.2.2, and it could not stop an old `init`
 
 ### D8. A 0.2.x backport stays possible
 
-`Harden`, the check and the `find` in `DirectoryPool` depend only on running a script in a container, so they are written without format-2 types. The upgrade, `image list` and re-read parts exist only in 0.3 and would be left out.
+`Harden`, the check and the `find` in `DirectoryPool` depend only on running a script in a container, so they are written without format-2 types. A backport also needs the `volume-nocopy` option of D1, or a first `init` of a volume pool ends without the sticky bit. The upgrade, `image list` and re-read parts exist only in 0.3 and would be left out.
 
 ## What a build script can still do
 

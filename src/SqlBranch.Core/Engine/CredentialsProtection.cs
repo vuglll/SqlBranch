@@ -74,12 +74,16 @@ internal static class CredentialsProtection
         }
     }
 
-    /// <summary>Runs <see cref="HardenScript"/> as root in the running engine.</summary>
-    internal static async Task RepairThroughEngineAsync(
+    /// <summary>
+    /// Runs <see cref="HardenScript"/> as root in the running engine. Returns true when the storage refused a change, so
+    /// the file may stay unprotected.
+    /// </summary>
+    internal static async Task<bool> RepairThroughEngineAsync(
         IContainerRuntime runtime, string engineName, PoolLocation pool, CancellationToken cancellationToken)
     {
         var result = await runtime.ExecAsRootAsync(engineName, ["sh", "-c", HardenScript()], cancellationToken).ConfigureAwait(false);
         RequireRepaired(result, pool);
+        return result.StdOut.Contains("SQLBRANCH_HARDEN=refused", StringComparison.Ordinal);
     }
 
     /// <summary>
