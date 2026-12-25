@@ -30,6 +30,10 @@ public abstract class BranchPauseSurvivalIntegrationTests(PauseFixture fixture, 
     private static readonly TimeSpan EngineAge = TimeSpan.FromMinutes(12);
     private static readonly TimeSpan ShortestPause = TimeSpan.FromSeconds(220);
     private static readonly TimeSpan BetweenCalls = TimeSpan.FromSeconds(20);
+    private static readonly TimeSpan PauseLimit = TimeSpan.FromMinutes(20);
+
+    /// <summary>The write waits for the whole pause, so its client must not give up before the pause can end.</summary>
+    private static readonly int CommandTimeoutSeconds = (int)PauseLimit.TotalSeconds + 60;
 
     private EngineWorld World => fixture.World!;
 
@@ -48,7 +52,7 @@ public abstract class BranchPauseSurvivalIntegrationTests(PauseFixture fixture, 
         var connector = new SqlClientEngineConnector();
         await using var main = await connector.ConnectAsync(World.Endpoint, World.Password, CancellationToken.None);
         await new BranchPause(connector, TimeProvider.System).RunAsync(main, World.Endpoint, World.Password,
-            new PauseRequest(database, Guid.NewGuid().ToString("N")[..8], 0, CloneMode.Copy, TimeSpan.FromMinutes(20)),
+            new PauseRequest(database, Guid.NewGuid().ToString("N")[..8], 0, CloneMode.Copy, PauseLimit),
             new SlowCopy(async () =>
             {
                 var clock = Stopwatch.StartNew();
@@ -61,7 +65,8 @@ public abstract class BranchPauseSurvivalIntegrationTests(PauseFixture fixture, 
                     output.WriteLine($"xp_msver answered {clock.Elapsed.TotalSeconds:0} s into the pause");
                 }
 
-                Assert.False(write.IsCompleted, "The database was not paused all along.");
+                Assert.False(write.IsCompleted, $"The database was not paused all along. The write: {write.Status} {write.Exception?.InnerException?.Message}");
+                await AssertDbghelpLoadedAsync();
             }), _ => Task.FromResult(false), CancellationToken.None);
 
         await write.WaitAsync(TimeSpan.FromMinutes(1));
@@ -69,6 +74,16 @@ public abstract class BranchPauseSurvivalIntegrationTests(PauseFixture fixture, 
         await using var after = await ConnectAsync("master");
         await ExecuteAsync(after, $"ALTER DATABASE [{database}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE");
         await ExecuteAsync(after, $"DROP DATABASE [{database}]");
+    }
+
+    /// <summary>Without that load the pause missed the moment this test is about, and a pass would say nothing.</summary>
+    private async Task AssertDbghelpLoadedAsync()
+    {
+        await using var connection = await ConnectAsync("master");
+        await using var command = new SqlCommand("EXEC xp_readerrorlog 0, 1, N'dbghelp'", connection);
+        await using var reader = await command.ExecuteReaderAsync();
+        Assert.True(await reader.ReadAsync(), "The engine did not load dbghelp.dll before the end of the pause.");
+        output.WriteLine($"dbghelp.dll loaded at {reader.GetValue(0)}: {reader.GetValue(2)}");
     }
 
     private async Task WriteAsync(string database)
@@ -87,7 +102,7 @@ public abstract class BranchPauseSurvivalIntegrationTests(PauseFixture fixture, 
             Password = World.Password,
             TrustServerCertificate = true,
             Pooling = false,
-            CommandTimeout = 600,
+            CommandTimeout = CommandTimeoutSeconds,
         }.ConnectionString);
         await connection.OpenAsync();
         return connection;
@@ -95,7 +110,7 @@ public abstract class BranchPauseSurvivalIntegrationTests(PauseFixture fixture, 
 
     private static async Task ExecuteAsync(SqlConnection connection, string sql)
     {
-        await using var command = new SqlCommand(sql, connection) { CommandTimeout = 600 };
+        await using var command = new SqlCommand(sql, connection) { CommandTimeout = CommandTimeoutSeconds };
         await command.ExecuteNonQueryAsync();
     }
 
