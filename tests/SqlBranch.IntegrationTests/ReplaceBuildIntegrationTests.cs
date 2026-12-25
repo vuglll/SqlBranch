@@ -265,6 +265,9 @@ public sealed class ReplaceBuildIntegrationTests(ImageEngineFixture fixture, ITe
         public Task<IEngineSession> ConnectLoginAsync(EngineEndpoint endpoint, string login, string password, string database, CancellationToken cancellationToken) =>
             _inner.ConnectLoginAsync(endpoint, login, password, database, cancellationToken);
 
+        public Task<IEnginePauseSession> ConnectPauseAsync(EngineEndpoint endpoint, string password, CancellationToken cancellationToken) =>
+            _inner.ConnectPauseAsync(endpoint, password, cancellationToken);
+
         private sealed class Session(IEngineSession inner, RestoreBarrier barrier) : IEngineSession
         {
             public async Task ExecuteAsync(string sql, IReadOnlyDictionary<string, object?> parameters, CancellationToken cancellationToken)

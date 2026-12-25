@@ -1,0 +1,492 @@
+using SqlBranch.Core.Branches;
+using SqlBranch.Core.Engine;
+using SqlBranch.Core.Output;
+using SqlBranch.Core.Pools;
+using SqlBranch.Core.Tests.Fakes;
+
+namespace SqlBranch.Core.Tests.Branches;
+
+public class BranchPauseTests
+{
+    private const string Held = "sqlbranch pause held";
+
+    /// <summary>What the engine answers for a pause that exists already or a running backup, as measured: 3081 is hidden.</summary>
+    private const string Refused = "sqlbranch pause failed 5069 ALTER DATABASE statement failed.";
+
+    private const string BackupMessage =
+        "SQL Server refused to pause branch dev1 (error 5069). A backup or another ALTER DATABASE of it is probably running.";
+
+    [Fact]
+    public async Task A_copy_under_the_pause_runs_in_order_and_succeeds()
+    {
+        var world = new PauseWorld();
+
+        await world.RunAsync();
+
+        Assert.Equal(["take", "batch", "poll", "copy", "release"], world.Events);
+        world.AssertNothingLeft();
+    }
+
+    [Fact]
+    public async Task The_batch_pauses_one_database_and_every_path_ends_the_session()
+    {
+        var world = new PauseWorld();
+
+        await world.RunAsync();
+
+        var batch = world.Batch;
+        Assert.Contains("ALTER DATABASE [dev1] SET SUSPEND_FOR_SNAPSHOT_BACKUP = ON (MODE = COPY_ONLY);", batch, StringComparison.Ordinal);
+        Assert.Contains("@Resource = N'sqlbranch:pause:7f3a', @LockMode = 'Shared'", batch, StringComparison.Ordinal);
+        Assert.Contains("WHEN @r IN (0, 1) THEN N'held'", batch, StringComparison.Ordinal);
+        Assert.Contains("WHEN @r = -1 THEN N'limit'", batch, StringComparison.Ordinal);
+        Assert.Contains("RAISERROR(N'%s', 20, 1, @result) WITH LOG;", batch, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(CloneMode.Thin, 500L << 30, 30_000)]
+    [InlineData(CloneMode.Copy, 100L << 20, 60_000)]
+    [InlineData(CloneMode.Copy, 10L << 30, 1_024_000)]
+    public async Task The_batch_carries_the_limit(CloneMode mode, long bytes, int milliseconds)
+    {
+        var world = new PauseWorld { Request = new PauseRequest("dev1", "7f3a", bytes, mode) };
+
+        await world.RunAsync();
+
+        Assert.Contains($"@LockTimeout = {milliseconds};", world.Batch, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Both_sessions_work_in_master()
+    {
+        var world = new PauseWorld();
+
+        await world.RunAsync();
+
+        Assert.All(world.Engine.Statements.Where(s => s.Contains("applock", StringComparison.Ordinal) && s != world.Batch),
+            s => Assert.StartsWith("USE master;", s, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_release_before_the_pause_session_asks_for_the_lock_is_held()
+    {
+        // The batch asks only after the client released: the engine then grants the lock at once (@r = 0) and says held.
+        var world = new PauseWorld();
+        world.OnRelease = () => world.Answer(Held);
+
+        await world.RunAsync();
+
+        Assert.Equal(["take", "batch", "poll", "copy", "release"], world.Events);
+        world.AssertNothingLeft();
+    }
+
+    [Theory]
+    [InlineData("sqlbranch pause limit", "took longer than the copy limit of 30 s")]
+    [InlineData("sqlbranch pause lost", "was ended by another session")]
+    [InlineData("sqlbranch pause failed 50000 100% bad %s %d here", "could not pause writes to branch dev1: failed 50000 100% bad %s %d here")]
+    [InlineData("sqlbranch pause failed lock -2", "failed lock -2")]
+    [InlineData(null, "A connection to the engine failed")]
+    public async Task Any_other_answer_discards_the_copy(string? answer, string message)
+    {
+        var world = new PauseWorld();
+        world.OnRelease = () => world.Answer(answer);
+
+        var error = await world.FailsAsync();
+
+        Assert.Contains(message, error.Message, StringComparison.Ordinal);
+        world.AssertNothingLeft();
+    }
+
+    [Fact]
+    public async Task A_batch_that_fails_without_ending_the_session_discards_the_copy()
+    {
+        var world = new PauseWorld();
+        world.OnRelease = () => world.Reply.SetException(new EngineSqlException("refused", [102], 15));
+
+        var error = await world.FailsAsync();
+
+        Assert.Contains("A connection to the engine failed", error.Message, StringComparison.Ordinal);
+        world.AssertNothingLeft();
+    }
+
+    [Fact]
+    public async Task A_batch_that_ends_while_the_files_are_copied_stops_the_copy()
+    {
+        var world = new PauseWorld();
+        world.Copy.OnRun = () =>
+        {
+            world.Holds = false;
+            world.Answer("sqlbranch pause limit");
+            return world.Copy.UntilStopped();
+        };
+
+        var error = await world.FailsAsync();
+
+        Assert.Contains("copy limit", error.Message, StringComparison.Ordinal);
+        Assert.Equal(["take", "batch", "poll", "copy", "release", "stop"], world.Events);
+        world.AssertNothingLeft();
+    }
+
+    [Fact]
+    public async Task A_failed_copy_ends_the_pause_and_then_stops_the_worker()
+    {
+        var world = new PauseWorld();
+        world.Copy.OnRun = () => Task.FromResult(1);
+
+        var error = await world.FailsAsync();
+
+        Assert.Contains("failed with exit code 1", error.Message, StringComparison.Ordinal);
+        Assert.Equal(["take", "batch", "poll", "copy", "release", "stop"], world.Events);
+        world.AssertNothingLeft();
+    }
+
+    [Fact]
+    public async Task A_copy_that_throws_is_reported_as_itself()
+    {
+        var world = new PauseWorld();
+        world.Copy.OnRun = () => throw new SqlBranchException(ErrorCodes.PoolFull, "No room.");
+
+        var error = await world.FailsAsync();
+
+        Assert.Equal(ErrorCodes.PoolFull, error.Code);
+        world.AssertNothingLeft();
+    }
+
+    [Fact]
+    public async Task Without_the_lock_nothing_is_paused()
+    {
+        var world = new PauseWorld();
+        world.Engine.HeldLocks.Add("sqlbranch:pause:7f3a");
+
+        var error = await world.FailsAsync();
+
+        Assert.Contains("writes were not paused", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("batch", world.Events);
+        Assert.Equal(world.Engine.PauseSessionsOpened, world.Engine.PauseSessionsDisposed);
+    }
+
+    [Fact]
+    public async Task A_release_that_is_not_acknowledged_discards_the_copy()
+    {
+        var world = new PauseWorld();
+        world.Engine.ReleaseResult = -999;
+
+        var error = await world.FailsAsync();
+
+        Assert.Contains("did not end as expected", error.Message, StringComparison.Ordinal);
+        Assert.Contains("stop", world.Events);
+        world.AssertNothingLeft();
+    }
+
+    [Fact]
+    public async Task A_paused_branch_is_named_with_its_session_and_the_client_does_not_wait()
+    {
+        var world = new PauseWorld { Holds = false, Owner = 61 };
+        world.OnBatch = () => world.Answer(Refused);
+
+        var error = await world.FailsAsync();
+
+        Assert.Contains("already paused by session 61", error.Message, StringComparison.Ordinal);
+        Assert.Contains("not a backup before you run 'KILL 61'", error.Message, StringComparison.Ordinal);
+        Assert.Equal(TimeSpan.Zero, world.Clock.Elapsed);
+        Assert.DoesNotContain("copy", world.Events);
+        world.AssertNothingLeft();
+    }
+
+    [Fact]
+    public async Task A_refusal_of_a_changed_branch_says_that_it_changed()
+    {
+        var world = new PauseWorld { Holds = false, Changed = true };
+        world.OnBatch = () => world.Answer(Refused);
+
+        var error = await world.FailsAsync();
+
+        Assert.Equal("Branch dev1 changed while the snapshot started; run it again.", error.Message);
+        world.AssertNothingLeft();
+    }
+
+    [Fact]
+    public async Task A_refusal_without_a_pause_or_a_change_names_a_backup()
+    {
+        var world = new PauseWorld { Holds = false };
+        world.OnBatch = () => world.Answer(Refused);
+
+        var error = await world.FailsAsync();
+
+        Assert.Equal(BackupMessage, error.Message);
+        world.AssertNothingLeft();
+    }
+
+    [Fact]
+    public async Task A_client_that_goes_on_after_the_limit_copies_nothing()
+    {
+        var world = new PauseWorld { Holds = false };
+        world.OnBatch = () =>
+        {
+            world.Clock.Advance(TimeSpan.FromMinutes(5));
+            world.Answer("sqlbranch pause limit");
+        };
+
+        var error = await world.FailsAsync();
+
+        Assert.Equal(ErrorCodes.OperationFailed, error.Code);
+        Assert.Contains("copy limit", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("copy", world.Events);
+        Assert.Empty(world.Kills);
+        world.AssertNothingLeft();
+    }
+
+    [Fact]
+    public async Task A_main_session_that_fails_ends_the_attempt()
+    {
+        var world = new PauseWorld { PollFailure = new InvalidOperationException("The connection was lost.") };
+
+        var error = await world.FailsAsync();
+
+        Assert.Contains("A connection to the engine failed", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("copy", world.Events);
+        world.AssertNothingLeft();
+    }
+
+    [Fact]
+    public async Task A_cancel_while_polling_releases_the_lock_and_copies_nothing()
+    {
+        var world = new PauseWorld { Holds = false };
+        world.OnPoll = world.Cancellation.Cancel;
+
+        await Assert.ThrowsAsync<OperationCanceledException>(world.RunAsync);
+
+        Assert.DoesNotContain("copy", world.Events);
+        Assert.Equal("release", world.Events[^1]);
+        world.AssertNothingLeft();
+    }
+
+    [Fact]
+    public async Task A_cancel_between_two_files_is_final_and_the_pause_ends_before_the_copy_is_stopped()
+    {
+        var world = new PauseWorld();
+        world.Copy.OnRun = () =>
+        {
+            world.Events.Add("file 1");
+            world.Cancellation.Cancel();
+            world.Events.Add("file 2");
+            return Task.FromResult(0);
+        };
+
+        var error = await Assert.ThrowsAsync<OperationCanceledException>(world.RunAsync);
+
+        Assert.Contains("cancelled", error.Message, StringComparison.Ordinal);
+        Assert.Equal(["take", "batch", "poll", "copy", "file 1", "file 2", "release", "stop"], world.Events);
+        Assert.True(world.Reply.Task.IsCompletedSuccessfully, "The batch is waited for, never cancelled.");
+        world.AssertNothingLeft();
+    }
+
+    [Fact]
+    public async Task A_batch_that_does_not_answer_after_the_release_is_killed_10_s_later()
+    {
+        var world = new PauseWorld { OnRelease = null, KillSends = true };
+
+        var error = await world.FailsAsync();
+
+        Assert.Equal(TimeSpan.FromSeconds(10), world.Clock.Elapsed);
+        Assert.Equal(["2026-12-25 10:00:00.000"], world.Kills);
+        Assert.Contains("did not end in time", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("trigger", error.Message, StringComparison.OrdinalIgnoreCase);
+        world.AssertNothingLeft();
+    }
+
+    [Fact]
+    public async Task A_pause_that_never_begins_is_killed_10_s_after_the_limit()
+    {
+        var world = new PauseWorld { Holds = false, OnRelease = null, KillSends = true };
+
+        var error = await world.FailsAsync();
+
+        Assert.Equal(TimeSpan.FromSeconds(40), world.Clock.Elapsed);
+        Assert.Single(world.Kills);
+        Assert.Contains("did not end in time", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("copy", world.Events);
+        world.AssertNothingLeft();
+    }
+
+    [Fact]
+    public async Task A_copy_that_is_still_running_10_s_after_the_limit_is_killed_and_stopped()
+    {
+        var world = new PauseWorld { OnRelease = null, KillSends = true };
+        world.Copy.OnRun = world.Copy.UntilStopped;
+
+        var error = await world.FailsAsync();
+
+        Assert.Equal(TimeSpan.FromSeconds(40), world.Clock.Elapsed);
+        Assert.Contains("did not end in time", error.Message, StringComparison.Ordinal);
+        Assert.Equal(["take", "batch", "poll", "copy", "kill", "release", "stop"], world.Events);
+        world.AssertNothingLeft();
+    }
+
+    [Fact]
+    public async Task A_session_id_used_again_is_not_ended()
+    {
+        // The KILL batch finds another login time under the id, so it sends nothing and returns 0.
+        var world = new PauseWorld { OnRelease = null, KillSends = false };
+
+        var error = await world.FailsAsync();
+
+        Assert.Equal(ErrorCodes.OperationFailed, error.Code);
+        Assert.Contains("could not be ended", error.Message, StringComparison.Ordinal);
+        Assert.Single(world.Kills);
+        world.AssertNothingLeft();
+    }
+
+    [Fact]
+    public void The_check_of_session_and_login_time_and_the_kill_are_one_batch() =>
+        Assert.Equal(
+            "IF EXISTS (SELECT 1 FROM sys.dm_exec_sessions WHERE session_id = 57 AND CONVERT(varchar(27), login_time, 121) = @login) " +
+            "BEGIN KILL 57; SELECT 1; END ELSE SELECT 0;",
+            BranchPause.KillSql(57));
+
+    [Fact]
+    public void Names_are_escaped_in_the_batch()
+    {
+        var batch = BranchPause.Batch("a]'b", "7f3a", TimeSpan.FromSeconds(30));
+
+        Assert.Contains("ALTER DATABASE [a]]'b] ", batch, StringComparison.Ordinal);
+        Assert.Contains("DB_ID(N'a]''b')", batch, StringComparison.Ordinal);
+    }
+
+    private sealed class FakeCopy(List<string> events) : IPauseCopy
+    {
+        private readonly TaskCompletionSource<int> _stopped = new();
+
+        public Func<Task<int>>? OnRun { get; set; }
+
+        public Task<int> UntilStopped() => _stopped.Task;
+
+        public Task<int> RunAsync(CancellationToken cancellationToken)
+        {
+            events.Add("copy");
+            return OnRun?.Invoke() ?? Task.FromResult(0);
+        }
+
+        public Task StopAsync()
+        {
+            events.Add("stop");
+            _stopped.TrySetResult(137);
+            return Task.CompletedTask;
+        }
+    }
+
+    /// <summary>
+    /// A fake engine for one pause. By default the pause holds at the first poll and the batch answers <c>held</c> when
+    /// the lock is released, as the real engine does.
+    /// </summary>
+    private sealed class PauseWorld
+    {
+        public PauseWorld()
+        {
+            Copy = new FakeCopy(Events);
+            OnRelease = () => Answer(Held);
+            Engine.PauseBatch = _ =>
+            {
+                Events.Add("batch");
+                OnBatch?.Invoke();
+                return Reply.Task;
+            };
+            Engine.OnTakeLock = _ => Events.Add("take");
+            Engine.OnReleaseLock = _ =>
+            {
+                Events.Add("release");
+                OnRelease?.Invoke();
+            };
+            Engine.ParameterizedScalarHandler = Scalar;
+        }
+
+        public FakeEngineConnector Engine { get; } = new() { SaPassword = "pw", TrackSessionLocks = true };
+
+        public AdvancingClock Clock { get; } = new();
+
+        public List<string> Events { get; } = [];
+
+        public List<object?> Kills { get; } = [];
+
+        public FakeCopy Copy { get; }
+
+        public TaskCompletionSource<string?> Reply { get; } = new();
+
+        public CancellationTokenSource Cancellation { get; } = new();
+
+        public PauseRequest Request { get; init; } = new("dev1", "7f3a", 100 << 20, CloneMode.Thin);
+
+        public bool Holds { get; set; } = true;
+
+        public int? Owner { get; init; }
+
+        public bool Changed { get; init; }
+
+        public bool KillSends { get; init; }
+
+        public Exception? PollFailure { get; init; }
+
+        public Action? OnBatch { get; set; }
+
+        public Action? OnPoll { get; set; }
+
+        public Action? OnRelease { get; set; }
+
+        public string Batch => Engine.Statements.Single(s => s.Contains("SUSPEND_FOR_SNAPSHOT_BACKUP", StringComparison.Ordinal));
+
+        public void Answer(string? message) => Reply.TrySetResult(message);
+
+        public async Task RunAsync()
+        {
+            var endpoint = EngineEndpoint.Loopback(14330);
+            await using var main = await Engine.ConnectAsync(endpoint, "pw", CancellationToken.None);
+            await new BranchPause(Engine, Clock).RunAsync(
+                main, endpoint, "pw", Request, Copy, _ => Task.FromResult(Changed), Cancellation.Token);
+        }
+
+        public Task<SqlBranchException> FailsAsync() => Assert.ThrowsAsync<SqlBranchException>(RunAsync);
+
+        /// <summary>The pause lock is free, the pause session is closed, and no pause was ended with <c>OFF</c>.</summary>
+        public void AssertNothingLeft()
+        {
+            Assert.Empty(Engine.HeldLocks);
+            Assert.Equal(Engine.PauseSessionsOpened, Engine.PauseSessionsDisposed);
+            Assert.DoesNotContain(Engine.Statements, s => s.Contains("SNAPSHOT_BACKUP = OFF", StringComparison.OrdinalIgnoreCase));
+        }
+
+        private object? Scalar(string sql, IReadOnlyDictionary<string, object?> parameters)
+        {
+            if (sql == BranchPause.HoldsSql)
+            {
+                // Only the first poll is recorded; a pause that does not hold is polled many times.
+                if (!Events.Contains("poll"))
+                {
+                    Events.Add("poll");
+                }
+
+                OnPoll?.Invoke();
+                if (PollFailure is not null)
+                {
+                    throw PollFailure;
+                }
+
+                Assert.Equal(57, parameters["session"]);
+                return Holds ? 1 : 0;
+            }
+
+            if (sql == BranchPause.OwnerSql)
+            {
+                return Owner;
+            }
+
+            Assert.Equal(BranchPause.KillSql(57), sql);
+            Kills.Add(parameters["login"]);
+            Events.Add("kill");
+            if (KillSends)
+            {
+                Answer(null);
+            }
+
+            return KillSends ? 1 : 0;
+        }
+    }
+}
