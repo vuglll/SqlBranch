@@ -386,7 +386,23 @@ public abstract partial class AgentPermissionScenarios
                 await setup.GrantAsync();
                 await Task.Delay(1000);
                 Volatile.Write(ref opening, true);
-                await setup.OpenAsync();
+                // While another login keeps trying, MULTI_USER can fail with 924. It is counted, and tried again.
+                var failed = 0;
+                while (true)
+                {
+                    try
+                    {
+                        await setup.OpenAsync();
+                        break;
+                    }
+                    catch (EngineSqlException ex) when (failed < 50 && ex.Message.Contains("can only have one user", StringComparison.Ordinal))
+                    {
+                        failed++;
+                        await Task.Delay(100);
+                    }
+                }
+
+                output.WriteLine($"MULTI_USER failed {failed} times before it succeeded");
             }
             finally
             {
