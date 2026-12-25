@@ -54,8 +54,8 @@ public sealed partial class ImageBuildTests
         Assert.Equal(NextShop, catalog.Current);
         Assert.Equal([new(FirstShop, "."), new(NextShop, $"versions/{NextShop}")], catalog.Versions);
         HappensInOrder("lock: sqlbranch:image:shop", "lock: sqlbranch:image-holder:shop:build",
-            "SQLBRANCH_CATALOGFILE=", "RESTORE DATABASE", "chmod 444 '/pool/build/",
-            "/sealed/manifest.json'", "/backup.bak'", "lock: sqlbranch:catalog:shop",
+            "SQLBRANCH_CATALOGFILE=", "RESTORE DATABASE", "rm -f -- \"$1\" /sqlbranch-staging/", "chmod 444 '/pool/build/",
+            "/sealed/manifest.json'", "lock: sqlbranch:catalog:shop",
             "SQLBRANCH_CATALOGFILE=", "SQLBRANCH_LASTID=", ".ids/shop.new", $"'{target}' && sync",
             "mv -f '/pool/images/shop/catalog.json.new' '/pool/images/shop/catalog.json'", "rm -rf '/pool/build/");
         Assert.Contains("sqlbranch:catalog:shop", _world.Connector.ReleasedLocks);

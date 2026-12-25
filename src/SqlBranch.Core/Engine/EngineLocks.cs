@@ -22,6 +22,9 @@ public static class EngineLocks
     public static string Credential(string credentialName) =>
         "sqlbranch_cred_" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(credentialName)))[..16];
 
+    /// <summary>Held by an <c>image build</c> while it looks at the free space and copies its backup in.</summary>
+    public const string Staging = "sqlbranch:staging";
+
     /// <summary>Held by <c>pool upgrade</c> for as long as it runs. <c>status</c> tests it and never takes it.</summary>
     public const string PoolUpgrade = "sqlbranch:pool-upgrade";
 

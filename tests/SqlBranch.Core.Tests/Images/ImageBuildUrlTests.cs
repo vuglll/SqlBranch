@@ -112,6 +112,16 @@ public sealed partial class ImageBuildUrlTests
         }
 
         var host = _world.Host;
+        if (script == StagingFolder.CreateScript)
+        {
+            return FakeContainerRuntime.Ok("SQLBRANCH_GROUP=10001");
+        }
+
+        if (script == StagingFolder.DiskScript)
+        {
+            return FakeContainerRuntime.Ok($"SQLBRANCH_DF={2000L << 30} {1000L << 30}\nSQLBRANCH_DF={500L << 30} {100L << 30}");
+        }
+
         if (script.Contains("SQLBRANCH_FREE=", StringComparison.Ordinal))
         {
             _freeChecks++;
@@ -704,6 +714,17 @@ public sealed partial class ImageBuildUrlTests
         Assert.Empty(_world.Host.CredentialMarkers);
         Assert.Empty(_world.Host.BuildFolders);
         Assert.Equal(0, Cli("status", "--format", "json").Exit);
+    }
+
+    [Fact]
+    public void A_url_build_copies_nothing_and_takes_no_staging_lock()
+    {
+        var run = BuildCli("https://acme.blob.core.windows.net/backups/shop.bak");
+
+        Assert.True(run.Exit == 0, run.Out + run.Err);
+        Assert.DoesNotContain(EngineLocks.Staging, _world.Connector.TakenLocks);
+        Assert.Empty(_world.Runtime.Copies);
+        Assert.Empty(_world.Runtime.StreamExecs);
     }
 
     // ---- 3.3: the sweep ----

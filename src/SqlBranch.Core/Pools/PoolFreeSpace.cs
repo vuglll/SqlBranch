@@ -46,8 +46,12 @@ public static class PoolFreeSpace
         var free = await FreeBytesAsync(runtime, engineName, cancellationToken).ConfigureAwait(false);
         if (free < needed)
         {
-            throw new SqlBranchException(ErrorCodes.PoolFull,
-                $"The pool is too full for {what}: it needs {new ByteSize(needed).ToBinary()} and {new ByteSize(free).ToBinary()} is available.");
+            throw TooFull(what, needed, free);
         }
     }
+
+    /// <summary>The <c>pool_full</c> error that names the space needed and the space available.</summary>
+    internal static SqlBranchException TooFull(string what, long needed, long free) =>
+        new(ErrorCodes.PoolFull,
+            $"The pool is too full for {what}: it needs {new ByteSize(needed).ToBinary()} and {new ByteSize(free).ToBinary()} is available.");
 }

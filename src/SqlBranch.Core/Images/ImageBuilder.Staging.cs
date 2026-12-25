@@ -1,0 +1,156 @@
+using SqlBranch.Core.Containers;
+using SqlBranch.Core.Engine;
+using SqlBranch.Core.Output;
+using SqlBranch.Core.Pools;
+
+namespace SqlBranch.Core.Images;
+
+/// <summary>Copying a local backup in (design D2 to D6): the early size, the choice of the place and the one-copy-at-a-time lock.</summary>
+public sealed partial class ImageBuilder
+{
+    /// <summary>How much of a backup is enough to read its file list.</summary>
+    internal const int HeadBytes = 1 << 20;
+
+    private const string WaitingForCopy = "Waiting for another build that is copying its backup";
+
+    /// <summary>Opens the backup on the client, to read its first bytes. A test replaces it.</summary>
+    public Func<string, Stream>? OpenBackup { get; init; }
+
+    /// <summary>
+    /// The size of the restored files, read from the start of the backup, or null when it cannot be read (design D2). Whatever
+    /// goes wrong, except a cancel, the build goes on without the size and the full inspection after the copy reports errors.
+    /// </summary>
+    private async Task<long?> ReadRestoredSizeAsync(State state, CancellationToken cancellationToken)
+    {
+        // Later sets are not at the start of the file.
+        if (state.Request.BackupSet > 1)
+        {
+            return null;
+        }
+
+        var head = $"{state.BuildDirectory}/head-{StagingFolder.NewToken()}.bak";
+        var written = false;
+        try
+        {
+            var buffer = new byte[HeadBytes];
+            int length;
+            await using (var source = (OpenBackup ?? File.OpenRead)(state.Request.BackupHostPath))
+            {
+                length = await source.ReadAtLeastAsync(buffer, buffer.Length, throwOnEndOfStream: false, cancellationToken).ConfigureAwait(false);
+            }
+
+            written = true;
+            await using (var process = await _runtime.ExecStreamAsync(_engineName, ["sh", "-c", "cat > \"$1\"", "sh", head], StreamDirection.Write, cancellationToken).ConfigureAwait(false))
+            {
+                await process.Stream.WriteAsync(buffer.AsMemory(0, length), cancellationToken).ConfigureAwait(false);
+                if ((await process.WaitAsync(cancellationToken).ConfigureAwait(false)).ExitCode != 0)
+                {
+                    return null;
+                }
+            }
+
+            // Its own connection: a failure here must not harm the session that holds the build's locks.
+            await using var session = await _connector.ConnectAsync(state.Endpoint, state.SaPassword, cancellationToken).ConfigureAwait(false);
+            var (version, _) = await EngineStarter.ReadVersionAsync(session, cancellationToken).ConfigureAwait(false);
+            var inspection = await BackupInspector.InspectAsync(session, head, state.Request.BackupSet, version, cancellationToken).ConfigureAwait(false);
+            return inspection.TotalBytes;
+        }
+#pragma warning disable CA1031 // The early size only saves time; no failure of it may fail a build that works without it.
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return null;
+        }
+        finally
+        {
+            if (written)
+            {
+                await TryRemoveAsync(head).ConfigureAwait(false);
+            }
+        }
+    }
+
+    /// <summary>Chooses where the copy goes, checks that the pool has room, and copies, while no other build does the same.</summary>
+    private async Task StageBackupAsync(IEngineSession session, State state, CancellationToken cancellationToken)
+    {
+        var request = state.Request;
+        // The early size read needs the build folder, so it is made before the space check.
+        await MakeBuildFolderAsync(state, cancellationToken).ConfigureAwait(false);
+        var restored = await ReadRestoredSizeAsync(state, cancellationToken).ConfigureAwait(false);
+        var owner = await StagingFolder.CreateAsync(_runtime, _engineName, cancellationToken).ConfigureAwait(false);
+
+        // df does not see a copy that another build is about to make.
+        await TakeStagingLockAsync(session, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var (engine, pool) = await StagingFolder.ReadDisksAsync(_runtime, _engineName, cancellationToken).ConfigureAwait(false);
+            var onEngineDisk = StagingFolder.UseEngineDisk(state.Pool!.Kind == PoolKind.ManagedMount, engine, pool, request.BackupBytes, restored);
+            var file = Path.GetFileName(request.BackupHostPath);
+            var (needed, what) = (onEngineDisk, restored) switch
+            {
+                (true, null) => (0L, string.Empty),
+                (true, { } size) => (size, "the restored database files"),
+                (false, null) => (request.BackupBytes, $"the staged copy of {file}"),
+                (false, { } size) => (size + request.BackupBytes, $"the staged copy of {file} and the restored database files"),
+            };
+            if (pool.Free < needed)
+            {
+                throw PoolFreeSpace.TooFull(what, needed, pool.Free);
+            }
+
+            await StepDoneAsync("check-backup-space", cancellationToken).ConfigureAwait(false);
+
+            state.BackupPath = StagingFolder.CopyPath(onEngineDisk ? StagingFolder.Root : state.BuildDirectory, state.Id, StagingFolder.NewToken());
+            // Set before the copy, so that a copy that fails or is cancelled half way is deleted too.
+            state.StagedCopy = state.BackupPath;
+            await _runtime.CopyToAsync(_engineName, request.BackupHostPath, state.BackupPath, owner, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            try
+            {
+                await EngineLocks.ReleaseAsync(session, EngineLocks.Staging, CancellationToken.None).ConfigureAwait(false);
+            }
+#pragma warning disable CA1031 // The session ends with the build and gives the lock back then.
+            catch (Exception)
+#pragma warning restore CA1031
+            {
+                // Intentionally empty.
+            }
+        }
+    }
+
+    // A client loop, like the wait for a credential name: the engine's own lock wait would hit the command timeout.
+    private async Task TakeStagingLockAsync(IEngineSession session, CancellationToken cancellationToken)
+    {
+        var announced = false;
+        while (!await EngineLocks.TryTakeAsync(session, EngineLocks.Staging, cancellationToken).ConfigureAwait(false))
+        {
+            if (!announced)
+            {
+                Progress?.Invoke(WaitingForCopy);
+                announced = true;
+            }
+
+            await (Delay ?? DefaultDelay)(CredentialPoll, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+    }
+
+    private async Task MakeBuildFolderAsync(State state, CancellationToken cancellationToken)
+    {
+        state.BuildDirectoryCreated = true;
+        await ShellAsync($"mkdir -p {Quoting.Shell(ImagePaths.BuildRoot)} && mkdir {Quoting.Shell(state.BuildDirectory)} && {ImagePaths.MakeBuildReserve(state.BuildDirectory)}", "creating the build folder", cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Deletes the staged copy. It stays in the state when that fails, so the cleanup tries again.</summary>
+    private async Task DeleteStagedCopyAsync(State state)
+    {
+        if (state.StagedCopy is { } copy)
+        {
+            await StagingFolder.DeleteAsync(_runtime, _engineName, copy, CancellationToken.None).ConfigureAwait(false);
+            state.StagedCopy = null;
+        }
+    }
+}

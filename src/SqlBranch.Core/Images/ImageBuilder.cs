@@ -63,7 +63,7 @@ public sealed record ImageBuildResult(ImageManifest Manifest, CloneMode Mode)
 /// <summary>
 /// Builds one image from a full backup as the ordered steps of design D4. Everything that
 /// touches files runs inside the engine container; the client only copies the backup in.
-/// Whatever the build created is removed when it fails, and the staging folder is removed
+/// Whatever the build created is removed when it fails, and the build folder is removed
 /// when it succeeds too.
 /// </summary>
 public sealed partial class ImageBuilder
@@ -81,8 +81,6 @@ public sealed partial class ImageBuilder
 
     /// <summary>The user and group of the engine inside its container; the files of an image belong to them.</summary>
     private const string EngineOwner = DirectoryPool.EngineOwner;
-
-    private const string StagedBackupName = "backup.bak";
 
     private readonly IContainerRuntime _runtime;
     private readonly IEngineConnector _connector;
@@ -151,6 +149,12 @@ public sealed partial class ImageBuilder
 
         /// <summary>The backup as the engine reads it.</summary>
         public string BackupPath { get; set; } = string.Empty;
+
+        /// <summary>The copy of the backup this build staged and has not yet deleted.</summary>
+        public string? StagedCopy { get; set; }
+
+        /// <summary>The engine's <c>sa</c> password, for the second connection of the early size read.</summary>
+        public string SaPassword { get; init; } = string.Empty;
 
         public IReadOnlyList<DatabaseTrigger> Triggers { get; set; } = [];
 
@@ -280,7 +284,7 @@ public sealed partial class ImageBuilder
             await ImageWriterLocks.MarkAsync(session, request.Name, ImageWriterKind.Build, cancellationToken).ConfigureAwait(false);
         }
 
-        var state = new State(request, _newId(), replace) { PoolFormat = credentials.Format, Pool = pool.Location, EngineImage = engine.Image, Endpoint = EngineEndpoint.Loopback(EngineStarter.PortOf(engine, fallbackPort)) };
+        var state = new State(request, _newId(), replace) { PoolFormat = credentials.Format, SaPassword = password, Pool = pool.Location, EngineImage = engine.Image, Endpoint = EngineEndpoint.Loopback(EngineStarter.PortOf(engine, fallbackPort)) };
         // The build lock is what lets status tell a running build from a dead one.
         if (!await EngineLocks.TryTakeAsync(session, EngineLocks.Build(state.Id), cancellationToken).ConfigureAwait(false))
         {
@@ -396,12 +400,6 @@ public sealed partial class ImageBuilder
 
         if (state.Replace)
         {
-            var staged = $"{state.BuildDirectory}/{StagedBackupName}";
-            if (state.BackupPath == staged)
-            {
-                await ShellAsync($"rm -f {Quoting.Shell(staged)}", "removing the staged backup", cancellationToken).ConfigureAwait(false);
-            }
-
             var credentials = await PoolUpgradeGuard.RecheckAsync(_runtime, _engineName, state.EngineImage, state.Pool!, session, cancellationToken).ConfigureAwait(false);
             PoolUpgradeGuard.RequireFormat2(credentials);
             state.Version = await new CatalogLocks(_time).WithExclusiveAsync(session, request.Name, PublishWait, Progress,
@@ -424,26 +422,16 @@ public sealed partial class ImageBuilder
     private async Task BuildBackupSourceAsync(IEngineSession session, State state, CancellationToken cancellationToken)
     {
         var request = state.Request;
-        // 2. Room for the staged copy, before anything is copied.
-        var staging = request.EngineBackupPath is null;
-        if (staging)
-        {
-            await RequireSpaceAsync(request.BackupBytes, $"the staged copy of {Path.GetFileName(request.BackupHostPath)}", cancellationToken).ConfigureAwait(false);
-        }
-
-        await StepDoneAsync("check-backup-space", cancellationToken).ConfigureAwait(false);
-
-        // 3. Stage the backup in the build folder, unless the user keeps it in the import folder.
-        state.BuildDirectoryCreated = true;
-        await ShellAsync($"mkdir -p {Quoting.Shell(ImagePaths.BuildRoot)} && mkdir {Quoting.Shell(state.BuildDirectory)} && {ImagePaths.MakeBuildReserve(state.BuildDirectory)}", "creating the build folder", cancellationToken).ConfigureAwait(false);
+        // 2 and 3. Copy the backup in, after checking the room it needs, unless the user keeps it in the import folder.
         if (request.EngineBackupPath is { } imported)
         {
+            await StepDoneAsync("check-backup-space", cancellationToken).ConfigureAwait(false);
+            await MakeBuildFolderAsync(state, cancellationToken).ConfigureAwait(false);
             state.BackupPath = imported;
         }
         else
         {
-            state.BackupPath = $"{state.BuildDirectory}/{StagedBackupName}";
-            await _runtime.CopyToAsync(_engineName, request.BackupHostPath, state.BackupPath, EngineOwner, cancellationToken).ConfigureAwait(false);
+            await StageBackupAsync(session, state, cancellationToken).ConfigureAwait(false);
         }
 
         var hash = await ShellAsync($"echo SQLBRANCH_SHA256=$(sha256sum {Quoting.Shell(state.BackupPath)} | cut -d' ' -f1)", "hashing the backup", cancellationToken).ConfigureAwait(false);
@@ -455,12 +443,14 @@ public sealed partial class ImageBuilder
         state.Inspection = await BackupInspector.InspectAsync(session, state.BackupPath, request.BackupSet, state.EngineVersion, cancellationToken, Path.GetFileName(request.BackupHostPath)).ConfigureAwait(false);
         await StepDoneAsync("inspect", cancellationToken).ConfigureAwait(false);
 
-        // 5. Room for the restored files. The staged copy is already in the pool, so it counts against the free space.
+        // 5. Room for the restored files. A copy that is in the pool counts against the free space.
         await RequireSpaceAsync(state.Inspection.TotalBytes, "the restored database files", cancellationToken).ConfigureAwait(false);
         await StepDoneAsync("check-restore-space", cancellationToken).ConfigureAwait(false);
 
-        // 6. Restore under the temporary name with the files in the build folder.
+        // 6. Restore under the temporary name with the files in the build folder. The copy goes at once: msdb now shows its
+        // path to every login, so nothing is read from the restored database before it is gone.
         await RestoreAsync(session, state, cancellationToken).ConfigureAwait(false);
+        await DeleteStagedCopyAsync(state).ConfigureAwait(false);
         state.Triggers = await DatabaseTriggerCatalog.ReadAsync(session, state.Database, cancellationToken).ConfigureAwait(false);
         await StepDoneAsync("restore", cancellationToken).ConfigureAwait(false);
     }
@@ -763,7 +753,7 @@ public sealed partial class ImageBuilder
     // ---- cleanup ----
 
     /// <summary>
-    /// Removes what the build created: the temporary database, the build folder (with the staged backup),
+    /// Removes what the build created: the staged backup, the temporary database, the build folder,
     /// and on failure the image folder this build made. Returns what it could not remove, each with the reason.
     /// </summary>
     private async Task<IReadOnlyList<string>> CleanupAsync(IEngineSession session, State state)
@@ -778,6 +768,17 @@ public sealed partial class ImageBuilder
 
         // The credential goes first: whatever else stays behind, a secret must not.
         await DropCredentialInCleanupAsync(session, state, problems).ConfigureAwait(false);
+
+        try
+        {
+            await DeleteStagedCopyAsync(state).ConfigureAwait(false);
+        }
+#pragma warning disable CA1031 // Reported with the build's result.
+        catch (Exception ex)
+#pragma warning restore CA1031
+        {
+            problems.Add($"the staged backup {state.StagedCopy} ({ex.Message})");
+        }
 
         if (state.DatabaseMayExist)
         {

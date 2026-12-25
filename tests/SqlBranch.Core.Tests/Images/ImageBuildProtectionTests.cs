@@ -54,7 +54,9 @@ public sealed partial class ImageBuildTests
         var run = BuildWithScript(tree, postScript);
 
         Assert.True(run.Exit == 0, run.Out + run.Err);
-        Assert.Equal([EngineCredentials.RereadScript, CredentialsProtection.HardenScript()], rootExecsBeforeUserSql);
+        // A backup build also makes the staging folder and deletes its copy as root, both before the first user SQL.
+        Assert.Equal([EngineCredentials.RereadScript, CredentialsProtection.HardenScript()], rootExecsBeforeUserSql.Take(2));
+        Assert.Equal(postScript ? 2 : 0, rootExecsBeforeUserSql.Count - 2);
         Assert.Equal(1, Repairs());
         Assert.InRange(IndexOf(CredentialsProtection.CheckScript()), IndexOf(CredentialsProtection.HardenScript()) + 1, IndexOf(UserSql) - 1);
         Assert.DoesNotContain("password file", run.Err, StringComparison.Ordinal);

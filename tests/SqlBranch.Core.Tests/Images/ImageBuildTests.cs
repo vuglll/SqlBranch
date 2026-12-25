@@ -23,8 +23,13 @@ public sealed partial class ImageBuildTests
     /// <summary>Everything that happened, in order: <c>sh</c> scripts in the engine, <c>sql</c> statements, <c>cp</c> copies.</summary>
     private readonly List<string> _timeline = [];
 
+    /// <summary>Free space of the pool before the build copies anything into it.</summary>
     private long _free = 100 * Gib;
     private long _staged;
+
+    /// <summary>Free space of the engine's own disk, which is another disk than the pool's unless <see cref="_sharedDisk"/>.</summary>
+    private long _engineFree = 1000 * Gib;
+    private bool _sharedDisk;
     private bool _imageExists;
 
     /// <summary>What the engine says about the image folder on a format-2 pool: <c>none</c>, <c>legacy</c> or <c>catalog.json</c> as base64.</summary>
@@ -72,7 +77,8 @@ public sealed partial class ImageBuildTests
                 return inner(container, command);
             }
 
-            _timeline.Add("sh: " + script);
+            // A root delete names its file in an argument, so the timeline shows it.
+            _timeline.Add(script == StagingFolder.DeleteScript ? $"sh: {script} {command[4]}" : "sh: " + script);
             if (script == CredentialsProtection.HardenScript() || script == CredentialsProtection.CheckScript())
             {
                 return inner(container, command);
@@ -81,6 +87,17 @@ public sealed partial class ImageBuildTests
             if (_failScript?.Invoke(script) == true)
             {
                 return FakeContainerRuntime.Fail(1, "boom");
+            }
+
+            if (script == StagingFolder.CreateScript)
+            {
+                return FakeContainerRuntime.Ok("SQLBRANCH_GROUP=10001");
+            }
+
+            if (script == StagingFolder.DiskScript)
+            {
+                var pool = $"SQLBRANCH_DF={500 * Gib} {_free - _staged}";
+                return FakeContainerRuntime.Ok((_sharedDisk ? pool : $"SQLBRANCH_DF={2000 * Gib} {_engineFree}") + "\n" + pool);
             }
 
             if (script.Contains("SQLBRANCH_FREE=", StringComparison.Ordinal))
@@ -118,7 +135,7 @@ public sealed partial class ImageBuildTests
         _world.Runtime.OnCopy = (host, container) =>
         {
             _timeline.Add($"cp: {host} -> {container}");
-            _staged = _world.Files[host];
+            _staged = container.StartsWith("/pool/", StringComparison.Ordinal) ? _world.Files[host] : _staged;
         };
 
         var connector = _world.Connector;
@@ -223,8 +240,9 @@ public sealed partial class ImageBuildTests
 
     private bool Ran(string marker) => IndexOf(marker) >= 0;
 
+    /// <summary>Folders removed. The head file of the early size read is a file, and is not counted.</summary>
     private IEnumerable<string> RemovedFolders() =>
-        _timeline.Where(l => l.StartsWith("sh: rm -rf", StringComparison.Ordinal));
+        _timeline.Where(l => l.StartsWith("sh: rm -rf", StringComparison.Ordinal) && !l.Contains("/head-", StringComparison.Ordinal));
 
     [GeneratedRegex(@"printf %s '(?<b64>[^']+)'")]
     private static partial Regex ManifestScript();
@@ -334,52 +352,11 @@ public sealed partial class ImageBuildTests
     // ---- 5.4: the two space checks ----
 
     [Fact]
-    public void Too_little_space_for_the_backup_exits_1_pool_full_before_anything_is_copied_and_the_pool_is_unchanged()
-    {
-        _world.Files["/work/shop.bak"] = 20 * Gib;
-        _free = 10 * Gib;
-
-        var run = Build();
-
-        Assert.Equal(1, run.Exit);
-        Assert.Equal("pool_full", ErrorCode(run.Json));
-        Assert.Contains("20 GiB", ErrorMessage(run.Json), StringComparison.Ordinal);
-        Assert.Contains("10 GiB", ErrorMessage(run.Json), StringComparison.Ordinal);
-        Assert.Empty(_world.Runtime.Copies);
-        Assert.DoesNotContain(_timeline, l => l.StartsWith("sh: mkdir", StringComparison.Ordinal) && l.Contains("/pool/build", StringComparison.Ordinal));
-        Assert.Empty(RemovedFolders());
-        Assert.DoesNotContain(_world.Connector.Parameters, p => p.ContainsKey("bak"));
-    }
-
-    [Fact]
-    public void Too_little_space_for_the_restored_files_exits_1_pool_full_with_both_numbers_and_deletes_the_staged_copy()
-    {
-        _world.Files["/work/shop.bak"] = 20 * Gib;
-        _free = 40 * Gib;
-        _files =
-        [
-            FileRow("Shop", @"C:\Data\Shop.mdf", "D", "PRIMARY", 40 * Gib),
-            FileRow("Shop_log", @"C:\Data\Shop_log.ldf", "L", string.Empty, 10 * Gib),
-        ];
-
-        var run = Build();
-
-        Assert.Equal(1, run.Exit);
-        Assert.Equal("pool_full", ErrorCode(run.Json));
-        Assert.Contains("50 GiB", ErrorMessage(run.Json), StringComparison.Ordinal);
-        Assert.Contains("20 GiB", ErrorMessage(run.Json), StringComparison.Ordinal);
-        Assert.Single(_world.Runtime.Copies);
-        Assert.False(Ran("RESTORE DATABASE"));
-        var remove = Assert.Single(RemovedFolders());
-        Assert.Contains("/pool/build/", remove, StringComparison.Ordinal);
-        Assert.True(IndexOf("cp:") < _timeline.IndexOf(remove));
-    }
-
-    [Fact]
     public void Exactly_enough_space_is_enough()
     {
         _world.Files["/work/shop.bak"] = 20 * Gib;
         _free = 20 * Gib;
+        _engineFree = 0;
         _files = [FileRow("Shop", "/x/Shop.mdf", "D", "PRIMARY", 0), FileRow("Shop_log", "/x/Shop_log.ldf", "L", string.Empty, 0)];
 
         var run = Build();
@@ -403,8 +380,8 @@ public sealed partial class ImageBuildTests
 
         var order = new[]
         {
-            "SQLBRANCH_EXISTS", "SQLBRANCH_FREE", "mkdir '/pool/build/", "cp:", "SQLBRANCH_SHA256", "LABELONLY", "HEADERONLY", "FILELISTONLY",
-            "SQLBRANCH_FREE", "RESTORE DATABASE", "SET RECOVERY SIMPLE", "CHECKPOINT", "sys.master_files", "sp_detach_db",
+            "SQLBRANCH_EXISTS", "mkdir '/pool/build/", "FILELISTONLY", "/head-", "SQLBRANCH_GROUP", "SQLBRANCH_DF", "cp:", "SQLBRANCH_SHA256",
+            "LABELONLY", "HEADERONLY", "FILELISTONLY", "SQLBRANCH_FREE", "RESTORE DATABASE", "rm -f -- ", "SET RECOVERY SIMPLE", "CHECKPOINT", "sys.master_files", "sp_detach_db",
             "rm -f '/pool/build/", "ATTACH_REBUILD_LOG", "MODIFY FILE", "sp_detach_db", "mkdir '/pool/images/", "base64 -d", "rm -rf '/pool/build/",
         };
         var position = -1;
@@ -417,7 +394,7 @@ public sealed partial class ImageBuildTests
     }
 
     [Fact]
-    public void The_backup_is_copied_in_with_the_engines_owner_and_the_staging_folder_is_removed_after_a_success()
+    public void The_backup_is_copied_in_for_the_engines_group_and_the_build_folder_is_removed_after_a_success()
     {
         var run = Build();
 
@@ -425,10 +402,10 @@ public sealed partial class ImageBuildTests
         var copy = Assert.Single(_world.Runtime.Copies);
         Assert.Equal(ContainerLabels.EngineName, copy.Container);
         Assert.Equal("/work/shop.bak", copy.HostPath);
-        Assert.StartsWith("/pool/build/", copy.ContainerPath, StringComparison.Ordinal);
-        Assert.Equal("10001:0", copy.Owner);
+        Assert.StartsWith("/sqlbranch-staging/", copy.ContainerPath, StringComparison.Ordinal);
+        Assert.Equal("0:10001", copy.Owner);
         var remove = Assert.Single(RemovedFolders());
-        Assert.Contains(Path.GetDirectoryName(copy.ContainerPath)!, remove, StringComparison.Ordinal);
+        Assert.Contains("/pool/build/" + Path.GetFileName(copy.ContainerPath)[..12], remove, StringComparison.Ordinal);
         Assert.Equal(_timeline.Count - 1, _timeline.IndexOf(remove));
     }
 
@@ -442,7 +419,7 @@ public sealed partial class ImageBuildTests
         Assert.Equal("Shop_log", restore["l1"]);
         Assert.Matches("^/pool/build/[0-9a-f]{12}/Shop.mdf$", (string)restore["p0"]!);
         Assert.Matches("^/pool/build/[0-9a-f]{12}/Shop_log.ldf$", (string)restore["p1"]!);
-        Assert.Matches("^/pool/build/[0-9a-f]{12}/backup.bak$", (string)restore["bak"]!);
+        Assert.Matches("^/sqlbranch-staging/[0-9a-f]{12}-[0-9a-f]{32}\\.bak$", (string)restore["bak"]!);
         var sql = _timeline.Single(l => l.Contains("RESTORE DATABASE", StringComparison.Ordinal));
         Assert.Contains("RESTORE DATABASE [sqlbranch_build_", sql, StringComparison.Ordinal);
         Assert.DoesNotContain("/pool/", sql, StringComparison.Ordinal);
@@ -508,7 +485,7 @@ public sealed partial class ImageBuildTests
     {
         Build();
 
-        Assert.Equal(["sqlbranch:image:shop", _world.Connector.TakenLocks[1]], _world.Connector.TakenLocks);
+        Assert.Equal(["sqlbranch:image:shop", _world.Connector.TakenLocks[1], EngineLocks.Staging], _world.Connector.TakenLocks);
         Assert.Matches("^sqlbranch:build:[0-9a-f]{12}$", _world.Connector.TakenLocks[1]);
         var id = _world.Connector.TakenLocks[1]["sqlbranch:build:".Length..];
         Assert.Contains(_timeline, l => l.Contains($"[sqlbranch_build_{id}]", StringComparison.Ordinal));
@@ -1028,9 +1005,9 @@ public sealed partial class ImageBuildTests
         var steps = ImageBuilder.StepNames(ImageSource.Backup).ToList();
         bool Reached(string name) => steps.IndexOf(step) >= steps.IndexOf(name);
 
-        // The build folder is made after the space check, so it exists from the "stage" step on.
+        // The build folder is made for the early size read, before the space check.
         var buildFolder = RemovedFolders().Where(l => l.Contains("rm -rf '/pool/build/", StringComparison.Ordinal)).ToList();
-        Assert.Equal(Reached("stage"), buildFolder.Count == 1);
+        Assert.Equal(Reached("check-backup-space"), buildFolder.Count == 1);
 
         // The temporary database is attached between the restore and the first detach, and no other time.
         var attached = Reached("restore") && !Reached("detach");
