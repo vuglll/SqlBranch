@@ -166,7 +166,7 @@ public abstract partial class AgentPermissionScenarios
         await using var command = new SqlCommand($"SELECT * FROM sys.databases WHERE name = N'{database}'", connection);
         await using var reader = await command.ExecuteReaderAsync();
         Assert.True(await reader.ReadAsync());
-        string[] own = ["name", "database_id", "create_date", "service_broker_guid", "log_reuse_wait", "log_reuse_wait_desc"];
+        string[] own = ["name", "physical_database_name", "database_id", "create_date", "service_broker_guid", "log_reuse_wait", "log_reuse_wait_desc"];
         return Enumerable.Range(0, reader.FieldCount).Where(i => !own.Contains(reader.GetName(i)))
             .ToDictionary(reader.GetName, i => Convert.ToString(reader.GetValue(i), CultureInfo.InvariantCulture) ?? "");
     }
@@ -191,9 +191,12 @@ public abstract partial class AgentPermissionScenarios
 
     // ---- others while the setup runs ----
 
-    /// <summary>With a <c>guest</c> that may connect, another login gets in only when the database is opened.</summary>
+    /// <summary>
+    /// With a <c>guest</c> that may connect, another login can read the read-only database, but gets in no more from the
+    /// moment <c>sa</c> takes it until it is opened.
+    /// </summary>
     [IntegrationFact]
-    public async Task Another_agent_cannot_enter_a_branch_that_grants_connect_to_guest_until_it_is_opened()
+    public async Task Another_agent_cannot_enter_a_branch_that_grants_connect_to_guest_while_it_is_set_up()
     {
         await EnsureImageAsync("connectguest", "CREATE TABLE dbo.Item (Id int NOT NULL)", "GRANT CONNECT TO guest");
         await EnsureImageAsync("plain", "CREATE TABLE dbo.Item (Id int NOT NULL)");
@@ -201,21 +204,22 @@ public abstract partial class AgentPermissionScenarios
         {
             var other = await CreateAgentAsync("agent-other", "plain");
             var (target, _) = await DetachedBranchAsync(Target, "connectguest");
-            var opening = false;
+            var held = false;
             var stop = false;
-            var early = 0;
+            var entered = 0;
             var refused = new List<int>();
             var tries = Task.Run(async () =>
             {
                 while (!Volatile.Read(ref stop))
                 {
+                    var before = Volatile.Read(ref held);
                     if (await TryEnterAsync(other, Target) is { } error)
                     {
                         refused.Add(error);
                     }
-                    else if (!Volatile.Read(ref opening))
+                    else if (before && Volatile.Read(ref held))
                     {
-                        early++;
+                        entered++;
                     }
                 }
             });
@@ -223,7 +227,12 @@ public abstract partial class AgentPermissionScenarios
             {
                 await RunSetupAsync(Setup(async (step, _, _) =>
                 {
-                    if (step is "attach" or "options")
+                    if (step == "take")
+                    {
+                        Volatile.Write(ref held, true);
+                    }
+
+                    if (step is "take" or "options")
                     {
                         await Task.Delay(1000, CancellationToken.None);
                     }
@@ -231,7 +240,7 @@ public abstract partial class AgentPermissionScenarios
                     if (step == "access")
                     {
                         await Task.Delay(1000, CancellationToken.None);
-                        Volatile.Write(ref opening, true);
+                        Volatile.Write(ref held, false);
                     }
                 }), target);
             }
@@ -242,7 +251,7 @@ public abstract partial class AgentPermissionScenarios
             }
 
             output.WriteLine("refusals: " + string.Join(", ", refused.GroupBy(n => n).Select(g => $"{g.Key} x {g.Count()}")));
-            Assert.Equal(0, early);
+            Assert.Equal(0, entered);
             Assert.Contains(refused, n => n != 911);
             Assert.Null(await TryEnterAsync(other, Target));
         }

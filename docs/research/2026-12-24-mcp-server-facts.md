@@ -402,3 +402,44 @@ and `.Limits.cs`, 16.0.4325.4 and 17.0.5065.9.
 
 Not run: a copy pool on Linux or on a filesystem that honours mode bits, a
 native amd64 host, 2025 RTM.
+
+## Task group 1: the setup and the removal in Core (checked 2026-12-25)
+
+SQL Server 2022 (16.0.4325.4) on the managed pool unless said otherwise.
+
+### Removal against other logins
+
+- **Against a database that another session holds in `SINGLE_USER`,
+  `SET SINGLE_USER WITH ROLLBACK IMMEDIATE` does not fail.** It waits, and
+  reports 5064 only when the client cancels it. `DROP DATABASE` waits too. The
+  removal therefore cancels each of these statements after 3 seconds.
+- **A holder takes the slot again within milliseconds of its `KILL`.** With
+  200 ms between the `KILL` and the next eviction, the removal ran out of its 30
+  seconds. It now tries the eviction straight after the `KILL`, once, and then
+  pauses.
+- **Open: against a login that keeps re-entering a multi-user database, no
+  `ALTER DATABASE ... WITH ROLLBACK IMMEDIATE` completes.** Tried with
+  `SINGLE_USER` from `master` and from inside the database, `RESTRICTED_USER`
+  and `OFFLINE`, with the database `ONLINE` and `EMERGENCY`. The statement waits
+  for an exclusive lock, and the returning login is let in while it waits. The
+  database stays `MULTI_USER`, so the rule that a session is ended by number
+  only while it holds the single-user database never applies. The test
+  `The_database_is_removed_while_another_login_holds_it_and_whatever_was_done_to_it`
+  fails at its `EMERGENCY` case for this reason.
+- SqlClient reconnects an idle connection that was lost, without saying so. The
+  connector now sets `ConnectRetryCount` to 0.
+
+### Measured for task 1.2
+
+- The setup took 536 to 1,106 ms in five runs (image with one small table).
+- Killing the process after each step of the setup, with an engine restart after
+  attach, take and writable, left nothing after the cleanup.
+- An image without a log is refused before the attach.
+- Files that carry the option `READ_ONLY` give a writable agent branch, and the
+  image is unchanged. `image build` from a backup of a `READ_ONLY` database gave
+  an image whose ordinary branch is writable, so the test sets the option on the
+  branch's files.
+- Files of 2022 on 2025 are refused (the upgrade cannot write).
+- A folder shared from macOS ignores file modes, and the probe says so.
+- No login of a clean 2022 engine counts as added.
+- Not run: a native Linux host with a plain pool.
