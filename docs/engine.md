@@ -274,6 +274,68 @@ one. Once `image prune` removes the first version, 0.2.x `image list` no longer 
 with 0.2.0, 0.2.1 and 0.2.2 on 2026-12-24, see the [research note](research/2026-11-24-pool-format-upgrade-facts.md#old-client-recheck-run-2026-12-24)).
 Use the updated tool for listing and exporting too.
 
+## The pause of a snapshot
+
+A snapshot of a branch pauses the branch's writes while its files are cloned.
+The command that takes one, `branch snapshot`, is not part of this release yet;
+this is how its pause behaves.
+
+SqlBranch pauses with `ALTER DATABASE ... SET SUSPEND_FOR_SNAPSHOT_BACKUP = ON
+(MODE = COPY_ONLY)`, which needs SQL Server 2022 or later. It leaves the
+differential base of the database alone. Connections and open transactions
+stay. A write waits, and fails if it waits longer than the client's own
+timeout. A read goes on, unless it has to write or needs a row that a waiting
+write has locked.
+
+**The engine ends the pause**, also when the client is stopped or loses its
+network. One batch pauses the database, waits for the client to say that the
+copy is done, and ends its own session, which ends the pause. SqlBranch never
+sends `SUSPEND_FOR_SNAPSHOT_BACKUP = OFF`, so it cannot end somebody else's
+pause or backup.
+
+**The limit.** The engine waits for the copy at most 30 seconds on a thin pool.
+In copy mode it waits for the total size of the files at 10 MiB/s, at least 60
+seconds (10 GiB give 1024 seconds). The limit counts from the moment `ALTER
+DATABASE` has returned, so it is not an absolute maximum of the pause. At the
+limit the copy is discarded and writes go on. When the pausing session has not
+ended 10 seconds after the client released it, or 10 seconds after the limit,
+the client ends it with `KILL`, after checking that the session is still its
+own.
+
+**Lines in the engine's error log.** Ending the pause is an error of severity
+20, so each snapshot leaves two lines:
+
+```
+2026-12-25 14:33:36.46 spid64      Error: 50000, Severity: 20, State: 1.
+2026-12-25 14:33:36.46 spid64      sqlbranch pause held
+```
+
+They are expected. The second line says `limit`, `lost` or `failed ...` when
+the copy was discarded.
+
+**The one case no limit covers.** A server trigger on `ALTER DATABASE` runs
+inside the statement that pauses the database. SqlBranch refuses a snapshot
+while such a trigger is enabled. If a trigger that writes to the paused
+database is enabled between that check and the pause, **and** the client is
+stopped, killed or cut off at the same time, then writes to the branch stay
+blocked until the client goes on, or until you act. Ending the client is not
+enough, and
+**disabling the trigger does not free the branch**. There are two ways out:
+
+- `sqlbranch engine stop`, then `sqlbranch engine start`. All branches are
+  offline in between.
+- Find the session that holds the pause, check that it is a stuck SqlBranch
+  snapshot and not a backup, and end it:
+
+  ```sql
+  SELECT db_name, suspend_session_id FROM sys.dm_server_suspend_status;
+  SELECT session_id, program_name, login_time FROM sys.dm_exec_sessions WHERE session_id = 57;
+  KILL 57;
+  ```
+
+  A SqlBranch session has `program_name` `sqlbranch`. A backup tool can hold a
+  pause too.
+
 ## How later commands find the pool
 
 In order: the engine container's labels, `/var/lib/sqlbranch/pool.xfs`, the
