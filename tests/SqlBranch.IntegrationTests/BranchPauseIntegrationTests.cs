@@ -322,28 +322,42 @@ public abstract class BranchPauseIntegrationTests(PauseFixture fixture, ITestOut
     public async Task An_event_notification_is_allowed()
     {
         await using var database = await Database.CreateAsync(this);
-        var name = database.Name + "_n";
-        await using var master = await ConnectAsync("master");
-        // Enabling the broker needs the database to itself, so it comes before the connection to it.
-        await ExecuteAsync(master, $"ALTER DATABASE [{database.Name}] SET ENABLE_BROKER WITH ROLLBACK IMMEDIATE");
-        await using var queue = await ConnectAsync(database.Name);
-        await ExecuteAsync(queue, "CREATE QUEUE dbo.events;");
-        await ExecuteAsync(queue, "CREATE SERVICE events_service ON QUEUE dbo.events ([http://schemas.microsoft.com/SQL/Notifications/PostEventNotification]);");
-        await ExecuteAsync(queue, $"CREATE EVENT NOTIFICATION [{name}] ON SERVER FOR ALTER_DATABASE TO SERVICE 'events_service', 'current database';");
-        try
-        {
-            await using var session = await new SqlClientEngineConnector().ConnectAsync(World.Endpoint, World.Password, CancellationToken.None);
-            await PauseTriggers.RefuseAsync(session, CancellationToken.None);
+        await using var other = await Database.CreateAsync(this);
+        await using var notification = await EventNotification.CreateAsync(this, other);
+        await using var session = await new SqlClientEngineConnector().ConnectAsync(World.Endpoint, World.Password, CancellationToken.None);
+        await PauseTriggers.RefuseAsync(session, CancellationToken.None);
 
-            await PauseAsync(database, new ActionCopy());
+        await PauseAsync(database, new ActionCopy());
 
-            await database.WriteAsync();
-            await UntilAsync(async () => await ScalarAsync(queue, "SELECT COUNT(*) FROM dbo.events") > 0, "the notification to arrive");
-        }
-        finally
+        await database.WriteAsync();
+        await UntilAsync(async () => await notification.ReceivedAsync() > 0, "the notification to arrive");
+    }
+
+    /// <summary>
+    /// What an event notification does when its queue is in the database that is paused: delivery has to write there, so
+    /// the pause statement does not return and the client has to end its session, as for a blocking trigger. The design
+    /// says that notifications run outside the statement; this pins what was measured instead.
+    /// </summary>
+    [IntegrationFact]
+    public async Task An_event_notification_queued_in_the_paused_database_blocks_the_pause_until_the_client_ends_it()
+    {
+        await using var database = await Database.CreateAsync(this);
+        await using var notification = await EventNotification.CreateAsync(this, database);
+
+        var error = await PauseFailsAsync(database, new ActionCopy(async () =>
         {
-            await ExecuteAsync(master, $"DROP EVENT NOTIFICATION [{name}] ON SERVER");
-        }
+            await using var master = await ConnectAsync("master");
+            await using var command = new SqlCommand(
+                "SELECT CONCAT(r.command, N' ', r.status, N' ', r.wait_type) FROM sys.dm_exec_requests r " +
+                "CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) t " +
+                "WHERE r.session_id <> @@SPID AND t.text LIKE N'%sqlbranch pause%';", master);
+            output.WriteLine($"the pause batch during the copy: {await command.ExecuteScalarAsync()}");
+        }), TimeSpan.FromSeconds(10));
+
+        output.WriteLine(error.Message);
+        Assert.Contains("did not end in time", error.Message, StringComparison.Ordinal);
+        Assert.Equal(0, await PausedAsync(database));
+        await database.WriteAsync().WaitAsync(Patience);
     }
 
     private Task PauseAsync(Database database, ActionCopy copy, TimeSpan? limit = null) => RunPauseAsync(database, copy, limit);
@@ -483,6 +497,37 @@ public abstract class BranchPauseIntegrationTests(PauseFixture fixture, ITestOut
             await using var master = await tests.ConnectAsync("master");
             await ExecuteAsync(master, $"ALTER DATABASE [{Name}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE");
             await ExecuteAsync(master, $"DROP DATABASE [{Name}]");
+        }
+    }
+
+    /// <summary>A server event notification for <c>ALTER_DATABASE</c> with its queue in one database of the test.</summary>
+    private sealed class EventNotification(BranchPauseIntegrationTests tests, string name, string queueDatabase) : IAsyncDisposable
+    {
+        public static async Task<EventNotification> CreateAsync(BranchPauseIntegrationTests tests, Database queueDatabase)
+        {
+            var notification = new EventNotification(tests, queueDatabase.Name + "_notify", queueDatabase.Name);
+            await using var master = await tests.ConnectAsync("master");
+            // Enabling the broker needs the database to itself, so it comes before the connection to it.
+            await ExecuteAsync(master, $"ALTER DATABASE [{queueDatabase.Name}] SET ENABLE_BROKER WITH ROLLBACK IMMEDIATE");
+            await using var queue = await tests.ConnectAsync(queueDatabase.Name);
+            await ExecuteAsync(queue, "CREATE QUEUE dbo.events;");
+            await ExecuteAsync(queue, "CREATE SERVICE events_service ON QUEUE dbo.events ([http://schemas.microsoft.com/SQL/Notifications/PostEventNotification]);");
+            await ExecuteAsync(queue, $"CREATE EVENT NOTIFICATION [{notification.Name}] ON SERVER FOR ALTER_DATABASE TO SERVICE 'events_service', 'current database';");
+            return notification;
+        }
+
+        private string Name { get; } = name;
+
+        public async Task<int> ReceivedAsync()
+        {
+            await using var queue = await tests.ConnectAsync(queueDatabase);
+            return await ScalarAsync(queue, "SELECT COUNT(*) FROM dbo.events");
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await using var master = await tests.ConnectAsync("master");
+            await ExecuteAsync(master, $"DROP EVENT NOTIFICATION [{Name}] ON SERVER");
         }
     }
 
