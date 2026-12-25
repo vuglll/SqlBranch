@@ -24,11 +24,15 @@ public abstract partial class AgentPermissionScenarios
     [
         "CREATE PROCEDURE dbo.OnEvent AS BEGIN DECLARE @b varbinary(max); WHILE 1 = 1 BEGIN " +
         "RECEIVE TOP (1) @b = message_body FROM dbo.EventQueue; IF @@ROWCOUNT = 0 BREAK; " +
-        "INSERT dbo.Fired (Source, Event, Login, UserName) VALUES (N'activation', CAST(@b AS xml).value(N'(/EVENT_INSTANCE/EventType)[1]', 'sysname'), SUSER_SNAME(), USER_NAME()); END END",
+        "INSERT dbo.Fired (Source, Event, Login, UserName) VALUES (CONCAT(N'activation, sysadmin=', IS_SRVROLEMEMBER('sysadmin')), CAST(@b AS xml).value(N'(/EVENT_INSTANCE/EventType)[1]', 'sysname'), SUSER_SNAME(), USER_NAME()); END END",
         "CREATE QUEUE dbo.EventQueue WITH ACTIVATION (STATUS = ON, PROCEDURE_NAME = dbo.OnEvent, MAX_QUEUE_READERS = 1, EXECUTE AS OWNER)",
         "CREATE SERVICE EventService ON QUEUE dbo.EventQueue ([http://schemas.microsoft.com/SQL/Notifications/PostEventNotification])",
         "CREATE EVENT NOTIFICATION EventsOfDatabase ON DATABASE FOR DDL_DATABASE_LEVEL_EVENTS TO SERVICE 'EventService', 'current database'",
     ];
+
+    private const string TriggerDates =
+        "SELECT t.name, CASE WHEN t.create_date >= d.create_date THEN 'made after the attach' ELSE 'from the image' END " +
+        "FROM sys.triggers AS t JOIN sys.databases AS d ON d.database_id = DB_ID() WHERE t.parent_class = 0";
 
     private sealed class LockedSetup(IEngineSession sa, AgentBranch agent)
     {
@@ -122,8 +126,10 @@ public abstract partial class AgentPermissionScenarios
             await InDb(LoggingTrigger("t_b", "DDL_DATABASE_LEVEL_EVENTS") .Replace("ON DATABASE", "ON DATABASE WITH EXECUTE AS 'dbo'", StringComparison.Ordinal));
             await sa.ExecuteAsync(AgentAccess.CreateLoginStatement(login, PasswordGenerator.Generate(), AgentAccess.NewSid(), db), CancellationToken.None);
 
-            var seen = 0;
-            var events = 0L;
+            // What making the objects above already fired and raised is not counted.
+            await Task.Delay(500);
+            var seen = (await FiredAsync(sa, db)).Count;
+            var events = Convert.ToInt64(await sa.ScalarAsync($"SELECT COUNT(*) FROM [{db}].dbo.EventQueue", CancellationToken.None), CultureInfo.InvariantCulture);
             var firedBy = new Dictionary<string, int>();
             async Task Measure(string label, string sql)
             {
@@ -260,29 +266,35 @@ public abstract partial class AgentPermissionScenarios
     }
 
     /// <summary>
-    /// The same code in a database whose broker is on, which is what a member of <c>db_owner</c> can leave behind before <c>sa</c>
-    /// enters. Disabling triggers does not disable an event notification.
+    /// The same code, made by the intruder itself after the attach, which is when the broker can be turned on: attach turns it
+    /// off. It then takes <c>guest</c> out of <c>db_owner</c>. Disabling triggers does not disable an event notification.
     /// </summary>
     [IntegrationFact]
-    public async Task An_event_notification_in_a_database_with_the_broker_on_runs_nothing_during_or_after_the_setup()
+    public async Task An_event_notification_planted_before_sa_enters_runs_nothing_during_or_after_the_setup()
     {
         try
         {
+            await EnsureImageAsync("guestowner", "ALTER ROLE db_owner ADD MEMBER guest");
             await EnsureImageAsync("plain", "CREATE TABLE dbo.Item (Id int NOT NULL)");
-            var (agent, files) = await DetachedBranchAsync("agent-target", "plain");
-            await fixture.SqlAsync($"CREATE DATABASE [agent-target] ON {files} FOR ATTACH", "ALTER DATABASE [agent-target] SET ENABLE_BROKER WITH ROLLBACK IMMEDIATE");
+            var other = await CreateAgentAsync("agent-other", "plain");
+            var (agent, files) = await DetachedBranchAsync("agent-target", "guestowner");
             await using var sa = await SaAsync();
-            foreach (var statement in (string[])[FiredTable, .. EventNotificationCode])
+            await sa.ExecuteAsync(AgentAccess.AttachStatement(agent.Name, files), CancellationToken.None);
+            await using (var intruder = new SqlConnection(ConnectionString(other, "master")))
             {
-                await sa.ExecuteAsync($"EXEC [agent-target].sys.sp_executesql N'{statement.Replace("'", "''", StringComparison.Ordinal)}'", CancellationToken.None);
+                await intruder.OpenAsync();
+                await BranchKit.ExecuteAsync(intruder, "ALTER DATABASE [agent-target] SET ENABLE_BROKER WITH ROLLBACK IMMEDIATE");
+                foreach (var statement in (string[])[FiredTable, .. EventNotificationCode, "ALTER ROLE db_owner DROP MEMBER guest"])
+                {
+                    await BranchKit.ExecuteAsync(intruder, $"EXEC [agent-target].sys.sp_executesql N'{statement.Replace("'", "''", StringComparison.Ordinal)}'");
+                }
             }
 
+            var setup = new LockedSetup(sa, agent);
+            await setup.EnterAsync();
+            Assert.Empty(await setup.UnexpectedOwnersAsync());
             await Task.Delay(3000);
             var before = (await FiredAsync(sa, agent.Name)).Count;
-            await fixture.SqlAsync("ALTER DATABASE [agent-target] SET SINGLE_USER WITH ROLLBACK IMMEDIATE", "EXEC sys.sp_detach_db N'agent-target'");
-
-            var setup = await LockedSetup.AttachAsync(sa, agent, files);
-            Assert.Empty(await setup.UnexpectedOwnersAsync());
             await setup.GrantAsync();
             await Task.Delay(3000);
             var held = (await FiredAsync(sa, agent.Name)).Skip(before).ToArray();
@@ -298,6 +310,7 @@ public abstract partial class AgentPermissionScenarios
         finally
         {
             await RemoveAsync("agent-target");
+            await RemoveAsync("agent-other");
         }
     }
 
@@ -372,15 +385,21 @@ public abstract partial class AgentPermissionScenarios
             await sa.ExecuteAsync(AgentAccess.AttachStatement(agent.Name, files), CancellationToken.None);
             await using var intruder = new SqlConnection(ConnectionString(other, "master"));
             await intruder.OpenAsync();
-            var running = BranchKit.ExecuteAsync(intruder, "USE [agent-target]; BEGIN TRANSACTION; CREATE TABLE dbo.Left (Id int); WAITFOR DELAY '00:00:30'; COMMIT;");
+            await BranchKit.ExecuteAsync(intruder, "USE [agent-target]");
+            var running = BranchKit.ExecuteAsync(intruder, "BEGIN TRANSACTION; CREATE TABLE dbo.Planted (Id int); WAITFOR DELAY '00:00:30'; COMMIT;");
             await Task.Delay(1000);
+            if (running.IsCompleted)
+            {
+                await running;
+            }
+
             Assert.False(running.IsCompleted);
 
             var setup = new LockedSetup(sa, agent);
             await setup.EnterAsync();
             var ended = await Assert.ThrowsAnyAsync<Exception>(() => running);
             output.WriteLine("the intruder's request ended: " + ended.Message.Split('\n')[0]);
-            Assert.Null(await sa.ScalarAsync("SELECT OBJECT_ID(N'dbo.Left')", CancellationToken.None));
+            Assert.Null(await sa.ScalarAsync("SELECT OBJECT_ID(N'dbo.Planted')", CancellationToken.None));
             var number = await TryEnterAsync(other, agent.Name);
             output.WriteLine($"a new attempt while sa holds the database: {number}");
             Assert.NotNull(number);
@@ -451,11 +470,41 @@ public abstract partial class AgentPermissionScenarios
                 $"CREATE USER hidden FOR LOGIN [{other.Login}]; GRANT CONTROL TO hidden; " +
                 "EXEC(N''CREATE TRIGGER planted ON DATABASE FOR CREATE_TABLE AS PRINT 1''); " +
                 "ALTER ROLE db_owner DROP MEMBER guest; COMMIT; END'";
-            for (var round = 0; round < 10; round++)
+            // Round -1 is the control: the planting batch gets there first. Rounds 0 to 9 are the race.
+            var controlHid = false;
+            for (var round = -1; round < 10; round++)
             {
                 var (agent, files) = await DetachedBranchAsync(target, "guestowner");
                 var stop = false;
-                var tries = Task.Run(async () =>
+                if (round < 0)
+                {
+                    await using var sa = await SaAsync();
+                    await sa.ExecuteAsync(AgentAccess.AttachStatement(agent.Name, files), CancellationToken.None);
+                    await using (var first = new SqlConnection(ConnectionString(other, "master")))
+                    {
+                        await first.OpenAsync();
+                        await BranchKit.ExecuteAsync(first, plant);
+                    }
+
+                    var late = new LockedSetup(sa, agent);
+                    await late.EnterAsync();
+                    var owners = await late.UnexpectedOwnersAsync();
+                    var dates = await RowsAsync(sa, TriggerDates);
+                    output.WriteLine($"control: unexpected owners [{string.Join(", ", owners)}], triggers {string.Join("; ", dates)}");
+                    await late.GrantAsync();
+                    await late.OpenAsync();
+                    await using var back = new SqlConnection(ConnectionString(other, "master"));
+                    await back.OpenAsync();
+                    await BranchKit.ExecuteAsync(back, $"USE [{target}]");
+                    var control = await BranchKit.CountAsync(back, "SELECT HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'CONTROL')");
+                    var enabled = await RowsAsync(sa, $"SELECT name, is_disabled FROM [{target}].sys.triggers WHERE parent_class = 0");
+                    controlHid = owners.Count == 0 && control == 1;
+                    output.WriteLine($"control: after setup the intruder has CONTROL = {control}, triggers (name, disabled) {string.Join("; ", enabled)}");
+                    await RemoveAsync(target);
+                    continue;
+                }
+
+                var tries = Task.WhenAll(Enumerable.Range(0, 4).Select(_ => Task.Run(async () =>
                 {
                     await using var intruder = new SqlConnection(ConnectionString(other, "master"));
                     await intruder.OpenAsync();
@@ -473,7 +522,7 @@ public abstract partial class AgentPermissionScenarios
                             }
                         }
                     }
-                });
+                })));
                 try
                 {
                     await using var sa = await SaAsync();
@@ -496,9 +545,7 @@ public abstract partial class AgentPermissionScenarios
                         continue;
                     }
 
-                    var dates = await RowsAsync(sa,
-                        "SELECT t.name, CASE WHEN t.create_date >= d.create_date THEN 'made after the attach' ELSE 'from the image' END " +
-                        "FROM sys.triggers AS t JOIN sys.databases AS d ON d.database_id = DB_ID() WHERE t.parent_class = 0");
+                    var dates = await RowsAsync(sa, TriggerDates);
                     await setup.GrantAsync();
                     await setup.OpenAsync();
                     Volatile.Write(ref stop, true);
@@ -521,6 +568,7 @@ public abstract partial class AgentPermissionScenarios
             }
 
             output.WriteLine($"10 rounds: intruder got through {won}, refused by the check {refusedByCheck}, sa could not enter {lockedOut}");
+            Assert.False(controlHid, "A member of db_owner that acts before sa enters passes the owner check and keeps CONTROL.");
             Assert.Equal(0, won);
         }
         finally
