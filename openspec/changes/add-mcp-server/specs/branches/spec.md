@@ -17,11 +17,11 @@
 `branch create` SHALL fail at once with `error.code` "branch_exists" and create nothing when files of an agent branch with that name are still being written, or when a killed `create_branch` left the name claimed. In the second case the message SHALL name `sqlbranch branch prune`, which frees the name.
 
 #### Scenario: Copy of a killed create still runs
-- **WHEN** a script that writes files for `agent-0000000e` is still running after its server was killed (tested with a real script that is paused) and the user runs `sqlbranch branch create agent-0000000e --image shop`
+- **WHEN** a script that writes files for `agent-0000000e` is still running after its server was killed (tested with a real script that is paused) and the user runs `sqlbranch branch create agent-0000000e --from shop`
 - **THEN** the command exits with code 1 without waiting, and `error.code` is "branch_exists"
 
 #### Scenario: Name left claimed
-- **WHEN** `create_branch` was killed after it claimed `agent-0000000e` and before the branch appeared, and the user runs `sqlbranch branch create agent-0000000e --image shop`, then `sqlbranch branch prune`, then the create again
+- **WHEN** `create_branch` was killed after it claimed `agent-0000000e` and before the branch appeared, and the user runs `sqlbranch branch create agent-0000000e --from shop`, then `sqlbranch branch prune`, then the create again
 - **THEN** the first create exits with code 1 and `error.code` "branch_exists", and the second exits with code 0
 
 ### Requirement: Removing an agent branch removes its login

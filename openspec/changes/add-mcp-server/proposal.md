@@ -36,7 +36,7 @@ Prerequisite, checked 2026-12-24: "0.2 archived (agent skill)" is met. `add-test
 ### Modified Capabilities
 
 - `branches`: remove and prune take care of an agent branch's login, and reset refuses agent branches.
-- `engine`: `status` reports agent logins without a branch and unfinished agent creates.
+- `engine`: `status` reports agent logins without a branch and files of unfinished agent creates and removals.
 - `cli-output`: `mcp` is the one command that does not print a result document and that reads standard input.
 - `agent-skill`: the skill points to the tools when they are available.
 

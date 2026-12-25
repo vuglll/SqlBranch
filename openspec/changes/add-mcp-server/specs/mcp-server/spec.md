@@ -283,15 +283,16 @@ The login of an agent branch MUST NOT be able to enter another database, except 
 #### Scenario: Added login
 - **WHEN** an administrator created login `app1`, and a client calls `list_images` and then `create_branch` with `image` "shop"
 - **THEN** the first call succeeds, and the second fails with `error.code` "operation_failed", a message that names `app1` and a hint to ask the user to remove it
-- **AND** no database, folder or login was created, and `sqlbranch branch create dev1 --image shop` exits with code 0
+- **AND** no database, folder or login was created, and `sqlbranch branch create dev1 --from shop` exits with code 0
 
 #### Scenario: Windows and external logins
 - **WHEN** the engine has a Windows group or an external login that is not in `sysadmin` (tested with a fake connector) and a client calls `create_branch` with `image` "shop"
 - **THEN** the call fails in the same way and names it
 
 #### Scenario: Name like SqlBranch's
-- **WHEN** an administrator created logins `sqlbranch_build_0123abcd` and `sqlbranch_mcp_agent-0000000d`, no such build runs and no such agent branch was made
+- **WHEN** an administrator created logins `sqlbranch_build_0123456789ab` and `sqlbranch_mcp_agent-0000000d`, no such build runs and no such agent branch was made
 - **THEN** `create_branch` fails in the same way and names both
+- **AND** for the build login `error.hint` names `sqlbranch status` and says to remove the leftover database first, then the login
 
 #### Scenario: Added administrator
 - **WHEN** an administrator created login `ops1`, added it to `sysadmin`, and a client calls `create_branch` with `image` "shop"
@@ -311,7 +312,7 @@ The login of an agent branch MUST NOT be able to enter another database, except 
 #### Scenario: Option turned on
 - **WHEN** an administrator turned `contained database authentication` on and a client calls `create_branch` with `image` "shop"
 - **THEN** the call fails with `error.code` "operation_failed" and a message that contains "contained database authentication", and no database, folder or login was created
-- **AND** `sqlbranch branch create dev1 --image shop` exits with code 0
+- **AND** `sqlbranch branch create dev1 --from shop` exits with code 0
 
 ### Requirement: A new branch is closed until it is ready
 No login of another agent or of an image build SHALL be able to enter a new branch's database until the agent's access is complete.
@@ -407,7 +408,7 @@ When the file given with `--config` is missing or a config file is not valid, th
 - **THEN** the result has `error.code` "config_error" and no Docker command runs
 
 ### Requirement: Cancelled calls clean up
-When a client cancels a call, the server SHALL stop it and send no result for it. A cancelled `create_branch` MUST leave no database, folder or login when a running copy ends within 10 seconds. If it does not, or the engine cannot be reached, the branch SHALL stay listed with its expiry, so that a later `branch prune` can remove it. After a cancelled `remove_branch` the branch SHALL be either unchanged or removable by calling it again.
+When a client cancels a call, the server SHALL stop it and send no result for it. A cancelled `create_branch` MUST leave no database, folder or login when a running copy ends within 10 seconds. If it does not, or the engine cannot be reached, the branch SHALL stay listed with its expiry, so that a later `branch prune` can remove it. After a cancelled `remove_branch` the branch SHALL be unchanged, removable by calling it again, or gone.
 
 #### Scenario: Cancelled create
 - **WHEN** a client cancels `create_branch` while the image's files are being cloned, and the copy ends 3 seconds later (tested with a fake runtime and a fake clock)
