@@ -169,3 +169,9 @@ test there, with the file root:mssql 0640 in a folder mssql:mssql 0755, on 2022 
 `docker cp` of a 3 GB file, client killed after 1.2 seconds: a partial file of
 305 MB stayed, owner root:root, mode 0644, and did not grow in the next 4 seconds.
 It was still there after a stop and start of the container.
+
+When only the `sqlbranch` process is killed, the `docker cp` it started survives:
+on Docker Desktop a copy of 1 GiB ran on for about 6 seconds and the file was
+complete. While `docker cp` writes into a container, `docker exec` in the same
+container waits for it (measured with the same copy), so a copy cannot be watched
+from inside.

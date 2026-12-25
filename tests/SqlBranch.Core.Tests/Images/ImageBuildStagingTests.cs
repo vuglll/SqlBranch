@@ -33,7 +33,7 @@ public sealed partial class ImageBuildTests
     }
 
     private bool IsHeadRead => _world.Connector.Parameters.Count > 0 &&
-        _world.Connector.Parameters[^1].TryGetValue("bak", out var path) && ((string)path!).Contains("/head-", StringComparison.Ordinal);
+        _world.Connector.Parameters[^1].TryGetValue("bak", out var path) && ((string)path!).Contains("/sqlbranch-head-", StringComparison.Ordinal);
 
     private (string Container, string HostPath, string ContainerPath, string Owner) Copy() => Assert.Single(_world.Runtime.Copies);
 
@@ -41,9 +41,9 @@ public sealed partial class ImageBuildTests
 
     private bool Deleted(string path) => _timeline.Contains($"sh: {StagingFolder.DeleteScript} {path}");
 
-    private bool BuildFolderRemoved() => RemovedFolders().Any(l => l.Contains("/pool/build/", StringComparison.Ordinal) && !l.Contains("/head-", StringComparison.Ordinal));
+    private bool BuildFolderRemoved() => RemovedFolders().Any(l => l.Contains("/pool/build/", StringComparison.Ordinal) && !l.Contains("/sqlbranch-head-", StringComparison.Ordinal));
 
-    private bool HeadDeleted() => _timeline.Any(l => l.StartsWith("sh: rm -rf '/tmp/head-", StringComparison.Ordinal));
+    private bool HeadDeleted() => _timeline.Any(l => l.StartsWith("sh: rm -rf '/tmp/sqlbranch-head-", StringComparison.Ordinal));
 
     private async Task<FoundPool> PoolAsync() => await new PoolFinder(_world.Runtime, ManagedPaths.Default, _ => true).RequireAsync(
         _world.Services().LoadSettings(null), "/home/u/.sqlbranch/pool", CancellationToken.None);
@@ -341,7 +341,7 @@ public sealed partial class ImageBuildTests
 
         Assert.Equal(0, run.Exit);
         Assert.Empty(_world.Runtime.StreamExecs);
-        Assert.False(Ran("/head-"));
+        Assert.False(Ran("/sqlbranch-head-"));
     }
 
     [Theory]
@@ -360,9 +360,9 @@ public sealed partial class ImageBuildTests
 
         Assert.Equal(sent, sink.Count);
         var write = Assert.Single(_world.Runtime.StreamExecs);
-        Assert.Matches("^/tmp/head-[0-9a-f]{32}\\.bak$", write.Command[^1]);
+        Assert.Matches("^/tmp/sqlbranch-head-[0-9a-f]{12}-[0-9a-f]{32}\\.bak$", write.Command[^1]);
         Assert.Contains($"sh: rm -rf '{write.Command[^1]}'", _timeline);
-        Assert.True(IndexOf("/head-") < IndexOf("cp:"));
+        Assert.True(IndexOf("/sqlbranch-head-") < IndexOf("cp:"));
     }
 
     // ---- 1.3: one copy at a time ----
@@ -816,6 +816,147 @@ public sealed partial class ImageBuildTests
         var failure = await BuildDirectAsync(DirectBuilder(), new ImageBuildRequest("shop", "/work/shop.bak", Gib, EngineBackupPath: "/pool/import/shop.bak"));
 
         Assert.Equal($"The pool is too full for the restored database files: it needs 80 GiB and 54 GiB is available. {Hint}", failure!.Message);
+    }
+
+    // ---- "Leftover staged backups are removed" ----
+
+    private const string Dead = "7f3a00000001";
+    private const string Running = "7f3a00000002";
+    private const string LeftToken = "00112233445566778899aabbccddeeff";
+
+    private static string CopyOf(string id) => $"{StagingFolder.Root}/{id}-{LeftToken}.bak";
+
+    private static string HeadOf(string id) => $"/tmp/sqlbranch-head-{id}-{LeftToken}.bak";
+
+    /// <summary>The engine lists these names in the staging folder and in <c>/tmp</c>.</summary>
+    private void Leftovers(string[] staged, string[] heads)
+    {
+        var inner = _world.Runtime.ExecHandler;
+        _world.Runtime.ExecHandler = (container, command) =>
+        {
+            var result = inner(container, command);
+            var names = command.Count > 2 && command[2] == StagingFolder.ListScript ? staged
+                : command.Count > 2 && command[2] == StagingFolder.ListHeadsScript ? heads
+                : null;
+            return names is null ? result : FakeContainerRuntime.Ok(string.Concat(names.Select(n => $"SQLBRANCH_STAGED|{n}|1048576\n")));
+        };
+    }
+
+    [Fact]
+    public void Copies_and_head_files_of_builds_that_do_not_run_are_removed_before_the_space_check()
+    {
+        _world.Connector.HeldLocks.Add(EngineLocks.Build(Running));
+        Leftovers(
+            [$"{Dead}-{LeftToken}.bak", $"{Running}-{LeftToken}.bak", "notes.txt"],
+            [$"sqlbranch-head-{Dead}-{LeftToken}.bak", $"sqlbranch-head-{Running}-{LeftToken}.bak", "sqlbranch-head-x.bak"]);
+
+        var run = Build();
+
+        Assert.Equal(0, run.Exit);
+        Assert.True(Deleted(CopyOf(Dead)));
+        Assert.True(Deleted(HeadOf(Dead)));
+        Assert.False(Deleted(CopyOf(Running)));
+        Assert.False(Deleted(HeadOf(Running)));
+        Assert.False(Ran("notes.txt"));
+        Assert.False(Ran("sqlbranch-head-x"));
+        Assert.True(IndexOf(CopyOf(Dead)) < IndexOf("SQLBRANCH_DF="));
+        Assert.Contains(EngineLocks.Build(Dead), _world.Connector.ReleasedLocks);
+        Assert.DoesNotContain(LeftToken, run.Json.ToString() + run.Err, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_build_does_not_remove_a_file_with_its_own_id()
+    {
+        const string own = "7f3a00000009";
+        Leftovers([$"{own}-{LeftToken}.bak"], []);
+        var builder = new ImageBuilder(_world.Runtime, _world.Connector, _world.Redactor, time: null, newId: () => own)
+        {
+            OpenBackup = _world.Services().OpenRead,
+        };
+
+        Assert.Null(await BuildDirectAsync(builder));
+
+        Assert.False(Deleted(CopyOf(own)));
+    }
+
+    [Fact]
+    public void A_leftover_that_cannot_be_removed_is_a_warning_that_names_its_build()
+    {
+        Leftovers([$"{Dead}-{LeftToken}.bak"], []);
+        var inner = _world.Runtime.ExecHandler;
+        _world.Runtime.ExecHandler = (container, command) =>
+            command.Count > 4 && command[2] == StagingFolder.DeleteScript && command[4] == CopyOf(Dead)
+                ? FakeContainerRuntime.Fail(1, $"rm: cannot remove '{CopyOf(Dead)}'")
+                : inner(container, command);
+
+        var run = Build();
+
+        Assert.Equal(0, run.Exit);
+        Assert.Contains($"build {Dead}", run.Err, StringComparison.Ordinal);
+        Assert.DoesNotContain(LeftToken, run.Json.ToString() + run.Err, StringComparison.Ordinal);
+    }
+
+    // ---- "A cancelled build says what it left" ----
+
+    private async Task<Exception?> CancelledAsync(Action<CancellationTokenSource> arrange)
+    {
+        using var cancel = new CancellationTokenSource();
+        arrange(cancel);
+        return await BuildDirectAsync(DirectBuilder(), token: cancel.Token);
+    }
+
+    [Fact]
+    public async Task A_statement_that_fails_because_of_the_cancel_is_reported_as_a_cancel()
+    {
+        var failure = await CancelledAsync(cancel =>
+        {
+            var inner = _world.Connector.ParameterizedExecuteHandler!;
+            _world.Connector.ParameterizedExecuteHandler = (sql, parameters) =>
+            {
+                if (sql.Contains("RESTORE DATABASE", StringComparison.Ordinal))
+                {
+                    cancel.Cancel();
+                    throw new EngineSqlException("A severe error occurred on the current command.", [0]);
+                }
+
+                inner(sql, parameters);
+            };
+        });
+
+        Assert.IsAssignableFrom<OperationCanceledException>(failure);
+        Assert.IsNotType<BuildCancelledException>(failure);
+    }
+
+    [Fact]
+    public async Task A_copy_that_fails_because_of_the_cancel_is_reported_as_a_cancel()
+    {
+        var failure = await CancelledAsync(cancel => _world.Runtime.OnCopy = (_, _) =>
+        {
+            cancel.Cancel();
+            throw new SqlBranchException("docker cp failed");
+        });
+
+        Assert.IsAssignableFrom<OperationCanceledException>(failure);
+        Assert.IsNotType<BuildCancelledException>(failure);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_cancel_that_leaves_a_file_says_so_and_not_that_everything_was_removed(bool head)
+    {
+        _failScript = script => head
+            ? script == StagingFolder.DeleteScript || script.StartsWith("rm -rf '/tmp/sqlbranch-head-", StringComparison.Ordinal)
+            : script == StagingFolder.DeleteScript;
+
+        var failure = await CancelledAsync(cancel => _world.Runtime.OnCopy = (_, _) => cancel.Cancel());
+
+        var cancelled = Assert.IsType<BuildCancelledException>(failure);
+        Assert.StartsWith("The build was cancelled, but its cleanup could not remove ", cancelled.Message, StringComparison.Ordinal);
+        Assert.Contains("the staged backup of build ", cancelled.Message, StringComparison.Ordinal);
+        Assert.Equal(head, cancelled.Message.Contains("the backup head file of build ", StringComparison.Ordinal));
+        Assert.Contains("'sqlbranch status' lists what is left.", cancelled.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("was removed", cancelled.Message, StringComparison.Ordinal);
     }
 }
 

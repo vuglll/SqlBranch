@@ -751,6 +751,10 @@ internal static partial class ImageCommands
         {
             return Describe(Run(cancel.Token));
         }
+        catch (BuildCancelledException cancelled)
+        {
+            throw new SqlBranchException(ErrorCodes.OperationFailed, cancelled.Message);
+        }
         catch (OperationCanceledException)
         {
             throw new SqlBranchException(ErrorCodes.OperationFailed, "The build was cancelled. What it created was removed; press Ctrl+C again to stop at once.");

@@ -60,6 +60,18 @@ public sealed record ImageBuildResult(ImageManifest Manifest, CloneMode Mode)
     public IReadOnlyList<(string Name, TimeSpan Duration)> ScriptTimes { get; init; } = [];
 }
 
+/// <summary>A build that was cancelled and whose cleanup could not remove <see cref="Leftovers"/>.</summary>
+public sealed class BuildCancelledException : OperationCanceledException
+{
+    public BuildCancelledException(IReadOnlyList<string> leftovers, CancellationToken token)
+        : base($"The build was cancelled, but its cleanup could not remove {string.Join(" and ", leftovers)}. 'sqlbranch status' lists what is left.", token)
+    {
+        Leftovers = leftovers;
+    }
+
+    public IReadOnlyList<string> Leftovers { get; }
+}
+
 /// <summary>
 /// Builds one image from a full backup as the ordered steps of design D4. Everything that
 /// touches files runs inside the engine container; the client only copies the backup in.
@@ -152,6 +164,9 @@ public sealed partial class ImageBuilder
 
         /// <summary>The copy of the backup this build staged and has not yet deleted.</summary>
         public string? StagedCopy { get; set; }
+
+        /// <summary>The head file of the early size read, until it is deleted.</summary>
+        public string? HeadFile { get; set; }
 
         /// <summary>The engine's <c>sa</c> password, for the second connection of the early size read.</summary>
         public string SaPassword { get; init; } = string.Empty;
@@ -317,10 +332,20 @@ public sealed partial class ImageBuilder
                 $"The version {published} of the image '{request.Name}' is published and stays current, but the build failed afterwards: " +
                 (failure is OperationCanceledException ? "the command was cancelled." : failure.Message));
         }
+        else if (failure is not null && cancellationToken.IsCancellationRequested && state.Publication is { Published: false, Unknown: false })
+        {
+            // Ctrl+C also reaches the engine and the docker client, so a step can fail in other ways than a cancel (design D9).
+            failure = new OperationCanceledException(cancellationToken);
+        }
 
         if (failure is not null)
         {
-            if (leftovers.Count > 0 && failure is not OperationCanceledException)
+            if (failure is OperationCanceledException && leftovers.Count > 0)
+            {
+                throw new BuildCancelledException(leftovers, cancellationToken);
+            }
+
+            if (leftovers.Count > 0)
             {
                 // The build's own failure stays the headline; what the cleanup could not remove is added to it.
                 var detail = $"{failure.Message} The cleanup could not remove {string.Join(" and ", leftovers)}. 'sqlbranch status' lists what is left.";
@@ -373,6 +398,7 @@ public sealed partial class ImageBuilder
 
         await CleanLeftoverLoginsAsync(session, state, cancellationToken).ConfigureAwait(false);
         await SweepCredentialsAsync(session, state, null, takeLock: true, cancellationToken).ConfigureAwait(false);
+        await RemoveDeadStagedCopiesAsync(session, state, cancellationToken).ConfigureAwait(false);
         if (request.Url is not null)
         {
             await BuildUrlSourceAsync(session, state, cancellationToken).ConfigureAwait(false);
@@ -779,6 +805,23 @@ public sealed partial class ImageBuilder
 #pragma warning restore CA1031
         {
             problems.Add($"the staged backup of build {state.Id} ({ex.Message})");
+        }
+
+        if (state.HeadFile is { } head)
+        {
+            try
+            {
+                await StagingFolder.DeleteAsync(_runtime, _engineName, head, CancellationToken.None).ConfigureAwait(false);
+            }
+#pragma warning disable CA1031 // Reported with a failed build; a build that works removes it next time.
+            catch (Exception ex)
+#pragma warning restore CA1031
+            {
+                if (!state.Succeeded)
+                {
+                    problems.Add($"the backup head file of build {state.Id} ({ex.Message})");
+                }
+            }
         }
 
         if (state.DatabaseMayExist)

@@ -106,6 +106,11 @@ For a running engine, `branches` includes expired branches. The JSON field
 Text output names the branches and suggests `sqlbranch branch prune`.
 Expiry alone leaves the exit code at 0.
 
+A copy of a backup that a killed build left on the engine's own disk appears as
+a `staged_backup` mismatch, named by the build id, with its size. The next
+`sqlbranch image build` removes it. The copy of a running build is not a
+mismatch.
+
 An abandoned script login appears as a `build_login` mismatch after its build
 lock is released. A subsequent image build attempts to remove it and reports
 a warning if cleanup fails or the login owns another database.

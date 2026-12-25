@@ -127,7 +127,9 @@ See [docs/engine.md](docs/engine.md#sqlbranch-pool-upgrade---yes) and
   checked yet, because a differential backup or one from a newer SQL Server
   only shows after the copy.
 - Ctrl+C now cancels a `--from-bak` build and removes what it made; a second
-  Ctrl+C stops at once.
+  Ctrl+C stops at once. When something cannot be removed, the message names it.
+- `status` lists a copy of a backup that a killed build left on the engine's own
+  disk as `staged_backup`, and the next `image build` removes it.
 - One build copies its backup at a time; a second one waits.
 - When the restored files of a backup do not fit a `loop-xfs` pool, the
   `pool_full` message names a `poolSize` that would fit them.

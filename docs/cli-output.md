@@ -242,6 +242,21 @@ Once no command works on an image name, `status` also lists what a replacement o
 | `pruned_version` | An unlisted `versions/<id>` folder with an ID below the current one, or the top-level files of a first version a prune unlisted but did not finish deleting. The kind is a best guess from the ID: a failed publication's folder reads as `pruned_version` once a later publication succeeds. A replacement deletes unlisted version folders, never the first-version files; `image prune` deletes those. |
 | `catalog_temporary` | `/pool/images/<name>/catalog.json.new`, left by a publication killed before the catalog rename. The message gives the path, never the contents. The next replacement of the name removes it. |
 
+### A staged backup left by a killed build
+
+A build that dies while it copies or restores a backup can leave the copy on the engine's own disk. `status` exits 1
+`mismatch`; the `name` is the build id and the next `sqlbranch image build` removes the copy. The copy of a running build
+is not listed. A killed build also leaves its build folder, listed as `build_folder`:
+
+```json
+{ "schemaVersion": 1, "command": "status", "ok": false,
+  "mismatches": [
+    { "kind": "build_folder", "name": "/pool/build/43e9ddd2d947", "message": "The staging folder /pool/build/43e9ddd2d947 of an image build that is not running was left behind." },
+    { "kind": "staged_backup", "name": "43e9ddd2d947", "message": "A 29.12 MiB copy of a backup from build 43e9ddd2d947, which is not running, is left on the engine's own disk. The next 'sqlbranch image build' removes it." }
+  ],
+  "error": { "code": "mismatch", "message": "status found 2 mismatches: /pool/build/43e9ddd2d947 (build_folder); 43e9ddd2d947 (staged_backup)" } }
+```
+
 ## Image list and image rm on both formats
 
 `image list` adds `catalogReadable`: true on format 2, false for an unreadable catalog, and null on format 1. An unreadable catalog has `version` null and is marked "catalog unreadable" in text.

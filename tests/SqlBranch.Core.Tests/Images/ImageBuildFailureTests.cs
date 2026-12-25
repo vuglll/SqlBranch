@@ -47,7 +47,7 @@ public sealed partial class ImageBuildTests
                 path == buildPath || path.StartsWith(buildPath + "/", StringComparison.Ordinal) ||
                 path == "/pool/images/shop/catalog.json.new" ||
                 Regex.IsMatch(path, $@"\A/sqlbranch-staging/{Path.GetFileName(buildPath)}-[0-9a-f]{{32}}\.bak\z") ||
-                Regex.IsMatch(path, @"\A/tmp/head-[0-9a-f]{32}\.bak\z") ||
+                Regex.IsMatch(path, @"\A/tmp/sqlbranch-head-[0-9a-f]{12}-[0-9a-f]{32}\.bak\z") ||
                 allowedImagePaths.Contains(path),
                 $"Unexpected deletion of {path}."));
         }

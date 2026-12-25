@@ -347,6 +347,9 @@ public sealed class CliProcess : IDisposable
     /// <summary>Ends the process at once, as a crash or a closed terminal would.</summary>
     public void Kill() => _process.Kill(entireProcessTree: true);
 
+    /// <summary>Ends the tool's own process only, as a crash would: the programs it started keep running.</summary>
+    public void KillClientOnly() => _process.Kill(entireProcessTree: false);
+
     public async Task<(int Exit, string Out, string Err)> WaitAsync(TimeSpan timeout)
     {
         using var cts = new CancellationTokenSource(timeout);

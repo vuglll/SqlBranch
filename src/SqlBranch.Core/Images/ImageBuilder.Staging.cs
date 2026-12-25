@@ -37,7 +37,7 @@ public sealed partial class ImageBuilder
         }
 
         // Outside the pool, so that the read needs no room there and no build folder yet.
-        var head = $"/tmp/head-{StagingFolder.NewToken()}.bak";
+        var head = StagingFolder.HeadPath(state.Id, StagingFolder.NewToken());
         var written = false;
         try
         {
@@ -49,6 +49,7 @@ public sealed partial class ImageBuilder
             }
 
             written = true;
+            state.HeadFile = head;
             await using (var process = await _runtime.ExecStreamAsync(_engineName, ["sh", "-c", "umask 077; cat > \"$1\"", "sh", head], StreamDirection.Write, cancellationToken).ConfigureAwait(false))
             {
                 await process.Stream.WriteAsync(buffer.AsMemory(0, length), cancellationToken).ConfigureAwait(false);
@@ -72,9 +73,69 @@ public sealed partial class ImageBuilder
         }
         finally
         {
-            if (written)
+            // A head that stays is tried again by the cleanup.
+            if (written && !(await TryRemoveAsync(head).ConfigureAwait(false)).Any())
             {
-                await TryRemoveAsync(head).ConfigureAwait(false);
+                state.HeadFile = null;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Removes the staged backups and head files that builds which no longer run left on the engine's own disk (design D7).
+    /// Whatever fails, except a cancel, is a warning: this build does not need them gone.
+    /// </summary>
+    private async Task RemoveDeadStagedCopiesAsync(IEngineSession session, State state, CancellationToken cancellationToken)
+    {
+        var found = new List<(string Id, string Path)>();
+        foreach (var (folder, list) in new (string, Func<IContainerRuntime, string, CancellationToken, Task<IReadOnlyList<StagedCopy>>>)[]
+        {
+            (StagingFolder.Root, StagingFolder.ListAsync),
+            (StagingFolder.HeadFolder, StagingFolder.ListHeadsAsync),
+        })
+        {
+            try
+            {
+                found.AddRange((await list(_runtime, _engineName, cancellationToken).ConfigureAwait(false)).Select(c => (c.BuildId, $"{folder}/{c.FileName}")));
+            }
+#pragma warning disable CA1031 // A warning; the build goes on.
+            catch (Exception ex)
+#pragma warning restore CA1031
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                Progress?.Invoke($"Could not look for files that an earlier build left on the engine's own disk. {ex.Message}");
+            }
+        }
+
+        // Not this build's own: a session can take its own lock again.
+        foreach (var build in found.Where(f => f.Id != state.Id).GroupBy(f => f.Id))
+        {
+            try
+            {
+                var resource = EngineLocks.Build(build.Key);
+                if (!await EngineLocks.TryTakeAsync(session, resource, cancellationToken).ConfigureAwait(false))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    foreach (var (_, path) in build)
+                    {
+                        await StagingFolder.DeleteAsync(_runtime, _engineName, path, cancellationToken).ConfigureAwait(false);
+                    }
+                }
+                finally
+                {
+                    await EngineLocks.ReleaseAsync(session, resource, CancellationToken.None).ConfigureAwait(false);
+                }
+            }
+#pragma warning disable CA1031 // A warning; the build goes on.
+            catch (Exception ex)
+#pragma warning restore CA1031
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                Progress?.Invoke($"Could not remove a backup file that build {build.Key}, which is not running, left on the engine's own disk. {ex.Message}");
             }
         }
     }

@@ -1,4 +1,6 @@
 using System.Text.Json;
+using SqlBranch.Core.Containers;
+using SqlBranch.Core.Images;
 using SqlBranch.Core.Pools;
 using SqlBranch.Core.Engine;
 using SqlBranch.Core.Tests.Fakes;
@@ -71,6 +73,68 @@ public sealed class StatusCommandTests
         Assert.Equal(60_000_000_000, json.Json.GetProperty("pool").GetProperty("freeBytes").GetInt64());
         Assert.Equal(2, json.Json.GetProperty("branches").GetInt32());
         Assert.Empty(MismatchNames(json.Json));
+    }
+
+    private const string DeadBuild = "7f3a00000001";
+    private const string CopyToken = "00112233445566778899aabbccddeeff";
+
+    private void StagingFolderHolds(Func<ContainerResult> listing)
+    {
+        var inner = _world.Runtime.ExecHandler;
+        _world.Runtime.ExecHandler = (container, command) =>
+            command.Count > 2 && command[2] == StagingFolder.ListScript ? listing() : inner(container, command);
+    }
+
+    [Fact]
+    public void A_copy_of_a_build_that_does_not_run_is_a_mismatch_with_its_size_and_without_its_path()
+    {
+        StagingFolderHolds(() => FakeContainerRuntime.Ok($"SQLBRANCH_STAGED|{DeadBuild}-{CopyToken}.bak|1073741824\n"));
+
+        var text = _world.Run("status");
+        var json = Json();
+
+        Assert.Equal(1, text.Exit);
+        Assert.Equal(1, json.Exit);
+        Assert.Equal([DeadBuild], MismatchNames(json.Json));
+        Assert.Equal(["staged_backup"], MismatchKinds(json.Json));
+        var message = json.Json.GetProperty("mismatches")[0].GetProperty("message").GetString()!;
+        Assert.Contains("1 GiB", message, StringComparison.Ordinal);
+        Assert.Contains("The next 'sqlbranch image build' removes it.", message, StringComparison.Ordinal);
+        Assert.Contains(message, text.Out, StringComparison.Ordinal);
+        Assert.DoesNotContain(CopyToken, text.Out + text.Err + json.Out + json.Err, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void The_copy_of_a_running_build_is_no_mismatch()
+    {
+        StagingFolderHolds(() => FakeContainerRuntime.Ok($"SQLBRANCH_STAGED|{DeadBuild}-{CopyToken}.bak|5\n"));
+        _world.Connector.HeldLocks.Add(EngineLocks.Build(DeadBuild));
+        _world.Host.BuildFolders.Add(DeadBuild);
+
+        var json = Json();
+
+        Assert.Equal(0, json.Exit);
+        Assert.Empty(MismatchNames(json.Json));
+        Assert.Contains($"image build {DeadBuild} is running", json.Out, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_staging_folder_that_cannot_be_listed_fails_status()
+    {
+        StagingFolderHolds(() => FakeContainerRuntime.Fail(1, "boom"));
+
+        var json = Json();
+
+        Assert.Equal(1, json.Exit);
+        Assert.Equal("operation_failed", json.Json.GetProperty("error").GetProperty("code").GetString());
+    }
+
+    [Fact]
+    public void An_engine_without_a_staging_folder_has_no_mismatch()
+    {
+        StagingFolderHolds(() => FakeContainerRuntime.Ok());
+
+        Assert.Equal(0, Json().Exit);
     }
 
     [Fact]

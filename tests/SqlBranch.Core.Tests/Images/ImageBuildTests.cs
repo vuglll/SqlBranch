@@ -212,7 +212,7 @@ public sealed partial class ImageBuildTests
         if (sql.Contains("HEADERONLY", StringComparison.Ordinal))
         {
             // Of a cut-off backup the engine gives one row without type, name or version, as measured on 2022 and 2025.
-            return ((string)parameters["bak"]!).Contains("/head-", StringComparison.Ordinal) ? [BlankHeader()] : _headers;
+            return ((string)parameters["bak"]!).Contains("/sqlbranch-head-", StringComparison.Ordinal) ? [BlankHeader()] : _headers;
         }
 
         if (sql.Contains("FILELISTONLY", StringComparison.Ordinal))
@@ -258,7 +258,7 @@ public sealed partial class ImageBuildTests
 
     /// <summary>Folders removed. The head file of the early size read is a file, and is not counted.</summary>
     private IEnumerable<string> RemovedFolders() =>
-        _timeline.Where(l => l.StartsWith("sh: rm -rf", StringComparison.Ordinal) && !l.Contains("/head-", StringComparison.Ordinal));
+        _timeline.Where(l => l.StartsWith("sh: rm -rf", StringComparison.Ordinal) && !l.Contains("/sqlbranch-head-", StringComparison.Ordinal));
 
     [GeneratedRegex(@"printf %s '(?<b64>[^']+)'")]
     private static partial Regex ManifestScript();
@@ -396,7 +396,7 @@ public sealed partial class ImageBuildTests
 
         var order = new[]
         {
-            "SQLBRANCH_EXISTS", "LABELONLY", "FILELISTONLY", "/head-", "SQLBRANCH_DF", "SQLBRANCH_GROUP", "mkdir '/pool/build/", "cp:", "SQLBRANCH_SHA256",
+            "SQLBRANCH_EXISTS", "LABELONLY", "FILELISTONLY", "/sqlbranch-head-", "SQLBRANCH_DF", "SQLBRANCH_GROUP", "mkdir '/pool/build/", "cp:", "SQLBRANCH_SHA256",
             "LABELONLY", "HEADERONLY", "FILELISTONLY", "SQLBRANCH_DF", "RESTORE DATABASE", "rm -f -- ", "SET RECOVERY SIMPLE", "CHECKPOINT", "sys.master_files", "sp_detach_db",
             "rm -f '/pool/build/", "ATTACH_REBUILD_LOG", "MODIFY FILE", "sp_detach_db", "mkdir '/pool/images/", "base64 -d", "rm -rf '/pool/build/",
         };

@@ -34,7 +34,7 @@ A build that stages there creates the folder if it is missing, as root (D3). So 
 
 ### D2. Read the size from the first 1 MiB
 
-This comes first, because the choice of the place needs the size. The client writes the first 1 MiB of the backup to `/tmp/head-<token>.bak` in the engine container, through the existing streaming `docker exec`, readable by SQL Server's user only. `RESTORE LABELONLY` and `RESTORE FILELISTONLY ... WITH FILE = 1` run on it, the `Size` column is summed, and the file is deleted. It is outside the pool, so the read needs no room there and the build folder is still made after the space check: a full pool gives `pool_full`, not a failed `mkdir`. It is never restored, so it needs no more protection than that. The engine gave all files and their sizes from 64 KiB on 2022 and 2025; 1 MiB leaves a margin.
+This comes first, because the choice of the place needs the size. The client writes the first 1 MiB of the backup to `/tmp/sqlbranch-head-<build id>-<token>.bak` in the engine container, through the existing streaming `docker exec`, readable by SQL Server's user only. `RESTORE LABELONLY` and `RESTORE FILELISTONLY ... WITH FILE = 1` run on it, the `Size` column is summed, and the file is deleted right away. If the client is killed before that, the file stays until the next build removes it (D7). It is outside the pool, so the read needs no room there and the build folder is still made after the space check: a full pool gives `pool_full`, not a failed `mkdir`. It is never restored, so it needs no more protection than that. The engine gave all files and their sizes from 64 KiB on 2022 and 2025; 1 MiB leaves a margin.
 
 The full inspection cannot run on the head: of a cut-off backup `RESTORE HEADERONLY` returns a row without type, database name or version. So the head proves neither the backup type nor the SQL Server version.
 
@@ -115,24 +115,27 @@ A gap of moments remains between the end of the restore and the delete, in which
 
 | Who | What it does |
 |---|---|
-| `image build` from a backup, URL or scripts | Before its space check, lists the folder as root. It skips its own id, because a session can take its own lock again. For each other file it tries the lock of that build id. If it gets the lock, the build is dead and the file is deleted. A failure is a warning |
-| `status` | Lists the folder with its own root command, because the existing listing runs as SQL Server's user. If that fails, `status` fails with `operation_failed`, like the existing listing. It only tests the lock. Dead builds become mismatches of kind `staged_backup` |
-| `teardown`, or a new engine container | The folder goes with the container, and so does a 1 MiB head file in `/tmp` that a killed build left |
+| `image build` from a backup, URL or scripts | Before its space check, lists the staging folder as root, and the head files with `find /tmp -maxdepth 1 -type f`, also as root. It skips its own id, because a session can take its own lock again. For each other file it tries the lock of that build id. If it gets the lock, the build is dead and the file is deleted. A failure is a warning |
+| `status` | Lists the staging folder with its own root command, because the existing listing runs as SQL Server's user. If that fails, `status` fails with `operation_failed`, like the existing listing. It only tests the lock. Dead builds become mismatches of kind `staged_backup`. It does not list head files: each holds 1 MiB at most |
+| `teardown`, or a new engine container | The staging folder and the head files go with the container |
 
-A build takes its lock before it creates any file and holds it until it ends. SQL Server frees the lock when the client dies or the engine stops. File names that do not match `<12 hex>-<32 hex>.bak` are ignored.
+A build takes its lock before it creates any file and holds it until it ends. SQL Server frees the lock when the client dies or the engine stops.
+
+SQL Server's user can write to `/tmp`, so a name there proves nothing by itself. Only a regular file whose name matches `sqlbranch-head-<12 hex>-<32 hex>.bak` exactly counts, and the path to delete is built from the checked name. In the staging folder the pattern is `<12 hex>-<32 hex>.bak`. Other names are ignored.
 
 Leftovers in the pool are in the build folder, which `status` lists already. The next build does not remove that folder, as today.
-
-Group 3 also covers:
-- The head file becomes `/tmp/sqlbranch-head-<build id>-<token>.bak`, and the sweep removes it under the same test of the build's lock.
-- A cancel also reports the leftovers it could not remove.
-- A failure that Ctrl+C causes (a `SqlException`, or a `docker cp` killed by the signal) is shown as a cancel when nothing was published.
 
 *Alternative:* clean up in `status` or `engine start`. Rejected: `status` changes nothing today, and `engine start` would need its own rules for a case the next build covers.
 
 ### D8. Root commands
 
 A few more fixed scripts run through `ExecAsRootAsync`: create the staging folder, list it, and delete one file. Ids and tokens are checked against the pattern above before they go into a command. None of them touches `/pool/engine`, so the protection of the password file is not affected.
+
+### D9. Ctrl+C
+
+Ctrl+C can reach the build as a `SqlException` of a cancelled `RESTORE`, or as a failed `docker cp` that got the signal too. A failure is shown as a cancel when the token is cancelled, the build did not succeed and no version was published. When it is not known whether a version was published, the failure keeps its own message.
+
+A cancel whose cleanup cannot remove something names it and points to `status`. It does not say that what the build created was removed. A head file that could not be deleted is tried again in that cleanup.
 
 ## Risks / Trade-offs
 

@@ -76,6 +76,16 @@ A backup build proceeds as follows:
 9. Deletes `/pool/build/<id>/`, whether the build succeeded or failed. A build
    that fails or is cancelled deletes its copy of the backup too.
 
+Ctrl+C cancels a `--from-bak` build. The build removes what it made and exits 1
+`operation_failed`; when something cannot be removed, the message names it.
+
+A build that is killed can leave its copy on the engine's own disk, and a 1 MiB
+head file in its `/tmp`. The next `image build` from a backup or scripts removes
+both, after it has checked that their build is not running; `status` lists the
+copy as `staged_backup` until then. When only the `sqlbranch` process dies, the
+`docker cp` it started keeps running and finishes the copy. `teardown` removes
+everything with the container.
+
 The command reports the clone mode of the pool, `thin` or `copy`. When a build
 fails, SqlBranch removes the temporary database and its build folder. It reports
 and preserves any database files a script placed outside that folder. A client

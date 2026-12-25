@@ -141,3 +141,15 @@ Each `image build` from a backup or from scripts SHALL first remove every staged
 #### Scenario: Removal fails
 - **WHEN** a killed build left a copy and deleting it fails (tested with a fake runtime), and the user runs `sqlbranch image build crm --from-bak crm.bak`
 - **THEN** the command exits with code 0 and warns on standard error naming the killed build's id
+
+### Requirement: A cancelled build says what it left
+When Ctrl+C ends an `image build` from a backup before a version is published, the command SHALL report a cancel, also when a step failed because of the cancel, and MUST exit with code 1. When its cleanup cannot remove something it made, the message MUST name it and MUST NOT say that what the build created was removed.
+
+#### Scenario: Cancelled during the restore
+- **WHEN** the clone mode is `thin` or `copy` and the user presses Ctrl+C while `sqlbranch image build shop --from-bak shop.bak` restores
+- **THEN** the command exits with code 1, the message says that the build was cancelled and what it created was removed, and no staged backup, temporary database or build folder is left
+
+#### Scenario: Cancelled with a failed removal
+- **WHEN** the user presses Ctrl+C during a build and the staged backup cannot be deleted (tested with a fake runtime)
+- **THEN** the command exits with code 1, `error.code` is "operation_failed", and the message says that the build was cancelled and that the staged backup of the build is left
+- **AND** the message does not say that what the build created was removed

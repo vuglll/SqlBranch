@@ -23,6 +23,10 @@ internal static partial class StagingFolder
     /// <summary>What stays free on the engine's disk besides what the build writes there.</summary>
     public const long SpareBytes = 1L << 30;
 
+    /// <summary>Where the head of a backup is written for the early size read (design D2). SQL Server's user can write here.</summary>
+    public const string HeadFolder = "/tmp";
+
+    private const string HeadPrefix = "sqlbranch-head-";
     private const string GroupTag = "SQLBRANCH_GROUP=";
     private const string DiskTag = "SQLBRANCH_DF=";
     private const string FileTag = "SQLBRANCH_STAGED|";
@@ -38,6 +42,9 @@ internal static partial class StagingFolder
     internal const string ListScript =
         $"[ ! -d {Root} ] || find {Root} -maxdepth 1 -type f -printf '{FileTag}%f|%s\\n'";
 
+    internal const string ListHeadsScript =
+        $"find {HeadFolder} -maxdepth 1 -type f -name '{HeadPrefix}*' -printf '{FileTag}%f|%s\\n'";
+
     internal const string DeleteScript = "rm -f -- \"$1\"";
 
     /// <summary>The engine's disk first, then the pool.</summary>
@@ -47,7 +54,10 @@ internal static partial class StagingFolder
     [GeneratedRegex(@"\A(?<id>[0-9a-f]{12})-[0-9a-f]{32}\.bak\z")]
     private static partial Regex FileNamePattern();
 
-    [GeneratedRegex(@"\A(/sqlbranch-staging|/pool/build/[0-9a-f]{12})/[0-9a-f]{12}-[0-9a-f]{32}\.bak\z")]
+    [GeneratedRegex(@"\Asqlbranch-head-(?<id>[0-9a-f]{12})-[0-9a-f]{32}\.bak\z")]
+    private static partial Regex HeadNamePattern();
+
+    [GeneratedRegex(@"\A((/sqlbranch-staging|/pool/build/[0-9a-f]{12})/|/tmp/sqlbranch-head-)[0-9a-f]{12}-[0-9a-f]{32}\.bak\z")]
     private static partial Regex CopyPathPattern();
 
     /// <summary>128 random bits in hex: every login can read a build id in <c>sys.databases</c>, so the name needs more than that.</summary>
@@ -55,6 +65,9 @@ internal static partial class StagingFolder
 
     /// <summary>The path of the copy of build <paramref name="id"/> in <paramref name="folder"/>.</summary>
     public static string CopyPath(string folder, string id, string token) => Checked($"{folder}/{id}-{token}.bak");
+
+    /// <summary>The path of the head file of build <paramref name="id"/>.</summary>
+    public static string HeadPath(string id, string token) => Checked($"{HeadFolder}/{HeadPrefix}{id}-{token}.bak");
 
     private static string Checked(string path) => CopyPathPattern().IsMatch(path)
         ? path
@@ -80,14 +93,22 @@ internal static partial class StagingFolder
     }
 
     /// <summary>The staged copies in the folder. Files with other names are not listed; a missing folder holds none.</summary>
-    public static async Task<IReadOnlyList<StagedCopy>> ListAsync(IContainerRuntime runtime, string engineName, CancellationToken cancellationToken)
+    public static Task<IReadOnlyList<StagedCopy>> ListAsync(IContainerRuntime runtime, string engineName, CancellationToken cancellationToken) =>
+        ListAsync(runtime, engineName, ListScript, FileNamePattern(), "listing the staging folder", cancellationToken);
+
+    /// <summary>The head files in <see cref="HeadFolder"/>, only those with exactly the name a build gives one.</summary>
+    public static Task<IReadOnlyList<StagedCopy>> ListHeadsAsync(IContainerRuntime runtime, string engineName, CancellationToken cancellationToken) =>
+        ListAsync(runtime, engineName, ListHeadsScript, HeadNamePattern(), "listing the backup heads", cancellationToken);
+
+    private static async Task<IReadOnlyList<StagedCopy>> ListAsync(
+        IContainerRuntime runtime, string engineName, string script, Regex names, string what, CancellationToken cancellationToken)
     {
-        var output = await RootAsync(runtime, engineName, ["sh", "-c", ListScript], "listing the staging folder", cancellationToken).ConfigureAwait(false);
+        var output = await RootAsync(runtime, engineName, ["sh", "-c", script], what, cancellationToken).ConfigureAwait(false);
         var copies = new List<StagedCopy>();
         foreach (var line in Lines(output, FileTag))
         {
             var fields = line.Split('|');
-            if (fields.Length == 2 && FileNamePattern().Match(fields[0]) is { Success: true } name &&
+            if (fields.Length == 2 && names.Match(fields[0]) is { Success: true } name &&
                 long.TryParse(fields[1], NumberStyles.None, CultureInfo.InvariantCulture, out var bytes))
             {
                 copies.Add(new StagedCopy(fields[0], name.Groups["id"].Value, bytes));
