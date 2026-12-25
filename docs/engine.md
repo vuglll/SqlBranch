@@ -38,7 +38,9 @@ What a first `init` creates, and prints before it does:
 1. **The pool.** By `poolBackend`:
    - `plain` uses the `pool` directory as it is. It must be empty or already a
      SqlBranch pool, or `init` exits 2 and changes nothing. `init` writes the
-     marker `.sqlbranch-pool` in its root and makes the engine's user the owner.
+     marker `.sqlbranch-pool` in its root and makes the engine's user the owner
+     of what is inside. The top folder and `engine/` belong to root (see
+     [The engine credentials file](#the-engine-credentials-file)).
    - `loop-xfs` creates the sparse file `/var/lib/sqlbranch/pool.xfs` of
      `poolSize` on the container host, formats it as XFS with reflink and
      mounts it at `/var/lib/sqlbranch/mnt`. Helpers that do this are privileged,
@@ -53,8 +55,9 @@ What a first `init` creates, and prints before it does:
    and exits 0. Copy mode copies every file when a branch is created. `loop-xfs`
    never falls back: it exits 3 `pool_unavailable`.
 3. **The engine folder** `engine/` and the credentials file
-   `engine/credentials.json`, readable by the engine's user only. The
-   password is random unless `SQLBRANCH_SA_PASSWORD` gives one. It never
+   `engine/credentials.json`, which belongs to root, so SQL Server cannot
+   overwrite, delete or replace it where the storage enforces file ownership.
+   The password is random unless `SQLBRANCH_SA_PASSWORD` gives one. It never
    appears in output.
 4. **The `branches` folder**, in thin mode, with an 8 KiB copy-on-write extent
    hint. By default XFS unshares 128 KiB around each written 8 KiB page; the
@@ -77,6 +80,12 @@ If any step of a first `init` fails, `init` undoes what that run created, in
 reverse order, and exits 1 `init_failed` (or keeps the cause's exit code 2 or
 3). The engine image, edition, port, pool and password are fixed at the first
 `init`; a different value later exits 2 and names the current one.
+
+On an existing engine, `init` also repairs the owner and mode of the pool's
+top folder, `engine/` and the credentials file, which an older release may have
+left with the engine's user. It does not change the file's content. If one of
+them is a symbolic link, `init` fails, names the path and leaves the link's
+target as it was.
 
 The output ends with the edition and the sentence that the engine is for
 development and test use only. The JSON has `repeated`, `engine`, `pool`
@@ -195,7 +204,8 @@ operand or another option, the command exits 2 `usage_error` before it runs any 
 `engine_stopped`).
 
 What it does, in order: takes a pool-wide upgrade lock (a second upgrade exits 1 `catalog_busy`), writes the new credentials
-file with the upgrade marked `running`, locks every existing image and branch, writes each image's `catalog.json` and
+file with the upgrade marked `running` (after it repaired the owner and mode of the pool's top and engine folders and of
+that file), locks every existing image and branch, writes each image's `catalog.json` and
 version-ID record with the first ID `<name>@<start time>` (UTC, to the millisecond), and marks the upgrade `done`. It writes
 only the credentials file, the catalogs, the per-name ID records under `images/.ids/` and branch records. It writes the branch records
 in the last step of the upgrade. It never changes image or branch data files, manifests, databases, logins or the engine container. A rerun after a kill or
@@ -205,7 +215,7 @@ and exits 0.
 #### What the upgrade changes and never touches
 
 The upgrade gives each existing image its first version ID and records each branch's base as pinned, unknown or
-removed. It writes only `engine/credentials.json`, each image's `catalog.json`, the per-name ID records under
+removed. Besides the owner and mode of the pool's top and engine folders, it writes only `engine/credentials.json`, each image's `catalog.json`, the per-name ID records under
 `images/.ids/`, and each `branch.json`, every one through a temporary file in the same directory that is renamed into
 place. It never changes, moves or deletes image data files or manifests, branch data files, attached databases, or logins
 and credentials in SQL Server, and it never stops, restarts or reconfigures the engine container. The SQL sessions it
@@ -272,10 +282,36 @@ label is the user's own: it is not a pool, and `init`, `doctor` and
 ## The engine credentials file
 
 `/pool/engine/credentials.json` holds the engine's `sa` password. It is owned
-by root (0:0) with mode 600, so SQL Server's user cannot read or write it. The
-tool reads it as root, in a short-lived work container or by `docker exec`, and
+by root (0:0) with mode 600, so SQL Server's user cannot read or write it,
+except on storage that does not enforce file ownership (see below). The tool
+reads it as root, in a short-lived work container or by `docker exec`, and
 writes it in a work container, with the password on standard input only, never
-in an argument, an environment variable or a log. There are two formats:
+in an argument, an environment variable or a log.
+
+The pool's top folder and `engine/` (which is also SQL Server's home,
+`/var/opt/mssql`) belong to root and the engine's group with mode 1775. SQL
+Server can still create its own files there, but the sticky bit stops it from
+deleting or renaming the password file or the engine folder. A script that
+`image build` runs can still overwrite other files that SQL Server may write.
+
+`init` sets this up, repairs it on an existing pool, and `pool upgrade` repairs
+it before its first write. After `init`, a check runs as SQL Server's user. If
+that user can still write to the file, `init` prints this warning on standard
+error and goes on; the exit code and the JSON output do not change:
+
+```text
+warning: SQL Server can still write to the engine password file in <pool>, so a build script could destroy it and make the pool unusable. This usually means that the pool is a folder shared from macOS or Windows. Run only scripts you trust, or use a managed pool (poolBackend: loop-xfs).
+```
+
+To protect the file, keep the pool on a Linux file system: use a managed pool
+(`poolBackend: loop-xfs`, chosen at the first `init`), or on Linux a `plain`
+folder on a local disk. A folder shared into Docker Desktop from macOS or
+Windows accepts the changes of owner and does not enforce them.
+
+On Linux, a `plain` pool folder belongs to root afterwards. To put a backup
+into `<pool>/import/` by hand, you may need to create that folder with `sudo`.
+
+There are two formats of the file:
 
 ```json
 {"user":"sa","password":"..."}

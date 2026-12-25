@@ -100,3 +100,38 @@ Task 3.4 covers the first.
 the file's hash changed, and every later command failed with "The engine credentials file
 in ... is not valid" (exit 1), on both pools. So the weakness is confirmed with the
 released tool, not only at file level.
+
+## Folder shared from macOS (observed 2026-12-25, input for task 5.2)
+
+Seen while running the integration tests of task group 2: Docker Desktop on Apple
+Silicon, engine image `2022-latest`, a `plain` pool in a folder under the macOS
+temporary directory, shared into the Docker VM.
+
+| Action as SQL Server's user (10001) | Result |
+|---|---|
+| Read `engine/credentials.json`, which `stat` showed as `600`, user 0 | allowed |
+| `rm -f` of a file of user 0, mode 600, in `engine/` set to `root:10001` mode 1775 | allowed, the file was gone |
+
+`chown` and `chmod` succeed there and `stat` reports the new owner, but access is
+not enforced. So the layout of design D1 does not protect the file on such a pool,
+and the check of D4 has to say so. Not measured: the append test of D4 itself
+(task 3.4 covers it) and any Windows shared folder. On the same host, a Docker
+volume (ext4) and the managed XFS pool did enforce ownership.
+
+## Empty folder of a Docker volume at the engine's mount point (measured 2026-12-25)
+
+Docker Desktop on Apple Silicon, engine image `2022-latest`, whose
+`/var/opt/mssql` is empty, mode `770`, user 0, group 10001. A volume held
+`engine/` set to `1775 root:10001`, then a container mounted it with
+`volume-subpath=engine` at `/var/opt/mssql`.
+
+| Folder in the volume | Mount option | Mode afterwards |
+|---|---|---|
+| empty | none | `770`, the image folder's mode: the sticky bit is gone |
+| empty | `volume-nocopy` | `1775`, unchanged |
+| holds one file | none | `1775`, unchanged |
+
+So the engine mount of a volume pool uses `volume-nocopy`. Without it a first
+`init` of such a pool ends with a folder that lets SQL Server's user delete the
+password file. A bind mount (managed pool, plain folder on Linux) copies nothing.
+

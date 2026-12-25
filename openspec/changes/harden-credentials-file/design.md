@@ -57,7 +57,7 @@ Mode comes before owner in step 2 so that SQL Server never loses write access, n
 | It runs twice, or two run at once | Same end state |
 | An upgrade renames a new password file into place meanwhile | Both the old and the new file are complete, and the new one already belongs to root |
 | The storage refuses the change | The script reports "refused" and exits 0. D4 turns that into a warning |
-| A link is in the way | `init` or the build fails and names the path |
+| A link is in the way | `init` or the build fails and names the path. `pool upgrade` fails too, with exit 1 and `operation_failed`, before its first write |
 
 *What this gives up:* a `BACKUP` that already has the file open when the repair runs can finish writing to it. New attempts fail.
 

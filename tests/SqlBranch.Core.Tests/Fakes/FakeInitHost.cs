@@ -53,9 +53,25 @@ internal sealed class FakeInitHost
     /// <summary>What the clone probe reports inside the engine.</summary>
     public string EngineProbe { get; set; } = "thin";
 
+    /// <summary>What the check of the credentials file finds: false for storage that ignores owners.</summary>
+    public bool CredentialsProtected { get; set; } = true;
+
+    /// <summary>A path the repair script reports as a link, or null.</summary>
+    public string? LinkedPath { get; set; }
+
     private ContainerResult Exec(IReadOnlyList<string> command)
     {
         var script = command.Count >= 3 ? command[2] : string.Empty;
+        if (script.Contains("SQLBRANCH_HARDEN_LINK=", StringComparison.Ordinal))
+        {
+            return HardenReply();
+        }
+
+        if (script.Contains("SQLBRANCH_PROTECTED=", StringComparison.Ordinal))
+        {
+            return FakeContainerRuntime.Ok(CredentialsProtected ? "SQLBRANCH_PROTECTED=yes" : string.Empty);
+        }
+
         if (script == SqlBranch.Core.Engine.StatusReporter.ListingScript)
         {
             var lines = new List<string>();
@@ -201,7 +217,8 @@ internal sealed class FakeInitHost
 
             var existed = EngineDirExists;
             EngineDirExists = true;
-            return FakeContainerRuntime.Ok("SQLBRANCH_ENGINEDIR=" + (existed ? "existing" : "new"));
+            var harden = HardenReply();
+            return harden with { StdOut = "SQLBRANCH_ENGINEDIR=" + (existed ? "existing" : "new") + "\n" + harden.StdOut };
         }
 
         if (script.Contains("SQLBRANCH_CREDENTIALS=", StringComparison.Ordinal))
@@ -255,6 +272,10 @@ internal sealed class FakeInitHost
 
         return FakeContainerRuntime.Ok();
     }
+
+    private ContainerResult HardenReply() => LinkedPath is null
+        ? FakeContainerRuntime.Ok()
+        : new ContainerResult(3, "SQLBRANCH_HARDEN_LINK=" + LinkedPath + "\n", string.Empty);
 
     /// <summary>What the read script prints: the file as base64, or <c>none</c>.</summary>
     public ContainerResult CredentialsReply() =>

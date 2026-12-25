@@ -59,7 +59,7 @@ public sealed class DockerRuntimeTests
         Assert.Equal(["--platform", "linux/amd64"], args.Skip(args.ToList().IndexOf("--platform")).Take(2));
         Assert.Equal(["--entrypoint", string.Empty], args.Skip(args.ToList().IndexOf("--entrypoint")).Take(2));
         Assert.Contains("/var/lib/sqlbranch/mnt/engine:/var/opt/mssql", args);
-        Assert.Contains("type=volume,src=sqlbranch-pool,dst=/var/opt/mssql,volume-subpath=engine", args);
+        Assert.Contains("type=volume,src=sqlbranch-pool,dst=/var/opt/mssql,volume-subpath=engine,volume-nocopy", args);
     }
 
     [Fact]

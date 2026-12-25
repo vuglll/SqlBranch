@@ -169,6 +169,28 @@ public sealed class InitCommandTests
     }
 
     [Fact]
+    public void A_plain_pool_that_ignores_ownership_warns_on_every_init_and_exits_0()
+    {
+        _environment["SQLBRANCH_POOL_BACKEND"] = "plain";
+        _environment["SQLBRANCH_POOL"] = FakeInitHost.PoolDir;
+        _host.CredentialsProtected = false;
+
+        var first = Run("init", "--format", "json");
+        var second = Run("init", "--format", "json");
+
+        foreach (var run in new[] { first, second })
+        {
+            Assert.Equal(0, run.Exit);
+            Assert.Contains("warning: SQL Server can still write to the engine password file in ", run.Err, StringComparison.Ordinal);
+            Assert.Contains("poolBackend: loop-xfs", run.Err, StringComparison.Ordinal);
+            Assert.DoesNotContain("warning: warning:", run.Err, StringComparison.Ordinal);
+            var json = JsonDocument.Parse(run.Out).RootElement;
+            Assert.True(json.GetProperty("ok").GetBoolean());
+            Assert.DoesNotContain("password file", run.Out, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
     public void Init_prints_no_host_warning_on_x86_64_with_thin_mode()
     {
         _environment["SQLBRANCH_POOL_BACKEND"] = "plain";

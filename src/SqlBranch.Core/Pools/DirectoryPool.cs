@@ -1,6 +1,7 @@
 using System.Globalization;
 using SqlBranch.Core.Configuration;
 using SqlBranch.Core.Containers;
+using SqlBranch.Core.Engine;
 using SqlBranch.Core.Output;
 
 namespace SqlBranch.Core.Pools;
@@ -84,9 +85,11 @@ public static class DirectoryPool
     }
 
     /// <summary>
-    /// Writes the marker if it is missing and makes the engine's user the owner,
-    /// after checking that the directory is empty or already a pool. Returns
-    /// true when this call wrote the marker.
+    /// Writes the marker if it is missing and makes the engine's user the owner of
+    /// what is in the pool, after checking that the directory is empty or already a
+    /// pool. It leaves the owner of the pool's top folder, of the engine folder and
+    /// of the engine credentials files, which keep the password file away from SQL
+    /// Server. Returns true when this call wrote the marker.
     /// </summary>
     public static async Task<bool> InitializeAsync(
         IContainerRuntime runtime,
@@ -99,7 +102,7 @@ public static class DirectoryPool
 
         var script =
             $"set -e; [ -f {PoolMarker.Path} ] || {{ printf '%s' '{PoolMarker.Json(now)}' > {PoolMarker.Path}; echo SQLBRANCH_MARKER=new; }}; " +
-            $"chown -R {EngineOwner} /pool";
+            $"find /pool -mindepth 1 ! -path {EngineCredentials.Directory} ! -path '{EngineCredentials.Path}*' -exec chown -h {EngineOwner} {{}} +";
         var result = await PoolWork.RunAsync(runtime, image, pool, script, readOnly: false, cancellationToken).ConfigureAwait(false);
         if (!result.Succeeded)
         {

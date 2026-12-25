@@ -360,6 +360,142 @@ public sealed class EngineInitializerTests
         Assert.Equal(before, _host.Scripts.Count(s => s.Contains("cowextsize", StringComparison.Ordinal)));
     }
 
+    // The password file's protection
+
+    /// <summary>The order of the steps that matter for the password file, over work containers and execs.</summary>
+    private List<string> Record()
+    {
+        var events = new List<string>();
+        var run = _runtime.RunHandler;
+        _runtime.RunHandler = spec =>
+        {
+            var script = FakeContainerRuntime.ScriptOf(spec);
+            if (spec.Detach)
+            {
+                events.Add("engine");
+            }
+            else if (script.Contains(CredentialsProtection.HardenScript(), StringComparison.Ordinal))
+            {
+                events.Add("repair (work container)");
+            }
+            else if (spec.Stdin is not null)
+            {
+                events.Add("password file");
+            }
+
+            return run(spec);
+        };
+        var exec = _runtime.ExecHandler;
+        _runtime.ExecHandler = (container, command) =>
+        {
+            if (command[^1] == CredentialsProtection.HardenScript())
+            {
+                events.Add("repair (exec)");
+            }
+            else if (command[^1] == CredentialsProtection.CheckScript())
+            {
+                events.Add("check");
+            }
+
+            return exec(container, command);
+        };
+        return events;
+    }
+
+    [Fact]
+    public async Task A_first_init_repairs_before_the_engine_starts_and_checks_after_the_password_file_is_written()
+    {
+        var events = Record();
+
+        var outcome = await InitAsync(PlainPool);
+
+        Assert.Equal(["repair (work container)", "engine", "password file", "check"], events);
+        Assert.Empty(_runtime.RootExecs);
+        Assert.Empty(outcome.Notes!);
+    }
+
+    [Fact]
+    public async Task A_repeated_init_repairs_by_one_root_exec_and_then_checks_as_the_engines_user()
+    {
+        await InitAsync(PlainPool);
+        var events = Record();
+
+        var outcome = await InitAsync(PlainPool);
+
+        Assert.Equal(["repair (exec)", "check"], events);
+        Assert.Equal(CredentialsProtection.HardenScript(), Assert.Single(_runtime.RootExecs).Command[2]);
+        Assert.Empty(outcome.Notes ?? []);
+    }
+
+    [Fact]
+    public async Task A_managed_pool_whose_file_stays_writable_keeps_thin_mode_and_only_warns()
+    {
+        _runtime.Info = new RuntimeInfo("Docker Desktop", "aarch64", "docker-desktop");
+        _host.CredentialsProtected = false;
+
+        var outcome = await InitAsync(new Settings { PoolBackend = PoolBackend.Auto, PoolSize = new ByteSize(60_000_000_000) });
+
+        Assert.Equal("loop-xfs", outcome.Backend);
+        Assert.Equal(CloneMode.Thin, outcome.Mode);
+        var note = Assert.Single(outcome.Notes!);
+        Assert.StartsWith("SQL Server can still write to the engine password file in ", note, StringComparison.Ordinal);
+        Assert.DoesNotContain(outcome.Notes!, n => n.Contains("Falling back", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(false, "init_failed")]
+    [InlineData(true, "operation_failed")]
+    public async Task A_symbolic_link_instead_of_the_password_file_fails_and_names_the_path(bool engineExists, string code)
+    {
+        if (engineExists)
+        {
+            await InitAsync(PlainPool);
+        }
+        else
+        {
+            _host.MarkerExists = true;
+            _host.EngineDirExists = true;
+            _host.CredentialsJson = "{\"user\":\"sa\",\"password\":\"Stored#Pass1\"}";
+            _connector.SaPassword = "Stored#Pass1";
+        }
+
+        var before = _host.CredentialsJson;
+        _host.LinkedPath = EngineCredentials.Path;
+
+        var ex = await Assert.ThrowsAsync<SqlBranchException>(() => InitAsync(PlainPool));
+
+        Assert.Equal(code, ex.Code.ToString());
+        Assert.Contains(EngineCredentials.Path, ex.Message, StringComparison.Ordinal);
+        Assert.Equal(before, _host.CredentialsJson);
+        if (!engineExists)
+        {
+            Assert.Empty(_runtime.Containers);
+        }
+    }
+
+    [Theory]
+    [InlineData(false, "init_failed")]
+    [InlineData(true, "operation_failed")]
+    public async Task A_damaged_password_file_fails_and_is_left_as_it_is(bool engineExists, string code)
+    {
+        if (engineExists)
+        {
+            await InitAsync(PlainPool);
+        }
+        else
+        {
+            _host.MarkerExists = true;
+            _host.EngineDirExists = true;
+        }
+
+        _host.CredentialsJson = "not json";
+
+        var ex = await Assert.ThrowsAsync<SqlBranchException>(() => InitAsync(PlainPool));
+
+        Assert.Equal(code, ex.Code.ToString());
+        Assert.Equal("not json", _host.CredentialsJson);
+    }
+
     // Undo
 
     public static TheoryData<string> FailingSteps => new() { "enginedir", "engine", "credentials", "alter", "version" };
