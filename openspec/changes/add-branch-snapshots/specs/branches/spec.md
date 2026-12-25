@@ -174,7 +174,7 @@ Before pausing any writes, `branch snapshot` MUST exit 1 with `error.code` "unsu
 - **THEN** the command exits with code 1, `error.code` is "unsupported_feature", the message names `/var/opt/mssql/data/more.ndf`, and `/pool/build` has no new folder
 
 ### Requirement: Server triggers on ALTER DATABASE are refused
-Before pausing any writes, `branch snapshot` MUST exit 1 with `error.code` "unsupported_feature" and name it when the engine has an enabled server-level DDL trigger for `ALTER_DATABASE`, or a server event notification for it whose queue is in the branch, each also through an event group. Both can block the pause. Notifications with their queue elsewhere, or for other events, MUST NOT be refused.
+Before pausing any writes, `branch snapshot` MUST exit 1 with `error.code` "unsupported_feature" and name it when the engine has an enabled server-level DDL trigger for `ALTER_DATABASE`, or a server event notification for it that sends to a queue in the branch (its broker enabled), each also through an event group. Both can block the pause. Notifications with their queue elsewhere, or for other events, MUST NOT be refused.
 
 #### Scenario: Audit trigger on the server
 - **WHEN** a user created server trigger `audit_ddl` for `DDL_SERVER_LEVEL_EVENTS` and runs `sqlbranch branch snapshot dev1 --as base1`

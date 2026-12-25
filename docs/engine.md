@@ -300,7 +300,8 @@ DATABASE` has returned, so it is not an absolute maximum of the pause. At the
 limit the copy is discarded and writes go on. When the pausing session has not
 ended 10 seconds after the client released it, or 10 seconds after the limit,
 the client ends it with `KILL`, after checking that the session is still its
-own.
+own. It does the same at once when only the connection of the pausing session
+breaks, because the session and its pause can live on.
 
 **Lines in the engine's error log.** Ending the pause is an error of severity
 20, so each snapshot leaves two lines:
@@ -315,8 +316,8 @@ the copy was discarded.
 
 **What a snapshot is refused for.** A server trigger on `ALTER DATABASE` runs
 inside the statement that pauses the database. A server event notification for
-`ALTER_DATABASE` whose queue is in the branch holds that statement back too,
-because delivering the message has to write there. SqlBranch refuses a snapshot
+`ALTER_DATABASE` whose queue is in the branch, with Service Broker enabled there,
+holds that statement back too, because delivering the message has to write there. SqlBranch refuses a snapshot
 while either exists, also through an event group such as
 `DDL_SERVER_LEVEL_EVENTS`. A notification with its queue in another database,
 or for another event, is allowed.
