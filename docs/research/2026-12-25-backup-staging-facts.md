@@ -1,0 +1,125 @@
+# Where a build can stage a backup: facts, 2026-12-25
+
+Facts behind the change `stage-backups-outside-pool`. All sources were read and
+all runs were made on 2026-12-25.
+
+**Test setup.** Docker Desktop on an Apple Silicon Mac: Engine 29.10.2, containerd
+image store (`overlayfs`), 8 GB, amd64 images. Throwaway containers labeled
+`io.sqlbranch.managed=true`, one at a time, removed afterwards:
+
+- SQL Server 2022 CU28 (16.0.4325.4), `2022-latest`
+- SQL Server 2025 CU11 (17.0.5065.9), `2025-latest`
+
+The containers had no pool mount. Not run: native Linux, Colima, a `loop-xfs`
+pool, other SQL Server versions, encrypted or TDE backups.
+
+## The path in the draft is still in the pool
+
+`EngineInitializer.EngineSpec` mounts the pool's `engine` folder at
+`/var/opt/mssql`. So `/var/opt/mssql/staging` is `/pool/engine/staging`.
+The engine has only two mounts, `/pool` and `/var/opt/mssql`. Any other path is
+in the container's writable layer.
+
+A new mount would need a new container: the options of
+[`docker container update`](https://docs.docker.com/reference/cli/docker/container/update/)
+do not include mounts. A folder in the writable layer needs no mount, so it works in
+engines that already exist.
+
+## Where the writable layer is
+
+| Host | Place | Source |
+|---|---|---|
+| Linux, `overlay2` (upgraded installs) | `/var/lib/docker` | [daemon docs](https://docs.docker.com/engine/daemon/) |
+| Linux, containerd store (default for fresh installs from 29.0) | `/var/lib/containerd`; `data-root` does not move it | [daemon docs](https://docs.docker.com/engine/daemon/), [containerd store](https://docs.docker.com/engine/storage/containerd/) |
+| Docker Desktop | The Linux disk image, with a "Disk usage limit" setting | [settings](https://docs.docker.com/desktop/settings-and-maintenance/settings/) |
+
+Either Linux folder may be on a small root partition, so the room must be measured.
+`df /` inside the container does that:
+
+| Run | Result |
+|---|---|
+| `df -B1` on `/` in the engine | 485473984512 total, 448136351744 available: the whole VM disk |
+| `df -B1 --output=size,avail / /pool`, pool a Docker volume | Same total and same available bytes for both, also after writing 500 MB to `/`. They share one disk |
+
+Docker says that data in the layer
+[does not persist when the container is destroyed](https://docs.docker.com/engine/storage/).
+It does survive `docker stop` and `docker start` (measured). So a leftover needs
+someone to remove it.
+
+A `loop-xfs` pool file is made with `truncate` (`ManagedPool.cs`), so it is sparse
+and takes space from the host's disk only as it fills.
+
+## The file list can be read from the start of the backup
+
+`RESTORE FILELISTONLY` on a file that holds only the first bytes of a backup:
+
+| Backup | Engine | First 64 KiB | 1 MiB |
+|---|---|---|---|
+| Plain, 331 MB | 2022 | All 3 files, right sizes | Same |
+| Compressed, 321 MB | 2022 | Same | Same |
+| Two compressed sets, 641 MB, set 1 | 2022 | Same | Same |
+| Compressed, 24 MB | 2025 | Same | Same |
+
+On 2022, 256 KiB, 4 MiB and 64 MiB gave the same answer, and `LABELONLY` and
+`HEADERONLY` worked too. `HEADERONLY` lists only the sets it can see. Set 2 is not
+in a 64 MiB prefix: error 4038, "Cannot find file ID 2 on device".
+
+Microsoft documents `Size` as the
+[current size in bytes](https://learn.microsoft.com/en-us/sql/t-sql/statements/restore-statements-filelistonly-transact-sql?view=sql-server-ver17)
+of each file. It does not document reading a cut-off backup. So the result may stop a
+build early, but a failed read must never fail a build.
+
+## Reading the backup without a copy
+
+| Way | Result |
+|---|---|
+| Named pipe with `FROM DISK` | Fails on 2022 and 2025: error 3201, "Operating system error 2" |
+| Bind mount of the user's folder | Needs a new engine container |
+| `<pool>/import/` | Works today, in place |
+| `FROM URL` | Only [Azure Blob Storage or S3-compatible storage](https://learn.microsoft.com/en-us/sql/t-sql/statements/restore-statements-transact-sql?view=sql-server-ver17#restore-from-url) |
+
+## What a build script can do to a staged backup
+
+Layout: folder `/sqlbranch-staging` root:mssql 0710, file root:mssql 0640. The login
+`bld` owned one database and nothing else, like a build's login. Same results on 2022
+and 2025:
+
+| Action | Result |
+|---|---|
+| `sa`: `FILELISTONLY`, `RESTORE DATABASE` from the file | Works |
+| `bld`: `BACKUP` over the file, or to a new file in the folder | Denied, error 3201, "Operating system error 5" |
+| `bld`: `xp_dirtree` on the folder and on `/` | 0 rows |
+| `bld`: `xp_fileexist` on the file | 0 |
+| `bld`: `RESTORE FILELISTONLY` | Denied, error 262 |
+| `bld`: `OPENROWSET(BULK ...)` | Denied, error 4834 |
+| `bld`: `RESTORE` its own database `WITH REPLACE` from the file | **Works** |
+| `mssql` user in a shell: list the folder, delete the file, rename the folder | Denied |
+| SHA-256 of the file afterwards | Unchanged |
+
+The `RESTORE` result agrees with the
+[documentation](https://learn.microsoft.com/en-us/sql/t-sql/statements/restore-statements-transact-sql?view=sql-server-ver17#permissions):
+the owner of an existing database may restore it. File rights cannot stop this,
+because SQL Server must read the file for the build that owns it. **So a script can
+read another build's backup if it knows the path.** What it can find out:
+
+- `sys.databases` shows every login the name `sqlbranch_build_<id>`. The build id is not a secret.
+- `msdb.dbo.backupmediafamily` is readable by `bld` and holds the full path of a
+  restored backup. The row was absent in every poll during a 3 second restore and
+  present right after it.
+
+So the file name needs a random part, and the file must go right after the restore.
+
+A copy that has to stay in the pool lies in a folder that SQL Server's user owns. Same
+test there, with the file root:mssql 0640 in a folder mssql:mssql 0755, on 2022 and 2025:
+
+| Action by `bld` | Result |
+|---|---|
+| `BACKUP ... WITH FORMAT, INIT` over the file | Denied, error 3201, "Operating system error 5" |
+| `RESTORE` its own database `WITH REPLACE, MOVE` a data file onto the file | Denied, errors 3634 and 3156 |
+| SHA-256 of the file afterwards | Unchanged |
+
+## A killed copy
+
+`docker cp` of a 3 GB file, client killed after 1.2 seconds: a partial file of
+305 MB stayed, owner root:root, mode 0644, and did not grow in the next 4 seconds.
+It was still there after a stop and start of the container.
