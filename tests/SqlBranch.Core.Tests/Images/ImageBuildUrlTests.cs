@@ -35,9 +35,9 @@ public sealed partial class ImageBuildUrlTests
     private readonly Dictionary<string, string> _manifests = [];
     private Format2Pool.ImageFiles? _versionFiles;
     private int _fileQueries;
-    private int _freeChecks;
     private Func<string, Exception?>? _failSql;
     private int _backupMajor = 16;
+    private long _poolFree = 100L << 30;
 
     public ImageBuildUrlTests()
     {
@@ -112,9 +112,18 @@ public sealed partial class ImageBuildUrlTests
         }
 
         var host = _world.Host;
+        if (script == StagingFolder.CreateScript)
+        {
+            return FakeContainerRuntime.Ok("SQLBRANCH_GROUP=10001");
+        }
+
+        if (script == StagingFolder.DiskScript)
+        {
+            return FakeContainerRuntime.Ok($"SQLBRANCH_DF={2000L << 30} {1000L << 30}\nSQLBRANCH_DF={500L << 30} {_poolFree}");
+        }
+
         if (script.Contains("SQLBRANCH_FREE=", StringComparison.Ordinal))
         {
-            _freeChecks++;
             return FakeContainerRuntime.Ok("SQLBRANCH_FREE=" + (100L << 30));
         }
 
@@ -216,6 +225,25 @@ public sealed partial class ImageBuildUrlTests
 
     private (int Exit, JsonElement Json, string Out, string Err) BuildCli(string url, params string[] extra) =>
         Cli(["image", "build", "shop", "--from-bak", url, .. extra, "--format", "json"]);
+
+    [Theory]
+    [InlineData("loop-xfs", true)]
+    [InlineData("plain", false)]
+    public void A_url_build_that_does_not_fit_names_a_pool_size_on_a_managed_pool_only(string backend, bool named)
+    {
+        if (backend == "loop-xfs")
+        {
+            _world.WithEngine(backend: "loop-xfs", pool: "/var/lib/sqlbranch/pool");
+        }
+
+        _poolFree = 0;
+
+        var run = BuildCli(BlobUrl);
+
+        Assert.Equal("pool_full", Code(run.Json));
+        Assert.Equal(named, Message(run.Json).Contains("A pool with poolSize 600GB would fit them.", StringComparison.Ordinal));
+        Assert.DoesNotContain("not checked yet", Message(run.Json), StringComparison.Ordinal);
+    }
 
     private static string Code(JsonElement json) => json.GetProperty("error").GetProperty("code").GetString()!;
 
@@ -706,6 +734,17 @@ public sealed partial class ImageBuildUrlTests
         Assert.Equal(0, Cli("status", "--format", "json").Exit);
     }
 
+    [Fact]
+    public void A_url_build_copies_nothing_and_takes_no_staging_lock()
+    {
+        var run = BuildCli("https://acme.blob.core.windows.net/backups/shop.bak");
+
+        Assert.True(run.Exit == 0, run.Out + run.Err);
+        Assert.DoesNotContain(EngineLocks.Staging, _world.Connector.TakenLocks);
+        Assert.Empty(_world.Runtime.Copies);
+        Assert.Empty(_world.Runtime.StreamExecs);
+    }
+
     // ---- 3.3: the sweep ----
 
     private (FakeCredential Dead, FakeCredential App) DeadBuildWithCredential()
@@ -880,7 +919,7 @@ public sealed partial class ImageBuildUrlTests
             Assert.DoesNotContain(S3Url, read.Sql, StringComparison.Ordinal);
         }
 
-        Assert.Equal(1, _freeChecks); // only the restored files; no staged copy to make room for
+        Assert.Single(_timeline, l => l == "sh: " + StagingFolder.DiskScript); // only the restored files; no copy to make room for
         Assert.DoesNotContain(_timeline, l => l.Contains("sha256sum", StringComparison.Ordinal));
         Assert.Empty(_world.Runtime.Copies);
         Assert.DoesNotContain(_world.Runtime.Calls, c => c.StartsWith("cp ", StringComparison.Ordinal));

@@ -102,7 +102,7 @@ SqlBranch runs SQL Server in a **Docker** container that it creates and manages.
 
 - **Docker**: Docker Engine on Linux, or Docker Desktop or Colima on macOS. The Docker daemon must be running, and your user must be able to run `docker` commands.
 - **.NET 10 SDK** to install the tool and use `SqlBranch.Testing`.
-- **Disk space** for the image, roughly the size of your restored database, plus room for the backup while the image builds. Thin branches add almost nothing on top of that.
+- **Disk space** in the pool for the image, about the size of the database's data and log files, often several times the size of a compressed backup. Docker's own disk needs room for the backup too while the image builds. Thin branches add almost nothing on top of that.
 
 Run `sqlbranch doctor` to check your setup.
 

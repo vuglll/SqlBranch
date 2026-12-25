@@ -49,14 +49,22 @@ Two builds of one name at the same moment give one success and one exit 1.
 A backup build proceeds as follows:
 
 1. Checks the file on the client. A missing or unreadable file exits 2.
-2. Checks that free pool space is at least the backup's size, then copies the
-   backup into `/pool/build/<id>/` inside the engine container. A backup you
-   keep under the pool's import folder (`<pool>/import/`) is used where it is
-   and is never deleted. Not enough space exits 1 `pool_full` before copying.
+2. Reads the first 1 MiB of the backup in the engine to learn the restored
+   files' total size, chooses where the copy goes, checks that free pool space
+   is enough, and copies. Not enough space exits 1 `pool_full` before copying.
+   The copy goes to `/sqlbranch-staging` on the engine container's own disk
+   when that disk has room for the backup plus 1 GiB, and also for the restored
+   files when the pool is a `loop-xfs` pool or shares that disk; in that case
+   the size must be known. Otherwise it goes into `/pool/build/<id>/`. The pool
+   then needs room for the restored files, plus the backup when the copy goes
+   there. One build copies at a time; a second one waits and says so. A backup
+   you keep under the pool's import folder (`<pool>/import/`) is used where it
+   is and is never deleted.
 3. Reads the backup's header and file list in the engine and checks the limits
    below. A file the engine cannot read as a backup exits 1 `not_a_backup`.
 4. Checks that free pool space is at least the restored files' total size.
-5. Restores the backup as a temporary database named `sqlbranch_build_<id>`.
+5. Restores the backup as a temporary database named `sqlbranch_build_<id>`,
+   then deletes the copy, before anything else runs.
 6. Records the recovery model and switches the database to SIMPLE, unless you
    gave `--keep-recovery-model`.
 7. Runs a checkpoint, detaches, and rebuilds the log: the old log is deleted
@@ -65,8 +73,18 @@ A backup build proceeds as follows:
    about 68 MiB per branch for a 256 MB log).
 8. Moves the files to `/pool/images/<name>/data/`, makes them read-only and
    writes `manifest.json` last. An image exists once its manifest does.
-9. Deletes `/pool/build/<id>/` and the staged backup, whether the build
-   succeeded or failed.
+9. Deletes `/pool/build/<id>/`, whether the build succeeded or failed. A build
+   that fails or is cancelled deletes its copy of the backup too.
+
+Ctrl+C cancels a `--from-bak` build. The build removes what it made and exits 1
+`operation_failed`; when something cannot be removed, the message names it.
+
+A build that is killed can leave its copy on the engine's own disk, and a 1 MiB
+head file in its `/tmp`. The next `image build` from a backup or scripts removes
+both, after it has checked that their build is not running; `status` lists the
+copy as `staged_backup` until then. When only the `sqlbranch` process dies, the
+`docker cp` it started keeps running and finishes the copy. `teardown` removes
+everything with the container.
 
 The command reports the clone mode of the pool, `thin` or `copy`. When a build
 fails, SqlBranch removes the temporary database and its build folder. It reports
@@ -165,12 +183,31 @@ docker exec --user 0 sqlbranch-engine rm /pool/engine/credentials.json.new
   versions. Set `engineImage` (or `SQLBRANCH_ENGINE_IMAGE`) to a newer image,
   run `sqlbranch teardown --force` and then `sqlbranch init`, because the
   engine image is fixed when the engine is created.
-- **Space.** The pool needs room for the staged backup and then for the
-  restored files; `pool_full` names the bytes needed and available. A URL
-  build stages nothing, so it needs room for the restored files only.
+- **Space.** The pool needs room for the restored files, which is the size of
+  the data and log files, often several times the size of a compressed backup.
+  Docker's own disk needs room for the backup too; when it has none, the copy
+  goes into the pool and the pool needs room for both. `pool_full` names the
+  bytes needed and available. A URL build copies nothing, so it needs room for
+  the restored files only.
+  When the restored files do not fit a `loop-xfs` pool, the message also names a
+  `poolSize` that fits what the pool holds now plus the space needed, with 10
+  percent added and rounded up to the next 10 GB:
+
+  ```text
+  The pool is too full for the restored database files: it needs 80 GiB and 54 GiB is available. A pool with poolSize 100GB would fit them. The size is fixed when the pool is created: set poolSize, then run 'sqlbranch teardown --force' and 'sqlbranch init'. This removes every image and branch. The container host needs 100GB of free space for the new pool, so check that first.
+  ```
+
+  A refusal before the copy says that the backup was not checked yet before this
+  advice.
   Every build also keeps a 64 MiB reserve file in its build folder while it
   runs. If a script or a restore fills the pool, the cleanup deletes that file
   first, so SQL Server has room to drop the temporary database.
+- **What a refusal before the copy does not know.** Only the start of the
+  backup has been read then. A striped or log backup shows there and ends in
+  `unsupported_backup_type`, and one with FILESTREAM or memory-optimized data
+  ends in `unsupported_feature`. A differential backup and a backup from a newer
+  SQL Server do not show, so with too little space they get `pool_full` first;
+  the message says that the backup itself was not checked yet.
 
 ### The recovery model
 

@@ -39,6 +39,12 @@ public sealed class EditionIntegrationTests(ITestOutputHelper output)
         await using var world = new EngineWorld();
         // A local-only tag of the 2022 image whose name carries no year. Removing the tag never removes the image.
         var tag = $"mcr.microsoft.com/mssql/server:sqlbranch-it-team-{world.Id}";
+        // This class may run before any other test has downloaded the 2022 image.
+        if ((await EngineWorld.DockerAsync("image", "inspect", EngineWorld.EngineImage)).ExitCode != 0)
+        {
+            Assert.Equal(0, (await EngineWorld.DockerAsync("pull", "--quiet", EngineWorld.EngineImage)).ExitCode);
+        }
+
         Assert.Equal(0, (await EngineWorld.DockerAsync("tag", EngineWorld.EngineImage, tag)).ExitCode);
         try
         {

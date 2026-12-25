@@ -78,7 +78,8 @@ internal sealed class CliWorld
         path => new ClientFile(Files.ContainsKey(path), Files.ContainsKey(path) && !UnreadableFiles.Contains(path), Files.GetValueOrDefault(path)), Clock,
         RealPath: path => Links.Aggregate(path, (p, link) => p == link.Key || p.StartsWith(link.Key + "/", StringComparison.Ordinal) ? link.Value + p[link.Key.Length..] : p),
         StoreFactory: (url, secrets, redactor) => ArchiveStores.Create(url, secrets,
-            new StorageOptions { Handler = url.Kind == SqlBranch.Core.Images.BackupUrlKind.S3 ? S3 : Azure, RetryDelay = TimeSpan.Zero }, redactor), SqlPackageProcess: SqlPackageProcess, UpgradeDelay: UpgradeDelay);
+            new StorageOptions { Handler = url.Kind == SqlBranch.Core.Images.BackupUrlKind.S3 ? S3 : Azure, RetryDelay = TimeSpan.Zero }, redactor), SqlPackageProcess: SqlPackageProcess, UpgradeDelay: UpgradeDelay,
+        OpenRead: path => Files.ContainsKey(path) ? new MemoryStream(new byte[16]) : throw new FileNotFoundException(path));
 
     public (int Exit, string Out, string Err) Run(params string[] args)
     {

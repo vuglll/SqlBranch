@@ -70,6 +70,9 @@ internal sealed partial class FakeEngineConnector : IEngineConnector
 
     public Action<string>? OnTakeLock { get; set; }
 
+    /// <summary>When it returns an exception for a lock resource, taking that lock throws it.</summary>
+    public Func<string, Exception?>? LockFailure { get; set; }
+
     /// <summary>Runs when a session gives an application lock back.</summary>
     public Action<string>? OnReleaseLock { get; set; }
 
@@ -169,6 +172,11 @@ internal sealed partial class FakeEngineConnector : IEngineConnector
             if (sql.Contains("sp_getapplock", StringComparison.Ordinal))
             {
                 var resource = Convert.ToString(parameters["resource"], System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty;
+                if (owner.LockFailure?.Invoke(resource) is { } failure)
+                {
+                    throw failure;
+                }
+
                 if (owner.HeldLocks.Contains(resource) ||
                     (sql.Contains("'Exclusive'", StringComparison.Ordinal) && owner.HeldSharedLocks.Contains(resource)))
                 {

@@ -435,12 +435,18 @@ because the name check sees the folder.
 - `status` reports an image folder with no manifest and no running build lock
   as a mismatch, and the name check treats it the same way.
 - The same sweep covers `/pool/images/.removing-*`.
+- A Ctrl+C while the build creates `/pool/images/<name>` can leave the empty
+  folder too, although the message says that everything was removed. Found by
+  reading the code, not reproduced.
 
 **Needs first.** 0.1 archived.
 
 **Verify before proposing.** Kill a build at each step after `seal`.
 
 ## Follow-up from add-branching-core: the staged backup counts against the pool
+
+**Done.** Built as `stage-backups-outside-pool`, archived 2026-12-25. The text below is
+the original draft.
 
 **Narrowed 2026-11-19.** Builds from a backup URL (`add-cloud-backup-source`)
 restore straight from the URL and stage nothing, so this applies only to builds
@@ -508,8 +514,25 @@ under a login that stays valid raised most of the review findings.
   the new files are attached.
 - A `cp` of a killed reset can still write into the files of the next one.
 - A management record must not be added for a login that already exists.
-- The image's triggers run as `sa` during the setup, and a new image version
-  can refuse it after the old database is gone.
+- The setup can refuse a new image version after the old database is gone.
 
 **Verify before proposing.** Whether a new branch under the same name and login
 is simpler than replacing the database, and how often agents need this at all.
+---
+
+## Follow-up from stage-backups-outside-pool: the next build does not remove a dead build's folder
+
+**Why.** A build whose client was killed leaves `/pool/build/<id>/` behind, with
+partly restored files and sometimes a copy of the backup. `status` lists it as
+`build_folder`, but only builds with a leftover login get their folder removed by
+the next `image build`. For other builds the user has to remove it by hand.
+
+**Behavior sketch.** At its start, `image build` takes the build lock of each folder
+in `/pool/build/`. If it gets the lock, it drops the leftover database and deletes the
+folder. It skips its own id, running builds, BACPAC builds (they have their own
+cleanup) and a folder whose credential record is still needed. A failure is a warning.
+
+**Needs first.** `stage-backups-outside-pool` archived (2026-12-25).
+
+**Verify before proposing.** What SQL Server does with a database that was still
+restoring when the client died, and that dropping it is safe at that point.

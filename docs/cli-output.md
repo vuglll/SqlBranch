@@ -242,6 +242,21 @@ Once no command works on an image name, `status` also lists what a replacement o
 | `pruned_version` | An unlisted `versions/<id>` folder with an ID below the current one, or the top-level files of a first version a prune unlisted but did not finish deleting. The kind is a best guess from the ID: a failed publication's folder reads as `pruned_version` once a later publication succeeds. A replacement deletes unlisted version folders, never the first-version files; `image prune` deletes those. |
 | `catalog_temporary` | `/pool/images/<name>/catalog.json.new`, left by a publication killed before the catalog rename. The message gives the path, never the contents. The next replacement of the name removes it. |
 
+### A staged backup left by a killed build
+
+A build that dies while it copies or restores a backup can leave the copy on the engine's own disk. `status` exits 1
+`mismatch`; the `name` is the build id and the next `sqlbranch image build` removes the copy. The copy of a running build
+is not listed. A killed build also leaves its build folder, listed as `build_folder`:
+
+```json
+{ "schemaVersion": 1, "command": "status", "ok": false,
+  "mismatches": [
+    { "kind": "build_folder", "name": "/pool/build/43e9ddd2d947", "message": "The staging folder /pool/build/43e9ddd2d947 of an image build that is not running was left behind." },
+    { "kind": "staged_backup", "name": "43e9ddd2d947", "message": "A 29.12 MiB copy of a backup from build 43e9ddd2d947, which is not running, is left on the engine's own disk. The next 'sqlbranch image build' from a backup or scripts removes it." }
+  ],
+  "error": { "code": "mismatch", "message": "status found 2 mismatches: /pool/build/43e9ddd2d947 (build_folder); 43e9ddd2d947 (staged_backup)" } }
+```
+
 ## Image list and image rm on both formats
 
 `image list` adds `catalogReadable`: true on format 2, false for an unreadable catalog, and null on format 1. An unreadable catalog has `version` null and is marked "catalog unreadable" in text.
@@ -452,7 +467,7 @@ Without an explicit path, Docker failure reports `docker_unavailable`.
 | `thin_required` | 3 | `requireThin` is on and the clone mode is `copy`. |
 | `foreign_container` | 3 | A container named `sqlbranch-engine` exists that SqlBranch did not create. |
 | `init_failed` | 1 | A first `init` failed; what it created was removed. |
-| `pool_full` | 1 | The pool has too little free space; the message names what is needed and available. |
+| `pool_full` | 1 | The pool has too little free space; the message names what is needed and available. When the restored files of an `image build` do not fit a `loop-xfs` pool, it also names a `poolSize` that would fit them; see [images.md](images.md#limits). |
 | `temp_full` | 1 | Client scratch ran out of space. |
 | `bacpac_invalid` | 1 | The readable file is not a valid BACPAC. |
 | `image_not_found` | 1 | The named image does not exist. |
