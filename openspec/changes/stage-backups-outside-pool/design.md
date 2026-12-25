@@ -61,7 +61,7 @@ Without a size, a shared disk could fill during the restore in a build that toda
 
 If Docker's data is on another disk than the `loop-xfs` file, the rule asks for more than needed. Then the build stages in the pool, as today. If other writes make the two `df` results of a shared `plain` pool differ, the copy may go to the engine's disk with too little room for the restore. The check after the copy then gives `pool_full`, late, as today.
 
-**In the pool**, the copy lies in `<build folder>/staging/`, with owner, mode and token of D1. SQL Server's user cannot delete from that folder, so every place that removes a build folder first removes `staging` as root: the build's own cleanup and the removal of leftover build logins.
+**In the pool**, the copy is `<build folder>/<build id>-<token>.bak`, with the owner and mode of D1. SQL Server's user owns the build folder, so everything that removes a build folder today still works, also from an older client.
 
 *Alternative:* fail when the engine's disk is too small. Rejected: machines with a small Docker root and a large pool work today.
 
@@ -113,13 +113,13 @@ Leftovers in the pool are in the build folder, which `status` lists already. The
 
 ### D8. Root commands
 
-A few more fixed scripts run through `ExecAsRootAsync`: create a staging folder, list the one on the engine's disk, delete one file, and delete `staging` in a build folder. Ids and tokens are checked against the pattern above before they go into a command. None of them touches `/pool/engine`, so the protection of the password file is not affected.
+A few more fixed scripts run through `ExecAsRootAsync`: create the staging folder, list it, and delete one file. Ids and tokens are checked against the pattern above before they go into a command. None of them touches `/pool/engine`, so the protection of the password file is not affected.
 
 ## Risks / Trade-offs
 
 - **Reading a cut-off backup is not documented.** A failed read only loses the early error and, on a managed pool, the new place. A wrong size is unlikely, because it comes from the backup's own header.
 - **Docker's disk needs room for the backup.** On Docker Desktop that is the VM disk. A leftover copy stays there until the next build; `status` shows its size.
 - **Two restores at once can still fill the host's disk.** The lock ends with the copy, so a second build does not see how much the first restore will still write. Builds then fail with `operation_failed`. This can happen today too, but an extra copy outside the pool makes it a little more likely.
-- **A copy staged in the pool is less protected.** The build folder above `staging` belongs to SQL Server's user. Even in a folder that user owns, `BACKUP` over the root-owned file and `RESTORE ... WITH REPLACE, MOVE` onto it are denied (measured on 2022 and 2025). `xp_delete_file` was not measured. Task 1.3 tests all three in both places.
+- **A copy staged in the pool is less protected.** Its folder belongs to SQL Server's user. `BACKUP` over the root-owned file and `RESTORE ... WITH REPLACE, MOVE` onto it are still denied (measured on 2022 and 2025). A script may be able to delete it with `xp_delete_file` (not measured), which is no worse than today. Task 1.5 tests the first two in both places and the delete on the engine's disk.
 - **Storage that ignores file owners** (a macOS folder shared into Docker Desktop) cannot protect a copy staged in the pool. The copy on the engine's own disk is protected.
-- **An older client does not see the new folder.** Its `status` does not list leftovers there. Its builds still stage in the pool and do not take the new lock. It cannot remove a `staging` folder that a killed build left in the pool.
+- **An older client does not see the new folder.** Its `status` does not list leftovers there. Its builds still stage in the pool and do not take the new lock.

@@ -94,7 +94,7 @@ When a backup build fails with "pool_full" on a managed pool because the restore
 - **THEN** the command exits with code 1, `error.code` is "pool_full", and the message does not contain `poolSize`
 
 ### Requirement: Staged backups are protected from build scripts
-SQL in a build script MUST NOT be able to overwrite, replace or delete another build's staged backup on storage that enforces file ownership. SqlBranch SHALL give each staged backup a path that a build script cannot list or derive from the build's name, because the owner of a database may restore it from any backup file whose path it knows.
+SQL in a build script MUST NOT be able to overwrite or replace another build's staged backup on storage that enforces file ownership, nor delete one on the engine container's own disk. SqlBranch SHALL give each staged backup a path that a build script cannot list or derive from the build's name, because the owner of a database may restore it from any backup file whose path it knows.
 
 #### Scenario: Script writes over another build's backup
 - **WHEN** the clone mode is `thin` or `copy`, build A has staged its backup, and a script of build B runs `BACKUP DATABASE` of its own database to the exact path of A's copy (the test passes the path in)
