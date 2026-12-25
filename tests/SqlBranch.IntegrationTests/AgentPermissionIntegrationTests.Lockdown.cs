@@ -91,7 +91,7 @@ public abstract partial class AgentPermissionScenarios
             await sa.ExecuteAsync(AgentAccess.SetupBatch(Database, await StatementsAsync()), CancellationToken.None);
         }
 
-        public Task OpenAsync() => sa.ExecuteAsync("ALTER DATABASE CURRENT SET MULTI_USER; USE master;", CancellationToken.None);
+        public Task OpenAsync() => sa.ExecuteAsync("ALTER DATABASE CURRENT SET MULTI_USER WITH ROLLBACK IMMEDIATE; USE master;", CancellationToken.None);
     }
 
     private static async Task<IReadOnlyList<string>> RowsAsync(IEngineSession session, string sql) =>
@@ -179,7 +179,7 @@ public abstract partial class AgentPermissionScenarios
                 await Measure("enabled: " + statements[i].Replace(user, "<user>", StringComparison.Ordinal), AgentAccess.SetupBatch(db, [statements[i]]));
             }
 
-            await Measure("sp_detach_db", $"ALTER DATABASE [{db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; EXEC sys.sp_detach_db N'{db}';");
+            await sa.ExecuteAsync($"ALTER DATABASE [{db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; EXEC sys.sp_detach_db N'{db}';", CancellationToken.None);
             // Attach again to read what the detach left.
             await sa.ExecuteAsync($"CREATE DATABASE [{db}] ON (FILENAME = N'/var/opt/mssql/data/{db}.mdf') FOR ATTACH;", CancellationToken.None);
             var after = await FiredAsync(sa, db);
@@ -284,9 +284,11 @@ public abstract partial class AgentPermissionScenarios
             {
                 await intruder.OpenAsync();
                 await BranchKit.ExecuteAsync(intruder, "ALTER DATABASE [agent-target] SET ENABLE_BROKER WITH ROLLBACK IMMEDIATE");
-                foreach (var statement in (string[])[FiredTable, .. EventNotificationCode, "ALTER ROLE db_owner DROP MEMBER guest"])
+                await BranchKit.ExecuteAsync(intruder, $"USE [agent-target]; CREATE USER planter FOR LOGIN [{other.Login}]; ALTER ROLE db_owner ADD MEMBER planter;");
+                await BranchKit.ExecuteAsync(intruder, "USE master; USE [agent-target];");
+                foreach (var statement in (string[])[FiredTable, .. EventNotificationCode, "ALTER ROLE db_owner DROP MEMBER guest", "ALTER ROLE db_owner DROP MEMBER planter"])
                 {
-                    await BranchKit.ExecuteAsync(intruder, $"EXEC [agent-target].sys.sp_executesql N'{statement.Replace("'", "''", StringComparison.Ordinal)}'");
+                    await BranchKit.ExecuteAsync(intruder, $"EXEC sys.sp_executesql N'{statement.Replace("'", "''", StringComparison.Ordinal)}'");
                 }
             }
 
@@ -466,7 +468,7 @@ public abstract partial class AgentPermissionScenarios
         {
             var other = await CreateAgentAsync("agent-other", "plain");
             var plant =
-                $"EXEC [{target}].sys.sp_executesql N'SET XACT_ABORT ON; IF IS_MEMBER(''db_owner'') = 1 BEGIN BEGIN TRANSACTION; " +
+                $"USE [{target}]; EXEC sys.sp_executesql N'SET XACT_ABORT ON; IF IS_MEMBER(''db_owner'') = 1 BEGIN BEGIN TRANSACTION; " +
                 $"CREATE USER hidden FOR LOGIN [{other.Login}]; GRANT CONTROL TO hidden; " +
                 "EXEC(N''CREATE TRIGGER planted ON DATABASE FOR CREATE_TABLE AS PRINT 1''); " +
                 "ALTER ROLE db_owner DROP MEMBER guest; COMMIT; END'";
@@ -478,6 +480,8 @@ public abstract partial class AgentPermissionScenarios
                 var stop = false;
                 if (round < 0)
                 {
+                    try
+                    {
                     await using var sa = await SaAsync();
                     await sa.ExecuteAsync(AgentAccess.AttachStatement(agent.Name, files), CancellationToken.None);
                     await using (var first = new SqlConnection(ConnectionString(other, "master")))
@@ -500,7 +504,12 @@ public abstract partial class AgentPermissionScenarios
                     var enabled = await RowsAsync(sa, $"SELECT name, is_disabled FROM [{target}].sys.triggers WHERE parent_class = 0");
                     controlHid = owners.Count == 0 && control == 1;
                     output.WriteLine($"control: after setup the intruder has CONTROL = {control}, triggers (name, disabled) {string.Join("; ", enabled)}");
-                    await RemoveAsync(target);
+                    }
+                    finally
+                    {
+                        await RemoveAsync(target);
+                    }
+
                     continue;
                 }
 
