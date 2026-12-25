@@ -154,6 +154,10 @@ public sealed partial class BacpacBuilder(
         var phase = "stage the package";
         try
         {
+            // The package's objects are created by the database's owner, so this comes before SqlPackage (design D3).
+            phase = "protect the password file";
+            await CredentialsProtection.ProtectBeforeBuildSqlAsync(runtime, engine.Id, pool.Location, progress.Notice, token).ConfigureAwait(false);
+            phase = "stage the package";
             scratch = new BacpacScratch(operation.Id, engine.Id);
             await stage(scratch, token).ConfigureAwait(false);
             if (progress.SourceSizeBytes is null)

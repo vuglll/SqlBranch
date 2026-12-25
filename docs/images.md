@@ -120,6 +120,37 @@ build; enabling it later can reactivate queues from that image. After the log
 rebuild the engine resets ownership to `sa`. An interrupted build can leave
 a login. The next build attempts cleanup and warns if a leftover remains.
 
+### What a build script can still do
+
+A script runs as a login that owns the build database, so it can run `BACKUP
+DATABASE`, which writes a file as SQL Server. Before the first script,
+`image build` with `--from-scripts` or `--post-script`, and a BACPAC build
+before SqlPackage, repair the owner and mode of the engine password file, so
+a script cannot overwrite, delete, rename or replace that file. If SQL Server
+can still write to it, the build prints a warning on standard error and goes
+on; see [The engine credentials file](engine.md#the-engine-credentials-file).
+
+A script can still:
+
+- overwrite files that SQL Server's user may write, such as branch records and
+  files under `/pool/engine/secrets`;
+- create new files in the pool, including `mssql.conf` or
+  `credentials.json.new` in the engine folder;
+- fill the disk.
+
+Any of these can stop the engine or damage a branch. None of them destroys the
+password. Run only scripts you trust.
+
+A `credentials.json.new` left by a script on a pool that already finished its
+upgrade to format 2 makes `status` report an `upgrade_leftover` and recommend
+`sqlbranch pool upgrade --yes`. That command does not remove it, because a
+finished pool has nothing to upgrade. Make sure no `init` or `pool upgrade` is
+running, then remove it by hand:
+
+```sh
+docker exec --user 0 sqlbranch-engine rm /pool/engine/credentials.json.new
+```
+
 ### Limits
 
 - **Full backups only.** A differential or log backup exits 1

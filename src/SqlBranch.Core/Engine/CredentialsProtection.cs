@@ -87,6 +87,20 @@ internal static class CredentialsProtection
     }
 
     /// <summary>
+    /// What a build does before it runs SQL from a repository or a package (design D3): repair, check, and report a
+    /// warning through <paramref name="progress"/>. It fails only when the repair does.
+    /// </summary>
+    internal static async Task ProtectBeforeBuildSqlAsync(
+        IContainerRuntime runtime, string engineName, PoolLocation pool, Action<string>? progress, CancellationToken cancellationToken)
+    {
+        await RepairThroughEngineAsync(runtime, engineName, pool, cancellationToken).ConfigureAwait(false);
+        if (await CheckAsync(runtime, engineName, pool, cancellationToken).ConfigureAwait(false) is { } warning)
+        {
+            progress?.Invoke($"warning: {warning}");
+        }
+    }
+
+    /// <summary>
     /// The warning to show, or null when the file is protected. Any other answer of the check, a failed one included, is a
     /// warning. It never fails the command.
     /// </summary>

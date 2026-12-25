@@ -68,11 +68,7 @@ internal static class CredentialsProtectionScenarios
                     CredentialsFile.Format2(world.Password, new UpgradeRecord(startedAt, state)), CancellationToken.None);
             }
 
-            // The owners and modes 0.2.2 leaves: everything belongs to the engine's user.
-            var old = await world.Runtime.ExecAsRootAsync(world.EngineName,
-                ["sh", "-c", $"chown -R 10001:0 /pool && chmod 755 /pool /pool/engine && chmod 600 {File}"], CancellationToken.None);
-            Assert.True(old.Succeeded, old.StdErr);
-            Assert.True((await ExecAsync(world, $"(: >> {File})")).Succeeded);
+            await ResetToOldOwnersAsync(world);
             var hash = await HashAsync(world);
 
             for (var run = 0; run < 2; run++)
@@ -83,6 +79,70 @@ internal static class CredentialsProtectionScenarios
                 Assert.Equal(hash, await HashAsync(world));
             }
         }
+    }
+
+    public static async Task ScriptBackupIsRefusedAsync(bool copy, ITestOutputHelper output)
+    {
+        await using var pool = await OwnershipPool.CreateAsync(copy);
+        var world = pool.World;
+        Run(world, output, "init");
+        var hash = await HashAsync(world);
+
+        // Both of the engine's mounts name the same file.
+        foreach (var path in new[] { File, "/var/opt/mssql/credentials.json" })
+        {
+            BuildBackingUpTo(world, output, path);
+
+            Assert.Equal(hash, await HashAsync(world));
+            Assert.Equal(copy ? "copy" : "thin", Json(world, output, "status").GetProperty("pool").GetProperty("cloneMode").GetString());
+        }
+    }
+
+    public static async Task BuildRepairsAsync(bool copy, ITestOutputHelper output)
+    {
+        await using var pool = await OwnershipPool.CreateAsync(copy);
+        var world = pool.World;
+        Run(world, output, "init");
+        await ResetToOldOwnersAsync(world);
+        var hash = await HashAsync(world);
+
+        BuildBackingUpTo(world, output, File);
+
+        Assert.Equal(hash, await HashAsync(world));
+        await AssertProtectedAsync(world);
+    }
+
+    /// <summary>Builds from one script that backs its own database up over <paramref name="path"/>, which must be refused.</summary>
+    private static void BuildBackingUpTo(EngineWorld world, ITestOutputHelper output, string path)
+    {
+        var scripts = Directory.CreateTempSubdirectory("sqlbranch-it-db-");
+        try
+        {
+            System.IO.File.WriteAllText(Path.Combine(scripts.FullName, "001.sql"),
+                $"DECLARE @d sysname = DB_NAME();\nBACKUP DATABASE @d TO DISK = N'{path}' WITH FORMAT;\n");
+
+            var run = world.RunCli("image", "build", "shopdev", "--from-scripts", scripts.FullName, "--format", "json");
+            output.WriteLine(run.Out + run.Err);
+
+            Assert.Equal(1, run.Exit);
+            var error = JsonDocument.Parse(run.Out).RootElement.GetProperty("error");
+            Assert.Equal("script_failed", error.GetProperty("code").GetString());
+            // Refused by the file system, not for some other reason.
+            Assert.Contains("Operating system error 5", error.GetProperty("message").GetString(), StringComparison.Ordinal);
+        }
+        finally
+        {
+            scripts.Delete(recursive: true);
+        }
+    }
+
+    /// <summary>The owners and modes 0.2.2 leaves: everything belongs to the engine's user.</summary>
+    private static async Task ResetToOldOwnersAsync(EngineWorld world)
+    {
+        var old = await world.Runtime.ExecAsRootAsync(world.EngineName,
+            ["sh", "-c", $"chown -R 10001:0 /pool && chmod 755 /pool /pool/engine && chmod 600 {File}"], CancellationToken.None);
+        Assert.True(old.Succeeded, old.StdErr);
+        Assert.True((await ExecAsync(world, $"(: >> {File})")).Succeeded);
     }
 
     private static async Task AssertProtectedAsync(EngineWorld world)
@@ -125,6 +185,20 @@ public sealed class CredentialsProtectionThinIntegrationTests(ITestOutputHelper 
     }
 
     [IntegrationThinFact]
+    public async Task A_build_script_cannot_back_up_over_the_password_file_in_a_thin_pool()
+    {
+        SkipTestException.UnlessManagedRequested();
+        await CredentialsProtectionScenarios.ScriptBackupIsRefusedAsync(copy: false, output);
+    }
+
+    [IntegrationThinFact]
+    public async Task A_build_repairs_a_thin_pool_with_the_owners_of_0_2_2_before_its_scripts()
+    {
+        SkipTestException.UnlessManagedRequested();
+        await CredentialsProtectionScenarios.BuildRepairsAsync(copy: false, output);
+    }
+
+    [IntegrationThinFact]
     public async Task Init_repairs_a_thin_pool_with_the_owners_of_0_2_2()
     {
         SkipTestException.UnlessManagedRequested();
@@ -142,6 +216,14 @@ public sealed class CredentialsProtectionCopyIntegrationTests(ITestOutputHelper 
     [IntegrationFact]
     public async Task Init_repairs_a_copy_pool_with_the_owners_of_0_2_2() =>
         await CredentialsProtectionScenarios.InitRepairsAsync(copy: true, output);
+
+    [IntegrationFact]
+    public async Task A_build_script_cannot_back_up_over_the_password_file_in_a_copy_pool() =>
+        await CredentialsProtectionScenarios.ScriptBackupIsRefusedAsync(copy: true, output);
+
+    [IntegrationFact]
+    public async Task A_build_repairs_a_copy_pool_with_the_owners_of_0_2_2_before_its_scripts() =>
+        await CredentialsProtectionScenarios.BuildRepairsAsync(copy: true, output);
 
     [IntegrationThinFact] // For its self-skipping only.
     public async Task Init_on_a_folder_shared_into_Docker_Desktop_warns_and_succeeds()

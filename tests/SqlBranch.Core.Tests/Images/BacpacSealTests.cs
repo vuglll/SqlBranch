@@ -206,6 +206,51 @@ public sealed class BacpacSealTests
     }
 
     [Fact]
+    public void The_password_file_is_repaired_by_a_root_exec_before_SqlPackage_runs()
+    {
+        using var fixture = new Fixture();
+
+        var run = fixture.Build("json");
+
+        Assert.Equal(0, run.Exit);
+        fixture.AssertOrder(CredentialsProtection.HardenScript(), CredentialsProtection.CheckScript(), "import", "seed rows");
+        Assert.Single(fixture.World.Runtime.RootExecs, e => e.Command[^1] == CredentialsProtection.HardenScript());
+        Assert.DoesNotContain("password file", run.Err, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_file_that_stays_writable_warns_before_SqlPackage_runs_and_the_build_succeeds()
+    {
+        using var fixture = new Fixture { CredentialsProtected = false };
+        var warnedBeforeImport = false;
+        fixture.OnImport = _ => warnedBeforeImport = fixture.Timeline.FindIndex(l => l == CredentialsProtection.CheckScript()) is var at and >= 0
+            && fixture.Timeline.Skip(at).Contains("notice");
+
+        var run = fixture.Build("json");
+
+        Assert.Equal(0, run.Exit);
+        Assert.True(warnedBeforeImport);
+        Assert.Contains("warning: SQL Server can still write to the engine password file in ", run.Err, StringComparison.Ordinal);
+        using var json = JsonDocument.Parse(run.Out);
+        Assert.True(json.RootElement.GetProperty("ok").GetBoolean());
+    }
+
+    [Fact]
+    public void A_symbolic_link_fails_the_build_before_SqlPackage_and_leaves_nothing()
+    {
+        using var fixture = new Fixture { LinkedPath = EngineCredentials.Path };
+
+        var run = fixture.Build("json");
+
+        Assert.Equal(1, run.Exit);
+        Assert.Contains("operation_failed", run.Out, StringComparison.Ordinal);
+        Assert.Contains(EngineCredentials.Path, run.Out, StringComparison.Ordinal);
+        Assert.DoesNotContain(fixture.Timeline, l => l == "import" || l.Contains("mkdir", StringComparison.Ordinal));
+        Assert.DoesNotContain(fixture.World.Connector.Statements, s => s.StartsWith("CREATE", StringComparison.Ordinal));
+        fixture.AssertClean();
+    }
+
+    [Fact]
     public void Remote_build_reports_size_before_get_and_records_query_free_provenance()
     {
         using var fixture = new Fixture();
@@ -543,6 +588,8 @@ public sealed class BacpacSealTests
         public ImageManifest? Manifest { get; private set; }
         public byte[] PackageBytes => File.ReadAllBytes(_package);
         public long PoolFreeBytes { get; set; } = 1_000_000_000;
+        public bool CredentialsProtected { get; set; } = true;
+        public string? LinkedPath { get; set; }
         public string? ImportPath { get; private set; }
         public Action<string>? OnImport { get; set; }
         public long Bytes => new FileInfo(_package).Length;
@@ -672,6 +719,14 @@ public sealed class BacpacSealTests
         {
             var sql = args[2];
             Timeline.Add(sql);
+            if (sql == CredentialsProtection.HardenScript())
+            {
+                return LinkedPath is null ? FakeContainerRuntime.Ok() : new ContainerResult(3, "SQLBRANCH_HARDEN_LINK=" + LinkedPath + "\n", "");
+            }
+            if (sql == CredentialsProtection.CheckScript())
+            {
+                return FakeContainerRuntime.Ok(CredentialsProtected ? "SQLBRANCH_PROTECTED=yes" : "");
+            }
             if (sql == StatusReporter.ListingScript)
             {
                 const string space = "SQLBRANCH_SPACE|1000 200 800";
