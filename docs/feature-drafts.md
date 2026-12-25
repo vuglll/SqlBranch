@@ -445,6 +445,9 @@ because the name check sees the folder.
 
 ## Follow-up from add-branching-core: the staged backup counts against the pool
 
+**Done.** Built as `stage-backups-outside-pool`, archived 2026-12-25. The text below is
+the original draft.
+
 **Narrowed 2026-11-19.** Builds from a backup URL (`add-cloud-backup-source`)
 restore straight from the URL and stage nothing, so this applies only to builds
 from a local `.bak` file.
@@ -495,7 +498,7 @@ in `/pool/build/`. If it gets the lock, it drops the leftover database and delet
 folder. It skips its own id, running builds, BACPAC builds (they have their own
 cleanup) and a folder whose credential record is still needed. A failure is a warning.
 
-**Needs first.** `stage-backups-outside-pool` archived.
+**Needs first.** `stage-backups-outside-pool` archived (2026-12-25).
 
 **Verify before proposing.** What SQL Server does with a database that was still
 restoring when the client died, and that dropping it is safe at that point.
