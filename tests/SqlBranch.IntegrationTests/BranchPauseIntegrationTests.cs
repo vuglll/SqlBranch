@@ -316,11 +316,11 @@ public abstract class BranchPauseIntegrationTests(PauseFixture fixture, ITestOut
     public async Task An_event_notification_is_allowed()
     {
         await using var database = await Database.CreateAsync(this);
-        await using var other = await Database.CreateAsync(this);
         var name = database.Name + "_n";
         await using var master = await ConnectAsync("master");
-        await using var queue = await ConnectAsync(other.Name);
-        await ExecuteAsync(master, $"ALTER DATABASE [{other.Name}] SET ENABLE_BROKER");
+        // Enabling the broker needs the database to itself, so it comes before the connection to it.
+        await ExecuteAsync(master, $"ALTER DATABASE [{database.Name}] SET ENABLE_BROKER WITH ROLLBACK IMMEDIATE");
+        await using var queue = await ConnectAsync(database.Name);
         await ExecuteAsync(queue, "CREATE QUEUE dbo.events;");
         await ExecuteAsync(queue, "CREATE SERVICE events_service ON QUEUE dbo.events ([http://schemas.microsoft.com/SQL/Notifications/PostEventNotification]);");
         await ExecuteAsync(queue, $"CREATE EVENT NOTIFICATION [{name}] ON SERVER FOR ALTER_DATABASE TO SERVICE 'events_service', 'current database';");
@@ -332,6 +332,7 @@ public abstract class BranchPauseIntegrationTests(PauseFixture fixture, ITestOut
             await PauseAsync(database, new ActionCopy());
 
             await database.WriteAsync();
+            await UntilAsync(async () => await ScalarAsync(queue, "SELECT COUNT(*) FROM dbo.events") > 0, "the notification to arrive");
         }
         finally
         {
