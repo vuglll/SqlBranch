@@ -424,13 +424,21 @@ SQL Server 2022 (16.0.4325.4) on the managed pool unless said otherwise.
   for an exclusive lock, and the returning login is let in while it waits. The
   maintainer decided to narrow the promise: the removal gives up, names the
   login and leaves everything. `KILL` is not widened.
-- **The setup's take is not blocked the same way.** The attach is
-  `RESTRICTED_USER`, so only a login with owner rights in the image gets in.
-  Four such logins, reconnecting without a pause, made the take last about 3
-  seconds against the read-only database; it completed in five of five runs. It
-  has a limit of 10 seconds all the same.
+- **The setup's take was not blocked the same way.** Four logins with owner
+  rights in the image, reconnecting without a pause, made it last about 3
+  seconds against the read-only database; it completed in five of five runs. One
+  login that may only connect did not stop it either. It has a limit of 10
+  seconds all the same.
+- A check in front of the eviction, in the same batch, can lose the race for
+  the single-user database. On SQL Server 2022, a batch that checked the id,
+  name and file paths and then ran `ALTER DATABASE` was compiled for tens of
+  milliseconds each time, and a holder that had been ended was back before the
+  statement asked for its lock. Removal failed in 2 of 2 runs, and succeeded in
+  2 of 2 with the check taken out. The eviction now checks only that the name
+  still belongs to the database id.
 - SqlClient reconnects an idle connection that was lost, without saying so. The
-  connector now sets `ConnectRetryCount` to 0.
+  connector now sets `ConnectRetryCount` to 0 for the sessions that hold locks,
+  set up or remove a database, or run an image's scripts.
 
 ### Measured for task 1.2
 
