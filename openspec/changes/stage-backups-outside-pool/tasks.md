@@ -24,6 +24,6 @@
 
 ## 4. Integration checks
 
-- [ ] 4.1 Run the full suite with `SQLBRANCH_IT=1` on native Linux with `loop-xfs` and with `plain`, and on Docker Desktop. In one run on each, build with an engine created by 0.2.2. Verify: green, with skips listed, and `df` of `/` and `/pool` for each host added to the facts note.
-- [ ] 4.2 Run the 0.1 bench again (StackOverflow2013, 14.8 GB backup, 50.78 GiB of files) with the default 60 GB pool, on a machine that shows at least 70 GiB free on Docker's disk after `init`. Verify: exit code 0, and the time and lowest free pool space are in the facts note.
-- [ ] 4.3 Clean build with warnings as errors, all unit tests green, and `openspec validate stage-backups-outside-pool --strict` passes. Verify: commands and results recorded.
+- [x] 4.1 Run the full suite with `SQLBRANCH_IT=1` on native Linux with `loop-xfs` and with `plain`, and on Docker Desktop. In one run on each, build with an engine created by 0.2.2. Verify: green, with skips listed, and `df` of `/` and `/pool` for each host added to the facts note.
+- [x] 4.2 Run the 0.1 bench again (StackOverflow2013, 14.8 GB backup, 50.78 GiB of files) with the default 60 GB pool, on a machine that shows at least 70 GiB free on Docker's disk after `init`. Verify: exit code 0, and the time and lowest free pool space are in the facts note.
+- [x] 4.3 Clean build with warnings as errors, all unit tests green, and `openspec validate stage-backups-outside-pool --strict` passes. Verify: commands and results recorded.

@@ -10,8 +10,9 @@ image store (`overlayfs`), 8 GB, amd64 images. Throwaway containers labeled
 - SQL Server 2022 CU28 (16.0.4325.4), `2022-latest`
 - SQL Server 2025 CU11 (17.0.5065.9), `2025-latest`
 
-The containers had no pool mount. Not run: native Linux, Colima, a `loop-xfs`
-pool, other SQL Server versions, encrypted or TDE backups.
+The containers of these first measurements had no pool mount. Later runs on native
+Linux and with both pool types are under "Integration checks". Not run: Colima,
+other SQL Server versions, encrypted or TDE backups.
 
 ## The path in the draft is still in the pool
 
@@ -175,3 +176,50 @@ on Docker Desktop a copy of 1 GiB ran on for about 6 seconds and the file was
 complete. While `docker cp` writes into a container, `docker exec` in the same
 container waits for it (measured with the same copy), so a copy cannot be watched
 from inside.
+
+## Integration checks
+
+Commit cce1719, 228 tests in the full suite, SQL Server under test 2022 and 2025.
+
+| Host | Pool | Passed | Failed | Skipped |
+|---|---|---|---|---|
+| Linux x86-64, [GitHub run](https://github.com/vuglll/SqlBranch/actions/runs/51776958664) | `loop-xfs` | 216 | 0 | 12 |
+| Same | `plain` | 184 | 0 | 44 |
+| Docker Desktop, Apple Silicon (at e74b5c2) | `loop-xfs` | 216 | 2 | 10 |
+| Same | `plain` | 183 | 0 | 45 |
+
+cce1719 differs from e74b5c2 only in one test. The two Docker Desktop failures look
+for containers that must not exist and saw those of the other suite, which ran at
+the same time. Run alone, both checks hold. One of the two tests then skips its last
+step, because a folder shared into Docker Desktop does not enforce file ownership;
+it passes in full on Linux. The skips need a cloud account, a format-2 pool, Docker
+Desktop, or the pool type of the other run.
+
+An earlier Linux run failed one test, which retagged the SQL Server 2022 image before
+anything had downloaded it. The test now downloads it.
+
+**An engine created by 0.2.2.** Init with the published 0.2.2 tool, then `image build
+--from-bak` with this change (backup of 168 MB), a branch, and `status` with both
+versions. All exit codes were 0, the container was not recreated, the copy went to
+`/sqlbranch-staging` (710 root:mssql) and was gone afterwards.
+
+| Host | Pool | `/` total, available | `/pool` total, available |
+|---|---|---|---|
+| Linux x86-64 | `loop-xfs` | 154993672192, 88344932352 | 19932889088, 19200819200 |
+| Linux x86-64 | `plain` | 154993672192, 88657035264 | the same as `/` |
+| Docker Desktop | `loop-xfs` | 485473984512, 447489032192 | 19932889088, 19167277056 |
+| Docker Desktop | `plain`, shared folder | 485473984512, 444944842752 | 494384795648, 137889107968 |
+
+So equal numbers do show a pool on Docker's own disk on Linux. On Docker Desktop
+`df /` gives the free space of the virtual disk, here 417 GiB, while the Mac had only
+131 GiB free. The space check cannot see that. The same holds for a pool file on that
+disk, before and after this change.
+
+**The 0.1 bench again.** StackOverflow2013, backup of 14846439424 bytes, 50.78 GiB of
+files, default 60 GB `loop-xfs` pool, Docker Desktop on Apple Silicon, 417 GiB
+available on `/` after `init`: exit code 0 after 361 seconds. The lowest free pool
+space, read every 5 seconds, was 3.50 GiB. Before this change the same build ended in
+`pool_full`.
+
+**Build and unit tests** at cce1719: 0 warnings, 0 errors; Core 2104 passed and 1
+skipped, Testing 15 passed.

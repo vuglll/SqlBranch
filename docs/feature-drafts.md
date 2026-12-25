@@ -435,6 +435,9 @@ because the name check sees the folder.
 - `status` reports an image folder with no manifest and no running build lock
   as a mismatch, and the name check treats it the same way.
 - The same sweep covers `/pool/images/.removing-*`.
+- A Ctrl+C while the build creates `/pool/images/<name>` can leave the empty
+  folder too, although the message says that everything was removed. Found by
+  reading the code, not reproduced.
 
 **Needs first.** 0.1 archived.
 
