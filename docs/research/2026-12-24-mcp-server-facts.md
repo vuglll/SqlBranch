@@ -187,20 +187,16 @@ by the Microsoft note above the agent's code would run as the owner. SQL Server
 
 ## Not verified, and what settles it
 
+The questions of task group 1 were settled by the gates below. The setup that
+the design uses is in "Gate of the read-only setup, second run".
+
 | Question | Settled by |
 |---|---|
-| The permission lists on a real SqlBranch branch, on SQL Server 2022 and 2025, on both pool formats | Task 1.1, an integration test that stays |
+| The setup on a native Linux host and on a plain pool that honours file modes, with a crash at each step | Task 1.2 |
+| An image with the option `READ_ONLY`, and one without a log, in the setup | Task 1.2 |
+| SQL Server 2025 RTM, which does not start under emulation | Task 1.2, if a native host can run it |
 | That `flock` is in the engine image, and that a script and its `cp` hold the lock until they end, also after the client is killed | Task 2.1 |
-| Whether `guest` can be a member of `db_owner`, and who can then enter a restricted database | Settled 2026-12-25, and it breaks the design: see "Gate of task group 1" |
-| Which logins a clean 2022 and 2025 engine has, with their SIDs, which are disabled or in `sysadmin`, and what differs between cumulative updates | Task 1.2 |
-| That an attach with `RESTRICTED_USER` never lets another login in, with `guest` enabled, on 2022 and 2025 | Task 1.2 |
-| That `CREATE USER`, `ALTER ROLE`, `GRANT` and `DENY` roll back together | Task 1.2 |
-| What `HAS_DBACCESS` says, asked as the login, for `DENY CONNECT`, a disabled login and a restricted database | Task 1.2 |
-| That `DENY CONTROL` on a certificate of the image stops its export despite `VIEW DEFINITION` on the database | Task 1.1 |
-| Ownership chaining past a `DENY`, and owner-run modules that run the agent's code. Expected to work; both are documented limits | Task 1.1 |
-| Whether denying certificates, keys and assemblies to the user holds against `db_ddladmin`, with a valid assembly | Task 1.1 |
 | That reading `sys.database_principals` from `master`, and the server-level statements, fire no trigger the agent made. Documented, not run | Task 2.7 |
-| The mode of `branch.json` | Task 1.2 |
 | The tools inside a real Claude Code session, and the working directory it uses | Task 4.2 |
 | Docker Desktop for Windows | Not planned here |
 

@@ -45,6 +45,14 @@
 - **WHEN** the user runs `sqlbranch branch rm dev1` for a branch created with `branch create`
 - **THEN** no login is changed or removed
 
+### Requirement: Agent branches can be removed while someone holds them
+`branch rm`, `branch prune` and `remove_branch` SHALL remove an agent branch also when another login holds its database in single-user mode or keeps trying to enter it, and when its database is offline or was renamed. They SHALL end only sessions that use that database.
+
+#### Scenario: Another login holds the database
+- **WHEN** a `create_branch` was killed while its database was in single-user mode, another agent's login entered that database and stays in it, and the user runs `sqlbranch branch rm` with that branch's name
+- **THEN** the command exits with code 0, and the database, folder and login of the branch are gone
+- **AND** a session of the other login in its own branch still answers a query
+
 ### Requirement: Prune removes leftover agent logins
 `branch prune` SHALL also drop the login of an agent branch that is gone, and list it in `removedLogins` in the JSON document. It SHALL do so only when the management record holds the same name and the same full SID, and, while it holds the branch's lock, there is no branch record, folder or database of that name. A record it cannot read counts as present.
 

@@ -76,7 +76,7 @@ This is the main security decision.
 **Rights.** The login `sqlbranch_mcp_<branch name>` gets a user in the branch with:
 
 - the roles `db_ddladmin`, `db_datareader` and `db_datawriter`;
-- `EXECUTE`, `VIEW DEFINITION`, `REFERENCES` and `SHOWPLAN` on the database;
+- `EXECUTE`, `VIEW DEFINITION`, `REFERENCES` and `SHOWPLAN` on the database. On SQL Server 2025 `db_ddladmin` also brings `ALTER ANY EXTERNAL MODEL` and `CREATE EXTERNAL MODEL`; the tests hold the full list for each version;
 - a `DENY` on `BACKUP DATABASE` and `BACKUP LOG`, in case the image grants them to `public`;
 - a `DENY` on creating and altering certificates, asymmetric and symmetric keys and assemblies. `db_ddladmin` allows them, `BACKUP CERTIFICATE` writes a file, and an assembly is code in the engine;
 - a `DENY CONTROL` on each certificate and key the image already has. Without it, the `VIEW DEFINITION` above would be enough to export one to a file. The cost is that the agent cannot decrypt data with the image's keys.
@@ -85,44 +85,54 @@ The owner stays as the attach left it, `sa`.
 
 **What an agent cannot do** with its own rights, and `docs/mcp.md` lists: back up or restore; create, drop or rename a database (so EF Core's `EnsureDeleted` fails); add files; change database options such as `READ_COMMITTED_SNAPSHOT`, or scoped configuration; create users or roles; read other databases. A migration that needs one of these has to run in a branch made with the CLI.
 
-**Users already in the image.** The user name is `sqlbranch_` and 12 random hex characters, picked again if the image has it. The image's own users, roles and grants are not changed. SqlBranch leaves every `DENY` in place. One given to `public` also applies to the agent; one given to a custom role does not, because the agent is not a member. Neither is a wall: a procedure the agent creates in the `dbo` schema reads other `dbo` tables through ownership chaining, whatever is denied to `public`. The docs say so. An image that is read-only, or that denies `CONNECT` to `public`, is refused with its own hint.
+**Users already in the image.** The user name is `sqlbranch_` and 12 random hex characters, picked again if the image has it. The image's own users, roles and grants are not changed. SqlBranch leaves every `DENY` in place. One given to `public` also applies to the agent; one given to a custom role does not, because the agent is not a member. Neither is a wall: a procedure the agent creates in the `dbo` schema reads other `dbo` tables through ownership chaining, whatever is denied to `public`. The docs say so. An image that denies `CONNECT` to `public` is refused with its own hint.
 
 **Where SqlBranch runs SQL as `sa`.** A trigger the agent planted must not run as `sa`.
 
 | Operation | At server level | Inside the branch's database |
 |---|---|---|
-| Create | reads of logins, attach, `CREATE LOGIN`, `ALTER DATABASE` | Reads of users and keys, then `CREATE USER`, `ALTER ROLE`, `GRANT`, `DENY`, before anyone else can enter |
+| Create | reads of logins, attach, `CREATE LOGIN`, `KILL`, `DROP DATABASE` | On one kept connection: database options, the owner check, then with the image's triggers disabled `CREATE USER`, `ALTER ROLE`, `GRANT`, `DENY` |
 | Remove, prune | `ALTER LOGIN`, `KILL`, `ALTER DATABASE`, `DROP DATABASE`, `DROP LOGIN` | nothing |
 | List, status | reads of `sys.databases`, `sys.master_files`, `sys.sql_logins` and the management records | nothing |
 | `get_connection_string` | the same reads, `ALTER LOGIN`, and `HAS_DBACCESS` as the login, from `master` | One read of `sys.database_principals`, by three-part name from `master` |
 
-`ALTER DATABASE`, `DROP DATABASE` and login statements raise server-level events only, and a read raises none, so no database trigger fires. The setup statements in the last column do fire the image's own triggers. That is code the user put in the image, because no one else can enter before the setup is done.
+`ALTER DATABASE`, `DROP DATABASE` and login statements raise server-level events only, and a read raises none, so no database trigger fires. The access setup disables the image's enabled database triggers and enables the same ones again, all in one transaction, so none of them fires.
 
-**Closed until ready.** An attach opens the database to `db_owner`, `dbcreator` and `sysadmin` members, and no check after it can prove what someone did before the check. So the engine must have no login that could match an owner in the image. `create_branch` lists the logins before it creates anything, and again right before the attach. It refuses when one is left that is none of these:
+**The setup of a new branch.** SQL Server lets members of `db_owner` into a database that was attached restricted, and an image can make `guest` such a member, which is every login. So the files are not writable for the engine until `sa` alone holds the database and has checked who owns it. Gates 2 to 4 in the research note show each step on 2022 and 2025.
 
-- a member of `sysadmin`, by `IS_SRVROLEMEMBER`;
+1. **Probe the pool.** In the branch's `.tmp-` folder (D4), make a file with mode 440 and try to append to it as the engine's user. If that works, the pool ignores file modes: refuse before any attach.
+2. **Attach read only.** Set every file of the clone to mode 440, then attach `WITH RESTRICTED_USER`. If the attach fails, refuse.
+3. **Note** the recovery model, page verify and query store state, which the next steps lose, and require `is_read_only = 1`.
+4. **Take the database.** `sa`, on one unpooled connection that is kept to the end: `USE` the branch, `SET SINGLE_USER WITH ROLLBACK IMMEDIATE`.
+5. **Check.** Refuse when `db_owner`, nested roles included, holds `guest` or a user of a login that is not a `sysadmin`; when the owner is not `sa`; when `public` or `guest` has `CONTROL`, `TAKE OWNERSHIP`, `ALTER` or `IMPERSONATE` on anything, or a database-wide `ALTER ANY` or `CREATE`; and when `guest` is in any role or has any permission but `CONNECT`.
+6. **Make it writable.** Set the files to 640, then `ALTER DATABASE CURRENT SET READ_WRITE`.
+7. **Check again**: the same database, still `SINGLE_USER`, and step 5. Then set the noted options back.
+8. **Give access**, in one transaction: disable the image's enabled database triggers, add the user, roles, grants and denials, enable the same triggers.
+9. **Open.** `SET MULTI_USER`, then `USE master` in a batch of its own. In one batch, a failed `MULTI_USER` would give up the database while it is still `SINGLE_USER`.
+
+On a refusal, a failure or a lost connection the branch's database is dropped, never opened. The kept connection does it when it still holds the database. Otherwise one batch ends the sessions that hold this database, and no others, and drops it; it is repeated up to 50 times, because another login may take the free slot in between. After step 6 a login that enters through `guest` in that moment has only what the image gives to `public`, in a database that is then dropped.
+
+*What this promises:* until the access is complete, no other agent changes data, schema or permissions in the new branch. *What it does not:* when the image has `guest` in `db_owner`, another agent may, on every attempt, read the new branch, change its settings, take it offline or delete it before the check. The create then fails, and no finished branch comes from such an image. When `guest` may only connect, others can read the branch, as they can once it is finished. `docs/mcp.md` says all of this plainly.
+
+An event notification in the image can run its code after `MULTI_USER`, as the database owner and not as a `sysadmin`. That is documented too.
+
+**What is refused, and what the user can do.** A pool that ignores file modes, such as a folder shared from macOS: use the managed pool. An image whose files this engine would have to upgrade, or that has no log file: build the image again on this engine. An image that fails step 5: take the rights from `guest` or `public`, or the member from `db_owner`, and build it again. Ordinary branches work in all three cases.
+
+An image with the option `READ_ONLY` cannot be told from one that is read only because of its files, so its agent branch becomes writable. The image does not change.
+
+**Added logins.** A login that someone added can match a user inside the image and would keep that user's rights in the finished branch, next to the agent. So `create_branch` lists the logins before it creates anything, and again right before the attach, and refuses when one is left that is none of these:
+
+- a member of `sysadmin`, by `IS_SRVROLEMEMBER`. This includes the three Windows logins of a clean engine;
 - a login made from a certificate or key, which cannot connect;
 - `##MS_PolicyEventProcessingLogin##` or `##MS_PolicyTsqlExecutionLogin##`, with any SID, while it is a disabled SQL login and no live session is logged in as it (disabling a login does not end its sessions). Their SIDs differ between engine builds;
-- a Windows login on a fixed list of exact name, type and well-known SID (task 1.2 records it);
 - an agent login whose name and full SID are in the management table (D4);
 - the login of a running image build: a SQL login `sqlbranch_build_<id>` while another session holds that build's lock. The ID is 12 hex characters, or for a BACPAC `l` and 32 hex characters, which must then equal the login's SID. When the lock is free, the login is read again and refused only if it still exists, because the build may just have ended.
 
-Anything else counts as added: SQL, Windows and external logins and groups, disabled or not, except the two above. A name that only looks like SqlBranch's is not enough. The held lock is: only someone who may create logins could fake a build login, and that person already administers the engine. An agent's login cannot create logins. A killed build's leftover login gets its own hint: run `sqlbranch status`, remove the leftover database, then the login. The logins SqlBranch makes cannot match an owner in the image, because each gets a new random SID, and a build's image gets `sa` as its owner before it is published. The exception takes three steps: an agent gains the owner's rights in its branch (see "Owner-run modules"), makes itself an owner there, and a person builds an image from a backup of that branch while it still exists.
+Anything else counts as added: SQL, Windows and external logins and groups, disabled or not, except the two above. A name that only looks like SqlBranch's is not enough. The held lock is: only someone who may create logins could fake a build login, and that person already administers the engine. An agent's login cannot create logins. A killed build's leftover login gets its own hint: run `sqlbranch status`, remove the leftover database, then the login.
 
 Both checks also refuse while `contained database authentication` is on (`value_in_use` in `sys.configurations`), because a user with a password inside the image then needs no login. SqlBranch never turns it on.
 
-The attach then uses `FOR ATTACH WITH RESTRICTED_USER`, and the database stays restricted through the last setup statement that can fire a database trigger. `SET MULTI_USER` comes last.
-
-*What this leaves open:*
-
-- `guest` as a member of `db_owner` in the image, which would let another agent's login in. Task 1.2 tries it on 2022 and 2025. If it gives entry, stop and ask.
-- A login that an administrator adds or enables in the moment between the second check and the end of the setup.
-
-- An image built from a backup of an agent's branch carries that agent's triggers, and they run as `sa` at the next create.
-
-`docs/mcp.md` lists the last two.
-
-*Rejected:* reading the image's owners after the attach. Whoever got in first can have changed what is read.
+*Rejected:* a writable attach with `RESTRICTED_USER` or `SINGLE_USER` and a check after it. A `guest` in `db_owner` got in first, planted a trigger and removed the traces that the check reads (gates 1 and 2).
 
 A person who opens an agent's branch as `sa`, for example with `branch conn`, can run the agent's triggers as `sa`. The docs warn about it.
 
@@ -153,16 +163,18 @@ An ordinary create whose name has the form `agent-` and 8 hex characters makes i
 **Create**, under the branch lock:
 
 1. Check for added logins (D3), and that no folder, database, login or management record has the name. If one does, the server picks another. Then claim the name.
-2. One script makes the folder `/pool/branches/.tmp-<name>-<attempt ID>`, writes the branch record with its expiry into it, and renames it to `<name>`. The rename fails when `<name>` exists. Listings skip names with a dot, in 0.2.x too.
-3. Clone, check for added logins again, attach restricted.
-4. Create the login, with a password no one knows, and its management record. Add the user, roles, grants and denials in one transaction.
-5. Open the database (`MULTI_USER`), check that the login can connect, and close the ID.
+2. One script makes the folder `/pool/branches/.tmp-<name>-<attempt ID>`, probes the pool in it (D3, step 1), writes the branch record with its expiry into it, and renames it to `<name>`. The rename fails when `<name>` exists. Listings skip names with a dot, in 0.2.x too.
+3. Clone, check for added logins again, then steps 2 to 7 of D3. Changing file modes is a script like the others, with the lock and the ID.
+4. Create the login, with a password no one knows, and its management record. Then step 8 of D3.
+5. Open the database (step 9), check that the login can connect, and close the ID.
 
-Undo first waits up to 10 seconds for the file lock. Then it runs in reverse: database, login, management record, and the folder as in Remove. If a copy is still running or a step fails, the rest stays, so a prune after the expiry can finish. Before the folder is published, undo only deletes the `.tmp-` folder and closes its own ID. Until the attach, `branch list` shows the branch as `broken`, because it has no database. Ordinary creates keep today's order.
+Undo first waits up to 10 seconds for the file lock. Then it runs in reverse: database (as in D3), login, management record, and the folder as in Remove. If a copy is still running or a step fails, the rest stays, so a prune after the expiry can finish. Before the folder is published, undo only deletes the `.tmp-` folder and closes its own ID. Until the attach, `branch list` shows the branch as `broken`, because it has no database. Ordinary creates keep today's order.
 
-**After a lost session** another command may have the name. Create does not go on. It opens a new session, waits up to 10 seconds for both locks, and undoes its work only when the open ID is still its own and a published folder, if there is one, has a record with its own `sqlbranch.mcp-key`. The key covers a 0.2.x client, which does not know the ID. Otherwise it changes nothing.
+The session that holds the branch lock is not the kept connection of D3. When only the kept connection is lost, the name is still held and undo runs as usual.
 
-**Remove**, in the one method that `rm`, `prune` and the testing library share: for an agent branch claim the name, read the record again, disable the login, close its sessions, drop the database, drop the login, delete the management record once no login has its SID. Then one script renames the verified branch folder, record inside, to `.tmp-<name>-<attempt ID>`, closes the ID, and deletes that folder. The branch disappears at the rename, and its name can be used again once the ID is closed and the lock released. If the script dies between the two, prune frees the name; if it dies later, prune deletes the rest. When the rename worked and the deletion failed, `rm` exits with code 1 and names `sqlbranch branch prune`. Ordinary branches are removed as today. A login that cannot be dropped is an error, and both records stay. A login without a matching management record is left alone with a warning. When `branch.json` cannot be read, a management record or a login with the branch's name makes it an agent branch. The check that a database's files are in the branch's folder stays as it is: with its own rights an agent cannot move or add files.
+**After a lost session** that held the lock, another command may have the name. Create does not go on. It opens a new session, waits up to 10 seconds for both locks, and undoes its work only when the open ID is still its own and a published folder, if there is one, has a record with its own `sqlbranch.mcp-key`. The key covers a 0.2.x client, which does not know the ID. Otherwise it changes nothing.
+
+**Remove**, in the one method that `rm`, `prune` and the testing library share: for an agent branch claim the name, read the record again, disable the login, end the sessions that hold the database and drop it, in one batch and repeated as in D3, drop the login, delete the management record once no login has its SID. Then one script renames the verified branch folder, record inside, to `.tmp-<name>-<attempt ID>`, closes the ID, and deletes that folder. The branch disappears at the rename, and its name can be used again once the ID is closed and the lock released. If the script dies between the two, prune frees the name; if it dies later, prune deletes the rest. When the rename worked and the deletion failed, `rm` exits with code 1 and names `sqlbranch branch prune`. Ordinary branches are removed as today. A login that cannot be dropped is an error, and both records stay. A login without a matching management record is left alone with a warning. When `branch.json` cannot be read, a management record or a login with the branch's name makes it an agent branch. The check that a database's files are in the branch's folder stays as it is: with its own rights an agent cannot move or add files. It finds a renamed or offline database by its files, as today. The way ordinary branches are dropped does not work for an agent branch, because it fails while another login holds a `SINGLE_USER` database.
 
 **Sweep in `branch prune`.** For each login named `sqlbranch_mcp_<name>`, each management record, each `.tmp-<name>-*` folder and each open attempt ID, prune claims the name, or skips it when a lock is held. Under both locks it reads everything again, the expiry too:
 
@@ -224,7 +236,7 @@ The skill stays for agents that have a shell, and is the only one of the two tha
 
 **Results.** The connection string is built by its own function from the branch login's name and new password. Its result type has no way to hold the engine's credentials, unlike the one behind `branch conn`. `connectionString` and `branch.handle` of a successful result are returned as they are; the redactor would destroy them.
 
-**Errors.** The server never forwards the message of a Core error. Core errors get a cause and a few named values (image, limit, path of a config file, names of added logins). The server has its own text for each code and cause, and a general one for each code. Unknown failures become `operation_failed` with a fixed text. Argument errors name the argument, not its value, so `handle` is never repeated.
+**Errors.** The server never forwards the message of a Core error. Core errors get a cause and a few named values (image, limit, path of a config file, names of added logins, what the check of D3 found). The server has its own text for each code and cause, and a general one for each code. Unknown failures become `operation_failed` with a fixed text. Argument errors name the argument, not its value, so `handle` is never repeated.
 
 **At the source.** When reading the credentials file fails, Core today puts the first line of Docker's error output into the message. The file travels as base64, which the redactor does not recognize. Core drops that text and keeps only the exit code, for the CLI too.
 
@@ -235,11 +247,11 @@ The skill stays for agents that have a shell, and is the only one of the two tha
 ## Risks / Trade-offs
 
 - [A user believes agents are sandboxed] → README and `docs/mcp.md` state the limits of D3 next to the setup steps, and advise not to give an untrusted agent a shell on the same machine.
-- [The permission list was tested on plain databases, on SQL Server 2022 only] → Task 1.1 repeats it on real branches, on 2022 and 2025, and stays in the suite. If a denied item is allowed there, stop and ask before group 2.
-- [The denials for certificates, keys and assemblies are not tested yet] → Task 1.1. If one does not hold, stop and ask, as for every promised denial.
-- [An image with owner-run modules lets the agent gain the owner's rights, and with them `BACKUP`] → Documented. `harden-credentials-file`, which ships first, protects the most valuable file. The draft `seal-pool-records` would protect the next ones.
+- [A database that lets `guest` do more than connect is refused, although `branch create` accepts it] → The error says what was found and how to change it.
+- [The setup was not run on a native Linux host, or on a copy pool that honours file modes] → Task 1.2, before group 2. Stop and ask if a step does not hold there.
+- [The setup adds 0.6 to 1.1 seconds to a create] → Accepted, measured on an emulated engine. The number is recorded, not a limit.
+- [An image with owner-run modules lets the agent gain the owner's rights, and with them `BACKUP`] → Documented. `harden-credentials-file` (archived) protects the most valuable file. The draft `seal-pool-records` would protect the next ones.
 - [A client kills the server during a create] → The folder appears together with its record, so the branch is listed and pruned after its expiry (D4).
-- [`RESTRICTED_USER` on attach, or the setup in one transaction, does not work as documented on 2022 or 2025] → Task 1.2 tests both before group 2. Stop and ask if one fails.
 - [A user has added a login to the engine and `create_branch` refuses] → The error names the login. The CLI still works, and the login can be removed.
 - [A copy that never ends keeps its branch name busy] → Restarting the engine ends it. The docs say so. Names are random, so no other branch is held up.
 - [Expired branches pile up because no one runs `branch prune`] → `status` counts them, as today, and the docs show a scheduled prune.

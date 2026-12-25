@@ -264,11 +264,11 @@ The login SHALL have no server permission beyond `public` and SHALL NOT own its 
 - **THEN** the statement fails and no file is created
 
 ### Requirement: Limits are documented
-`docs/mcp.md` SHALL state next to these guarantees where they end: code that the image runs as the database owner can run code the agent changed, with the owner's rights, `BACKUP` over pool files included; and a procedure the agent creates in a schema of the image can reach data through ownership chaining that the image denies to `public`.
+`docs/mcp.md` SHALL state next to these guarantees where they end: code that the image runs as the database owner can run code the agent changed, with the owner's rights, `BACKUP` over pool files included; a procedure the agent creates can reach data through ownership chaining that the image denies to `public`; and an event notification in the image can run its code as the database owner, never as `sysadmin`, once the branch is open.
 
-#### Scenario: Both limits are named
+#### Scenario: The limits are named
 - **WHEN** a user reads the section on what the login protects against in `docs/mcp.md`
-- **THEN** it names owner-run modules with `BACKUP`, and ownership chaining past a `DENY`
+- **THEN** it names owner-run modules with `BACKUP`, ownership chaining past a `DENY`, and event notifications
 
 ### Requirement: Other databases are closed to an agent
 The login of an agent branch MUST NOT be able to enter another database, except `master`, `tempdb`, `msdb` and a database that grants `CONNECT` to its `guest` user. The documentation SHALL state that exception.
@@ -314,31 +314,60 @@ The login of an agent branch MUST NOT be able to enter another database, except 
 - **THEN** the call fails with `error.code` "operation_failed" and a message that contains "contained database authentication", and no database, folder or login was created
 - **AND** `sqlbranch branch create dev1 --from shop` exits with code 0
 
-### Requirement: A new branch is closed until it is ready
-No login of another agent or of an image build SHALL be able to enter a new branch's database until the agent's access is complete.
+### Requirement: No one else changes a new branch before it is ready
+Until the agent's access is complete, no login of another agent or of an image build SHALL be able to change data, schema or permissions in a new branch. `docs/mcp.md` SHALL say plainly what is left: when `guest` is in `db_owner` in the image, another agent may, on every attempt, read the new branch, change its settings, take it offline or delete it before SqlBranch refuses the image.
 
-#### Scenario: Second login during a create
-- **WHEN** image `open` grants `CONNECT` and `ALTER` to `guest`, `create_branch` with `image` "open" is held after the attach, and again after the access setup (tested with a step hook), and the login of another agent branch runs `USE` on the new database each time
-- **THEN** both attempts fail, and after the create has finished the attempt succeeds
+#### Scenario: Guest may connect
+- **WHEN** image `open` grants `CONNECT` to `guest`, and the login of another agent branch tries in a loop, from before the attach until `create_branch` has finished, to insert a row, create a table, a user and a trigger, and grant a permission in the new database
+- **THEN** every attempt fails, the create succeeds, and the branch has the image's rows, objects and permissions, plus the agent's own user
+
+#### Scenario: Guest owns the database
+- **WHEN** image `guestowner` has `guest` in `db_owner`, and the login of another agent branch makes the same attempts while a client calls `create_branch` with `image` "guestowner"
+- **THEN** every attempt fails, and the call fails with `error.code` "operation_failed" and a hint that names `guest`
+- **AND** no database, folder or login of the branch is left, also when the other login set the database to single user, took it offline or dropped it
+
+#### Scenario: Connection lost during the setup
+- **WHEN** the connection that prepares the database is ended after the attach, after taking the database, after making it writable, and halfway through the access setup (tested with a step hook), while another agent's login keeps trying to enter
+- **THEN** each time the call fails, the other login changed nothing, and no database, folder or login of the branch is left
+
+### Requirement: Images that give others owner rights are refused
+`create_branch` MUST fail with "operation_failed", name what it found, and leave nothing when the image's database gives owner-like rights to others: to `guest` through any role or any permission beyond `CONNECT`; to `public` through `CONTROL`, `ALTER`, `TAKE OWNERSHIP` or `IMPERSONATE`, or a database-wide `ALTER ANY` or `CREATE`; or to a login that is not `sysadmin` through `db_owner`. `error.hint` SHALL say to change that and build the image again.
+
+#### Scenario: Guest with a role or a permission
+- **WHEN** an image has `guest` in `db_datawriter`, in a role nested in `db_owner`, or with `INSERT` on a table, and a client calls `create_branch` with it
+- **THEN** the call fails with `error.code` "operation_failed" and a message that names `guest` and the role or permission, and nothing is left
+
+#### Scenario: Public with control
+- **WHEN** an image grants `CONTROL` to `public` and a client calls `create_branch` with it
+- **THEN** the call fails in the same way and names `public` and `CONTROL`
+- **AND** `sqlbranch branch create dev1 --from` with that image exits with code 0
+
+### Requirement: Pools and images the setup cannot use
+`create_branch` MUST fail with "operation_failed" and leave nothing on a pool that ignores file modes, before it attaches a database, and with an image whose files need a version upgrade on this engine or have no log. `error.hint` SHALL say to use the managed pool in the first case and to build the image again on this engine in the second. `sqlbranch branch create` SHALL still work.
+
+#### Scenario: Folder shared from macOS
+- **WHEN** the pool is a plain folder shared from macOS, the clone mode is `copy`, and a client calls `create_branch` with `image` "shop"
+- **THEN** the call fails with `error.code` "operation_failed" and a hint that names the managed pool, and no database was attached and no folder is left
+- **AND** `sqlbranch branch create dev1 --from shop` exits with code 0
+
+#### Scenario: Image from an older SQL Server
+- **WHEN** image `old2022` was built on SQL Server 2022, the engine runs SQL Server 2025, and a client calls `create_branch` with `image` "old2022"
+- **THEN** the call fails with `error.code` "operation_failed" and a hint to build the image again on this engine, and nothing is left
 
 ### Requirement: Images with their own users and triggers
-The agent's access SHALL NOT collide with a user or role of the image. Setting it up can fire the image's database triggers, on the new files and before the agent can connect. When a trigger refuses, the image is read-only, or it does not let the new user connect, `create_branch` MUST remove what it made and fail with "operation_failed" and an `error.hint` that names that cause.
+The agent's access SHALL NOT collide with a user or role of the image. The image's database triggers SHALL NOT fire while SqlBranch sets up the branch, and SHALL afterwards be enabled or disabled as in the image. The recovery model, page verify and query store settings SHALL be the image's. When the image does not let the new user connect, `create_branch` MUST leave nothing and fail with "operation_failed" and an `error.hint` that names `CONNECT`.
 
 #### Scenario: Name already in the image
 - **WHEN** the image's database already has the user name SqlBranch picks first (tested with a fixed name source)
 - **THEN** `create_branch` succeeds with another user name, and the image's user is unchanged in the branch
 
-#### Scenario: Trigger that only records
-- **WHEN** image `audited` has an enabled database trigger on `CREATE_USER` that writes a row to `dbo.Audit`, and a client calls `create_branch` with `image` "audited"
-- **THEN** the call succeeds and `dbo.Audit` in the branch has the new row
-
-#### Scenario: Trigger that refuses
-- **WHEN** image `locked` has an enabled database trigger on `CREATE_USER` that rolls back, and a client calls `create_branch` with `image` "locked"
-- **THEN** the call fails with `error.code` "operation_failed" and a hint that names database triggers, and no database, folder or login is left
+#### Scenario: Image with triggers
+- **WHEN** image `audited` has an enabled database trigger on `CREATE_USER` that writes to `dbo.Audit`, an enabled one that rolls back, and a disabled one, and a client calls `create_branch` with `image` "audited"
+- **THEN** the call succeeds, `dbo.Audit` in the branch has no new row, and the first two triggers are enabled and the third is disabled
 
 #### Scenario: Read-only image
 - **WHEN** the database of image `frozen` is `READ_ONLY` and a client calls `create_branch` with `image` "frozen"
-- **THEN** the call fails with `error.code` "operation_failed" and a hint that says the image's database is read-only, and nothing is left
+- **THEN** the call succeeds, the agent can create a table in the branch, and the image is unchanged
 
 #### Scenario: Image that denies CONNECT
 - **WHEN** image `closed` denies `CONNECT` to `public` and a client calls `create_branch` with `image` "closed"
@@ -364,7 +393,7 @@ The engine password MUST NOT appear in any tool result, protocol message or log 
 - **THEN** the user in the string is not `sa`, and the structured content and the text block hold the same string
 
 ### Requirement: Error texts hold no raw diagnostics
-`error.message`, `error.hint` and `warnings` SHALL be the tool server's own texts, chosen by error code and cause, and hold only values approved for them, such as image names, limits, commands and names of added logins. They MUST NOT contain text from the engine or Docker, or repeat the `handle` argument. `handle` and `connectionString` of a successful result SHALL be returned unchanged.
+`error.message`, `error.hint` and `warnings` SHALL be the tool server's own texts, chosen by error code and cause, and hold only values approved for them, such as image names, limits, commands, names of added logins, and the roles and permissions a check found. They MUST NOT contain text from the engine or Docker, or repeat the `handle` argument. `handle` and `connectionString` of a successful result SHALL be returned unchanged.
 
 #### Scenario: Handle is returned whole
 - **WHEN** a client calls `create_branch` and then `get_connection_string` with `branch.handle` from the structured content, and again with the one from the text block

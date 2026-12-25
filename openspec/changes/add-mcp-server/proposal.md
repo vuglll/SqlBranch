@@ -4,7 +4,7 @@
 
 An AI agent that needs a database today gets one through the shell: the agent skill tells it to run `sqlbranch` commands, and nothing but the skill's text keeps it inside its own branches. This change implements feature F7 (`add-mcp-server`) of release 0.3 in `docs/roadmap.md`: a tool server that hands out short-lived branches, with limits the server enforces.
 
-Prerequisite, checked 2026-12-24: "0.2 archived (agent skill)" is met. `add-test-fixtures` was archived 2026-11-18 (`openspec/changes/archive/2026-11-18-add-test-fixtures/`), and labels, time limits and the skill are in the main specs. `harden-credentials-file` must be archived first: an agent that gains the owner's rights in its branch could otherwise overwrite the engine's password file. There is no spike gate. Facts and sources are in [the research note](../../../docs/research/2026-12-24-mcp-server-facts.md).
+Prerequisite, checked 2026-12-24: "0.2 archived (agent skill)" is met. `add-test-fixtures` was archived 2026-11-18 (`openspec/changes/archive/2026-11-18-add-test-fixtures/`), and labels, time limits and the skill are in the main specs. `harden-credentials-file`, which keeps an agent with owner rights away from the engine's password file, was archived 2026-12-25. The gate of task group 1 was passed the same day with the setup in design D3. Facts and sources are in [the research note](../../../docs/research/2026-12-24-mcp-server-facts.md).
 
 ## What Changes
 
@@ -21,6 +21,8 @@ Prerequisite, checked 2026-12-24: "0.2 archived (agent skill)" is met. `add-test
 
 - If the image has a module that runs as the database owner and calls other code, the agent can change that code and gain the owner's rights in its branch. That includes `BACKUP`, which can overwrite pool files such as another branch's record.
 - What an image denies to `public` is not a wall. A procedure the agent creates can reach such data through ownership chaining.
+- If the image has `guest` in `db_owner`, another agent may, on every attempt, read the new branch, change its settings, take it offline or delete it before SqlBranch refuses the image. It can never change data, schema or permissions, and the create fails.
+- An event notification in the image can run its code as the database owner, not as `sysadmin`.
 - An agent that also has a shell can run `sqlbranch` or `docker` itself.
 - Databases that let `guest` connect stay open to it, and it can fill the pool or slow the engine.
 - Its triggers run with the rights of whoever fires them, so opening an agent's branch as `sa` runs the agent's code as `sa`.
@@ -35,7 +37,7 @@ Prerequisite, checked 2026-12-24: "0.2 archived (agent skill)" is met. `add-test
 
 ### Modified Capabilities
 
-- `branches`: remove and prune take care of an agent branch's login, and reset refuses agent branches.
+- `branches`: remove and prune take care of an agent branch's login and of a database that another login holds, and reset refuses agent branches.
 - `engine`: `status` reports agent logins without a branch and files of unfinished agent creates and removals.
 - `cli-output`: `mcp` is the one command that does not print a result document and that reads standard input.
 - `agent-skill`: the skill points to the tools when they are available.
@@ -45,8 +47,9 @@ Prerequisite, checked 2026-12-24: "0.2 archived (agent skill)" is met. `add-test
 - `SqlBranch.Cli`: the new command and the SDK reference. Publish size grows by about 2.2 MiB, and two `Microsoft.Extensions.*` abstractions packages move from 10.0.15 to 11.0.1. `SqlBranch.Testing` gets no new dependency.
 - `SqlBranch.Core`: an optional guard and login step in create, remove, prune and status, and a refusal in reset. No change to pool formats, `branch.json` fields, error codes or settings. The JSON of `branch prune` gets one new list, `removedLogins`.
 - Pool formats 1 and 2 both work. The server never upgrades a pool.
-- `create_branch` refuses an image that is read-only, denies `CONNECT` to `public`, or has triggers that refuse the setup. The CLI still branches it.
-- `create_branch` also refuses while the engine has a login that someone added and that is not a `sysadmin`. Such a login could own the database inside an image and enter a new branch before its setup is done. The error names the logins to remove. It refuses for the same reason while `contained database authentication` is on, which SqlBranch never does. The CLI checks neither.
+- `create_branch` refuses an image that denies `CONNECT` to `public`, gives `guest` more than `CONNECT`, or gives owner-like rights to `public` or to a login that is not a `sysadmin`. It refuses an image whose files need a version upgrade on this engine: build the image again there. It refuses a pool that ignores file modes, such as a folder shared from macOS: use the managed pool. The CLI still makes ordinary branches in all these cases.
+- An agent branch takes 0.6 to 1.1 seconds longer to create than an ordinary one, measured on an emulated engine.
+- `create_branch` also refuses while the engine has a login that someone added and that is not a `sysadmin`. Such a login could match a user inside an image and have that user's rights in the agent's branch. The error names the logins to remove. It refuses for the same reason while `contained database authentication` is on, which SqlBranch never does. The CLI checks neither.
 - `master` gets a small table with one row per agent login.
 - When reading the engine credentials fails, the CLI's message no longer quotes Docker's error output.
 - On a format-2 pool the tools refuse an image that has no version yet, instead of giving it one as `branch create` does.
