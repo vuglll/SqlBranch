@@ -95,6 +95,9 @@ documentation.
 | `CREATE DATABASE ... FOR ATTACH` accepts `WITH RESTRICTED_USER`. Then only members of `db_owner`, `dbcreator` and `sysadmin` can connect; others are refused (checked 2026-12-25) | https://learn.microsoft.com/en-us/sql/t-sql/statements/create-database-transact-sql |
 | `CREATE LOGIN` takes part in a transaction and is rolled back with it. The page for `DROP LOGIN` does not say (checked 2026-12-25) | https://learn.microsoft.com/en-us/sql/t-sql/statements/create-login-transact-sql |
 | `HAS_DBACCESS` returns 1 when the caller has access to a database and 0 when not, also for an offline one. The page does not mention `DENY CONNECT` or restricted access (checked 2026-12-25) | https://learn.microsoft.com/en-us/sql/t-sql/functions/has-dbaccess-transact-sql |
+| `IS_SRVROLEMEMBER` returns 1 for a member, 0 for another login, and `NULL` when the login is not valid or cannot be read (checked 2026-12-25) | https://learn.microsoft.com/en-us/sql/t-sql/functions/is-srvrolemember-transact-sql |
+| Logins made from a certificate or an asymmetric key cannot connect. Without a chosen `SID`, SQL Server assigns one based on a GUID (checked 2026-12-25) | https://learn.microsoft.com/en-us/sql/t-sql/statements/create-login-transact-sql |
+| With `contained database authentication` off, contained databases cannot be attached. With it on, users can connect without a login (checked 2026-12-25; the page does not state the default) | https://learn.microsoft.com/en-us/sql/database-engine/configure-windows/contained-database-authentication-server-configuration-option |
 | `CREATE LOGIN` accepts a chosen `SID`, 16 bytes for a SQL login | https://learn.microsoft.com/en-us/sql/t-sql/statements/create-login-transact-sql |
 | A new password does not disturb connections that are already open | https://learn.microsoft.com/en-us/sql/t-sql/statements/alter-login-transact-sql |
 
@@ -189,7 +192,7 @@ by the Microsoft note above the agent's code would run as the owner. SQL Server
 | The permission lists on a real SqlBranch branch, on SQL Server 2022 and 2025, on both pool formats | Task 1.1, an integration test that stays |
 | That `flock` is in the engine image, and that a script and its `cp` hold the lock until they end, also after the client is killed | Task 2.1 |
 | Whether `guest` can be a member of `db_owner`, and who can then enter a restricted database | Task 1.2 |
-| Which SID `dbo` has right after an attach, when the image's owner matches a login on the engine | Task 1.2 |
+| Which logins a clean 2022 and 2025 engine has, with their SIDs, and which are in `sysadmin` | Task 1.2 |
 | That an attach with `RESTRICTED_USER` never lets another login in, with `guest` enabled, on 2022 and 2025 | Task 1.2 |
 | That `CREATE USER`, `ALTER ROLE`, `GRANT` and `DENY` roll back together | Task 1.2 |
 | What `HAS_DBACCESS` says, asked as the login, for `DENY CONNECT`, a disabled login and a restricted database | Task 1.2 |

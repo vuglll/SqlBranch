@@ -483,7 +483,8 @@ under a login that stays valid raised most of the review findings.
 - After a lost SQL session another reset may have run. The login's SID does not
   show that, so a reset needs its own attempt ID before it restores anything.
 - An image that cannot be used should be refused before the old database is
-  dropped. Owners in the new files can only be read after an attach.
+  dropped. That includes the check for added logins, which has to run before
+  the new files are attached.
 - A `cp` of a killed reset can still write into the files of the next one.
 - A management record must not be added for a login that already exists.
 - The image's triggers run as `sa` during the setup, and a new image version
