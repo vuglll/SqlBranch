@@ -30,9 +30,9 @@ By hand, on throwaway containers with the SqlBranch label. Two pools: `loop-xfs`
 
 ## 4. Repair before builds that run SQL
 
-- [ ] 4.1 Run repair and check in `ImageBuilder` before the first script, only when the build has scripts, and in `BacpacBuilder` before SqlPackage. Print the warning through the existing progress callbacks. Verify: unit tests that the repair comes after the re-read of the format and before any user SQL, that a backup build without scripts makes no extra call, and the scenario "Build on such a pool".
-- [ ] 4.2 Add integration tests for "Script backs up over the password file" and "Build repairs a pool without init", on a thin and a copy pool. Verify: green with `SQLBRANCH_IT=1`; both tests fail when the repair call is taken out.
-- [ ] 4.3 Add "What a build script can still do" to the script section of `docs/images.md`, and an entry to `CHANGELOG.md` under 0.3.0: what changed, that existing pools repair themselves, and that `init` from 0.2.x can undo it when the engine container is missing. Verify: the limits match the list in the design.
+- [x] 4.1 Run repair and check in `ImageBuilder` before the first script, only when the build has scripts, and in `BacpacBuilder` before SqlPackage. Print the warning through the existing progress callbacks. Verify: unit tests that the repair comes after the re-read of the format and before any user SQL, that a backup build without scripts makes no extra call, and the scenario "Build on such a pool".
+- [ ] 4.2 Add integration tests for "Script backs up over the password file" and "Build repairs a pool without init", on a thin and a copy pool. Verify: green with `SQLBRANCH_IT=1`; both tests fail when the repair call is taken out. Not ticked (2026-12-25): without the build's repair call only the "without init" test fails; on a freshly initialized pool `init` has already protected the file, so the other test fails only when the whole protection is removed.
+- [x] 4.3 Add "What a build script can still do" to the script section of `docs/images.md`, and an entry to `CHANGELOG.md` under 0.3.0: what changed, that existing pools repair themselves, and that `init` from 0.2.x can undo it when the engine container is missing. Verify: the limits match the list in the design.
 
 ## 5. Integration checks
 
