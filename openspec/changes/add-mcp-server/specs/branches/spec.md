@@ -14,22 +14,34 @@ When `branch reset`, with or without `--latest`, resets a branch created by `sql
 - **THEN** the command exits with code 0, and connections succeed again afterwards
 
 ### Requirement: A failed reset of an agent branch can be repeated
-A reset of an agent branch that fails or is cancelled MUST leave the login able to connect again. Before the old database is dropped the branch SHALL be recorded as `broken`; when that record cannot be written, the command MUST exit with code 1 and leave the branch and its data unchanged.
+A reset of an agent branch SHALL record `broken` before it drops the old database, and SHALL clear it only when the agent's access is complete and checked, or when it stops before the drop. When `broken` cannot be written, the command MUST exit with code 1 and drop nothing. The access SHALL be set up completely or not at all. Until a later reset succeeds, the login MUST NOT be able to enter a new database whose setup failed.
 
 #### Scenario: Record cannot be written
 - **WHEN** writing the `broken` state of `agent-0000000b` fails (tested with a fake runtime) during `sqlbranch branch reset agent-0000000b`
 - **THEN** the command exits with code 1, no database is dropped, and the agent's connection string still works
 
-#### Scenario: Access setup fails after the attach
-- **WHEN** the new database is attached and giving the login access to it fails (tested with a fake connector)
-- **THEN** the command exits with code 1, `sqlbranch branch list` shows the branch as `broken`, and a second reset exits with code 0
+#### Scenario: Stopped before the drop
+- **WHEN** closing the old database fails after `broken` was written (tested with a fake connector)
+- **THEN** the command exits with code 1, `sqlbranch branch list` shows the branch as `online` with its data, and the agent's connection string still works
+
+#### Scenario: Setup stops halfway
+- **WHEN** the image's new version has a database trigger that rolls back on `DENY_DATABASE`, which comes after the roles were granted, and the user runs `sqlbranch branch reset agent-0000000b --latest`
+- **THEN** the command exits with code 1, `sqlbranch branch list` shows the branch as `broken`, the new database has no user for the login, and a connection with the agent's string cannot enter it
+
+#### Scenario: Killed at any step
+- **WHEN** the process dies, or loses its SQL session, after each step of the reset in turn (tested with a fake runtime and connector), and the user then runs `sqlbranch branch reset agent-0000000b`
+- **THEN** the second reset exits with code 0 and the agent's connection string works
+
+#### Scenario: Killed while the old database is still there
+- **WHEN** the process dies after the login was disabled and before `broken` was written, and a client calls `get_connection_string`
+- **THEN** the call succeeds, the string works, and the branch keeps its data
 
 #### Scenario: Foreign login has the name
 - **WHEN** an administrator replaced the login of `agent-0000000b` with one of the same name, and the user runs `sqlbranch branch reset agent-0000000b`
 - **THEN** the command exits with code 1 with `error.code` "operation_failed", names the login, and the branch and that login are unchanged
 
 ### Requirement: Removing an agent branch removes its login
-`branch rm` and `branch prune` SHALL remove the database and login of an agent branch before its record. When the login cannot be removed, the command MUST exit with code 1, name the login and keep the record, so that running it again finishes the removal. SqlBranch MUST NOT change or remove a login unless its name and its security ID both match the branch's record.
+`branch rm` and `branch prune` SHALL remove the database and login of an agent branch before its record. When the login cannot be removed, the command MUST exit with code 1, name the login and keep the record, so that running it again finishes the removal. SqlBranch MUST NOT change or remove a login unless its name and its full SID both match the branch's record, or the management record when the branch is gone.
 
 #### Scenario: Prune an expired agent branch
 - **WHEN** the clone mode is `thin` or `copy`, agent branch `agent-0000000a` has expired, a connection with the agent's string is open, and the user runs `sqlbranch branch prune`
@@ -50,16 +62,35 @@ A reset of an agent branch that fails or is cancelled MUST leave the login able 
 - **THEN** no login is read, changed or removed
 
 ### Requirement: Prune removes leftover agent logins
-`branch prune` SHALL also remove a login that SqlBranch created for an agent branch whose record no longer exists, unless a command is working on that branch name, and SHALL list its name in `removedLogins` in the JSON document. It MUST leave a login alone when only its name matches.
+`branch prune` SHALL also drop the login of an agent branch that is gone, and list it in `removedLogins` in the JSON document. It SHALL do so only when SqlBranch's own management record of the login, kept outside the branch's folder, holds the same name and the same full SID, and, while it holds the branch's lock, there is no branch record, folder or database of that name. A record it cannot read counts as present.
 
 #### Scenario: Branch removed by an old client
 - **WHEN** SqlBranch 0.2.2 removed agent branch `agent-0000000c` and left its login (tested by deleting the branch without its login), and the user runs `sqlbranch branch prune --format json`
 - **THEN** the command exits with code 0, `removed` is empty, and `removedLogins` lists the login
 
-#### Scenario: Someone else's login
-- **WHEN** an administrator created login `sqlbranch_mcp_agent-0000000d` and no such branch exists
-- **THEN** `sqlbranch branch prune` exits with code 0 and the login still exists
+#### Scenario: Record lost, database still attached
+- **WHEN** `branch.json` of agent branch `agent-0000000c` was deleted and its database is attached, and the user runs `sqlbranch branch prune`
+- **THEN** the login is not changed, a warning names it, and a connection with the agent's string still works
+
+#### Scenario: Record cannot be read
+- **WHEN** `branch.json` of agent branch `agent-0000000c` holds text that is not JSON, or reading it fails (tested with a fake runtime), and the user runs `sqlbranch branch prune`
+- **THEN** the login is not changed
 
 #### Scenario: Create in progress
 - **WHEN** `create_branch` is running for `agent-0000000e` and the user runs `sqlbranch branch prune`
 - **THEN** the login of `agent-0000000e` is not removed and the create succeeds
+
+### Requirement: Prune reports logins it does not drop
+A login whose name starts with `sqlbranch_mcp_` and that belongs to no agent branch, but fails a check above, MUST NOT be changed by `branch prune`; a warning SHALL name it. When a login that passes the checks cannot be dropped, `branch prune` SHALL go on, list it in `failed` and exit with code 1.
+
+#### Scenario: Someone else's login
+- **WHEN** an administrator created login `sqlbranch_mcp_agent-0000000d`, and neither such a branch nor a management record exists
+- **THEN** `sqlbranch branch prune` exits with code 0, a warning names the login, and it still exists
+
+#### Scenario: Replaced login
+- **WHEN** agent branch `agent-0000000c` is gone, its management record is there, and an administrator replaced the login with one whose SID differs only in the last byte
+- **THEN** `sqlbranch branch prune` exits with code 0, a warning names the login, and it still exists
+
+#### Scenario: Login cannot be dropped
+- **WHEN** dropping the leftover login of `agent-0000000c` fails (tested with a fake connector) and the user runs `sqlbranch branch prune --format json`
+- **THEN** the command exits with code 1, `failed` has an entry whose `name` is the login, and the next prune tries again

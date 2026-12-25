@@ -89,8 +89,11 @@ documentation.
 | Triggers run with the rights of whoever fires them, so a trigger planted in a database runs as `sa` when `sa` fires it | https://learn.microsoft.com/en-us/sql/relational-databases/triggers/manage-trigger-security |
 | A login that is logged in, or that owns a database, cannot be dropped | https://learn.microsoft.com/en-us/sql/t-sql/statements/drop-login-transact-sql |
 | `db_ddladmin` can create certificates, keys and assemblies. Its members "can potentially elevate their privileges by manipulating code that might get executed under high privileges" | https://learn.microsoft.com/en-us/sql/relational-databases/security/authentication-access/database-level-roles |
-| `BACKUP CERTIFICATE` writes a file on the server and needs rights on the certificate only | https://learn.microsoft.com/en-us/sql/t-sql/statements/backup-certificate-transact-sql |
+| `BACKUP CERTIFICATE` writes a file on the server. For the public part, some permission on the certificate is enough, if `VIEW` is not denied | https://learn.microsoft.com/en-us/sql/t-sql/statements/backup-certificate-transact-sql |
 | `CREATE_USER`, `ADD_ROLE_MEMBER`, `GRANT_DATABASE` and `DENY_DATABASE` can fire triggers of the database. The events for creating, altering and dropping databases and logins have server scope only | https://learn.microsoft.com/en-us/sql/relational-databases/triggers/ddl-events |
+| `VIEW DEFINITION` and `REFERENCES` on a certificate are implied by the same permission on the database, and `CONTROL` on the certificate covers all of them (checked 2026-12-25) | https://learn.microsoft.com/en-us/sql/t-sql/statements/deny-certificate-permissions-transact-sql |
+| `CREATE DATABASE ... FOR ATTACH` accepts `WITH RESTRICTED_USER`. Then only members of `db_owner`, `dbcreator` and `sysadmin` can connect; others are refused (checked 2026-12-25) | https://learn.microsoft.com/en-us/sql/t-sql/statements/create-database-transact-sql |
+| `HAS_DBACCESS` returns 1 when the caller has access to a database and 0 when not, also for an offline one. The page does not mention `DENY CONNECT` or restricted access (checked 2026-12-25) | https://learn.microsoft.com/en-us/sql/t-sql/functions/has-dbaccess-transact-sql |
 | `CREATE LOGIN` accepts a chosen `SID`, 16 bytes for a SQL login | https://learn.microsoft.com/en-us/sql/t-sql/statements/create-login-transact-sql |
 | A new password does not disturb connections that are already open | https://learn.microsoft.com/en-us/sql/t-sql/statements/alter-login-transact-sql |
 
@@ -183,8 +186,13 @@ by the Microsoft note above the agent's code would run as the owner. SQL Server
 | Question | Settled by |
 |---|---|
 | The permission lists on a real SqlBranch branch, on SQL Server 2022 and 2025, on both pool formats | Task 1.1, an integration test that stays |
+| That an attach with `RESTRICTED_USER` never lets another login in, with `guest` enabled, on 2022 and 2025 | Task 1.2 |
+| That `CREATE USER`, `ALTER ROLE`, `GRANT` and `DENY` roll back together | Task 1.2 |
+| What `HAS_DBACCESS` says, asked as the login, for `DENY CONNECT`, a disabled login and a restricted database | Task 1.2 |
+| That `DENY CONTROL` on a certificate of the image stops its export despite `VIEW DEFINITION` on the database | Task 1.1 |
+| Ownership chaining past a `DENY`, and owner-run modules that run the agent's code. Expected to work; both are documented limits | Task 1.1 |
 | Whether denying certificates, keys and assemblies to the user holds against `db_ddladmin`, with a valid assembly | Task 1.1 |
-| That reading `sys.database_principals` from `master`, and the server-level statements, fire no trigger the agent made. Documented, not run | Task 1.1 |
-| The mode of `branch.json` | Task 1.1 |
+| That reading `sys.database_principals` from `master`, and the server-level statements, fire no trigger the agent made. Documented, not run | Task 2.8 |
+| The mode of `branch.json` | Task 1.2 |
 | The tools inside a real Claude Code session, and the working directory it uses | Task 5.2 |
 | Docker Desktop for Windows | Not planned here |
