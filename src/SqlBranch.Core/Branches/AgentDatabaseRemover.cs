@@ -71,7 +71,9 @@ internal sealed class RemovalDeadline(TimeProvider time, TimeSpan limit)
 /// <param name="Name">The database's name.</param>
 /// <param name="State">Its <c>state_desc</c>.</param>
 /// <param name="IsBranchs">It has the branch's name, or its primary file is the branch's own primary file.</param>
-internal sealed record FolderDatabase(int Id, string Name, string State, bool IsBranchs);
+/// <param name="PrimaryFile">The catalog path of file 1, if present.</param>
+/// <param name="FolderFile">A catalog path that places the database in the branch folder.</param>
+internal sealed record FolderDatabase(int Id, string Name, string State, bool IsBranchs, string? PrimaryFile, string FolderFile);
 
 /// <summary>The databases that hold files of a branch, and which of them are the branch's (design D4).</summary>
 internal static class BranchDatabases
@@ -93,15 +95,17 @@ internal static class BranchDatabases
         foreach (var database in rows.GroupBy(r => Convert.ToInt32(r["id"], CultureInfo.InvariantCulture)))
         {
             var files = database.Select(r => (Id: Convert.ToInt32(r["file_id"], CultureInfo.InvariantCulture), Path: (string)r["path"]!)).ToArray();
-            if (!files.Any(f => f.Path.StartsWith(folder, StringComparison.Ordinal)))
+            var folderFile = files.FirstOrDefault(f => f.Path.StartsWith(folder, StringComparison.Ordinal)).Path;
+            if (folderFile is null)
             {
                 continue;
             }
 
             var name = (string)database.First()["name"]!;
+            var primaryFile = files.FirstOrDefault(f => f.Id == 1).Path;
             var ours = string.Equals(name, branch, StringComparison.Ordinal) ||
-                (primaryPath is not null && files.Any(f => f.Id == 1 && string.Equals(f.Path, primaryPath, StringComparison.Ordinal)));
-            found.Add(new FolderDatabase(database.Key, name, (string)database.First()["state"]!, ours));
+                (primaryPath is not null && string.Equals(primaryFile, primaryPath, StringComparison.Ordinal));
+            found.Add(new FolderDatabase(database.Key, name, (string)database.First()["state"]!, ours, primaryFile, folderFile));
         }
 
         return found;
@@ -121,6 +125,8 @@ internal static class BranchDatabases
 /// </summary>
 internal sealed class AgentDatabaseRemover(IEngineConnector connector, EngineEndpoint endpoint, string password, TimeProvider? time = null)
 {
+    private const int DatabaseChanged = 51000;
+
     public static readonly TimeSpan Pause = TimeSpan.FromMilliseconds(200);
 
     /// <summary>
@@ -133,7 +139,7 @@ internal sealed class AgentDatabaseRemover(IEngineConnector connector, EngineEnd
     public static string HoldersStatement(int databaseId) =>
         "SELECT DISTINCT l.request_session_id FROM sys.dm_tran_locks AS l JOIN sys.dm_exec_sessions AS s ON s.session_id = l.request_session_id " +
         $"WHERE l.resource_type = N'DATABASE' AND l.resource_database_id = {databaseId.ToString(CultureInfo.InvariantCulture)} " +
-        "AND s.is_user_process = 1 AND l.request_session_id <> @@SPID;";
+        "AND l.request_status = N'GRANT' AND s.is_user_process = 1 AND l.request_session_id <> @@SPID;";
 
     /// <summary>The logins of the user sessions, other than the asking one, that are in the database or hold a lock on it.</summary>
     public static string LoginsStatement(int databaseId)
@@ -147,14 +153,40 @@ internal sealed class AgentDatabaseRemover(IEngineConnector connector, EngineEnd
     private readonly TimeProvider _time = time ?? TimeProvider.System;
 
     /// <summary>One batch: the check that the session still holds the single-user database, and the <c>KILL</c>.</summary>
-    public static string KillStatement(int databaseId, int sessionId)
+    private static string KillStatement(FolderDatabase database, int sessionId)
     {
-        var id = databaseId.ToString(CultureInfo.InvariantCulture);
         var session = sessionId.ToString(CultureInfo.InvariantCulture);
-        return "BEGIN TRY IF EXISTS (SELECT 1 FROM sys.databases AS d JOIN sys.dm_tran_locks AS l ON l.resource_database_id = d.database_id " +
+        return CheckDatabase(database) +
+            "BEGIN TRY IF EXISTS (SELECT 1 FROM sys.databases AS d JOIN sys.dm_tran_locks AS l ON l.resource_database_id = d.database_id " +
             "JOIN sys.dm_exec_sessions AS s ON s.session_id = l.request_session_id " +
-            $"WHERE d.database_id = {id} AND d.user_access = 1 AND l.resource_type = N'DATABASE' AND l.request_session_id = {session} AND s.is_user_process = 1) " +
-            $"KILL {session}; END TRY BEGIN CATCH END CATCH;";
+            $"WHERE {DatabaseIdentity(database)} AND d.user_access = 1 " +
+            $"AND l.resource_type = N'DATABASE' AND l.request_status = N'GRANT' AND l.request_session_id = {session} AND s.is_user_process = 1) " +
+            $"KILL {session}; END TRY BEGIN CATCH IF ERROR_NUMBER() <> 6106 THROW; END CATCH;";
+    }
+
+    private static string CheckDatabase(FolderDatabase database) =>
+        $"IF NOT EXISTS (SELECT 1 FROM sys.databases AS d WHERE {DatabaseIdentity(database)}) " +
+        $"THROW {DatabaseChanged.ToString(CultureInfo.InvariantCulture)}, 'The database changed during removal.', 1; ";
+
+    /// <summary>
+    /// The eviction's check: the name still belongs to the database that was found. It reads no catalog view on purpose. A batch
+    /// with <c>ALTER DATABASE</c> is compiled each time, and with the full check in it that took long enough for an ended holder
+    /// to reconnect and take the single-user database back, every time.
+    /// </summary>
+    private static string CheckName(FolderDatabase database) =>
+        $"IF ISNULL(DB_ID({Quoting.Literal(database.Name)}), 0) <> {database.Id.ToString(CultureInfo.InvariantCulture)} " +
+        $"THROW {DatabaseChanged.ToString(CultureInfo.InvariantCulture)}, 'The database changed during removal.', 1; ";
+
+    private static string DatabaseIdentity(FolderDatabase database)
+    {
+        // Compare catalog names and paths exactly, independent of the server collation.
+        var primary = database.PrimaryFile is { } path ? $"= CONVERT(varbinary(max), {Quoting.Literal(path)})" : "IS NULL";
+        return $"d.database_id = {database.Id.ToString(CultureInfo.InvariantCulture)} " +
+            $"AND CONVERT(varbinary(max), d.name) = CONVERT(varbinary(max), {Quoting.Literal(database.Name)}) " +
+            "AND (SELECT CONVERT(varbinary(max), f.physical_name) FROM sys.master_files AS f " +
+            $"WHERE f.database_id = d.database_id AND f.file_id = 1) {primary} " +
+            "AND EXISTS (SELECT 1 FROM sys.master_files AS f WHERE f.database_id = d.database_id " +
+            $"AND CONVERT(varbinary(max), f.physical_name) = CONVERT(varbinary(max), {Quoting.Literal(database.FolderFile)}))";
     }
 
     /// <summary>
@@ -184,7 +216,7 @@ internal sealed class AgentDatabaseRemover(IEngineConnector connector, EngineEnd
                 immediately = false;
                 try
                 {
-                    session ??= await RunAsync(deadline, t => connector.ConnectAsync(endpoint, password, t), cancellationToken).ConfigureAwait(false);
+                    session ??= await RunAsync(deadline, t => connector.ConnectKeptAsync(endpoint, password, t), cancellationToken).ConfigureAwait(false);
                     var open = session;
                     var found = await RunAsync(deadline, t => BranchDatabases.FindAsync(open, branch, primaryPath, t), cancellationToken).ConfigureAwait(false);
                     var others = found.Where(d => !d.IsBranchs).ToArray();
@@ -206,6 +238,10 @@ internal sealed class AgentDatabaseRemover(IEngineConnector connector, EngineEnd
                         await DropAsync(open, database, deadline, cancellationToken).ConfigureAwait(false);
                     }
                 }
+                catch (EngineSqlException ex) when (ex.Has(DatabaseChanged) && !ex.OutcomeUnknown)
+                {
+                    // The catalog changed between discovery and the statement. Start discovery again.
+                }
                 catch (NotTheBranchsException ex)
                 {
                     throw new SqlBranchException(ErrorCodes.OperationFailed, ex.Message);
@@ -223,7 +259,8 @@ internal sealed class AgentDatabaseRemover(IEngineConnector connector, EngineEnd
 
                     // A holder takes the single-user database again within milliseconds, so the eviction is tried again right
                     // after its session was ended. Only once, so that a round that ends one without success still pauses.
-                    (session, var ended) = await EndHoldersAsync(branch, primaryPath, seen, deadline, cancellationToken).ConfigureAwait(false);
+                    (session, var ended, var holderFailure) = await EndHoldersAsync(branch, primaryPath, seen, deadline, cancellationToken).ConfigureAwait(false);
+                    last = holderFailure ?? last;
                     immediately = ended && !afterKill;
                 }
 
@@ -249,35 +286,37 @@ internal sealed class AgentDatabaseRemover(IEngineConnector connector, EngineEnd
         // An offline or unrecovered database cannot be altered, and nobody can use it.
         if (database.State is "ONLINE" or "EMERGENCY")
         {
-            await ExecuteAsync(session, $"ALTER DATABASE {name} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;", deadline, cancellationToken).ConfigureAwait(false);
+            await ExecuteAsync(session, $"{CheckName(database)}ALTER DATABASE {name} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;", deadline, cancellationToken).ConfigureAwait(false);
         }
 
-        await ExecuteAsync(session, $"DROP DATABASE {name};", deadline, cancellationToken).ConfigureAwait(false);
+        await ExecuteAsync(session, $"{CheckDatabase(database)}DROP DATABASE {name};", deadline, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
     /// After an eviction or a drop that failed: looks the database up again, on a new session, and ends each session that
     /// still holds it while it is <c>SINGLE_USER</c>. Notes the logins that are in it. Returns that session for the next try, and whether there was a holder.
     /// </summary>
-    private async Task<(IEngineSession? Session, bool Ended)> EndHoldersAsync(
+    private async Task<(IEngineSession? Session, bool Ended, Exception? Failure)> EndHoldersAsync(
         string branch, string? primaryPath, Seen seen, RemovalDeadline deadline, CancellationToken cancellationToken)
     {
         IEngineSession? session = null;
         var ended = false;
+        var returned = false;
         try
         {
             if (deadline.Expired)
             {
-                return (null, false);
+                return (null, false, null);
             }
 
-            session = await RunAsync(deadline, t => connector.ConnectAsync(endpoint, password, t), cancellationToken).ConfigureAwait(false);
+            session = await RunAsync(deadline, t => connector.ConnectKeptAsync(endpoint, password, t), cancellationToken).ConfigureAwait(false);
             var open = session;
             var found = await RunAsync(deadline, t => BranchDatabases.FindAsync(open, branch, primaryPath, t), cancellationToken).ConfigureAwait(false);
             if (found.Any(d => !d.IsBranchs))
             {
                 // The next round says which, and drops nothing.
-                return (session, false);
+                returned = true;
+                return (session, false, null);
             }
 
             foreach (var database in found)
@@ -286,32 +325,32 @@ internal sealed class AgentDatabaseRemover(IEngineConnector connector, EngineEnd
                 var holders = await RunAsync(deadline, t => open.QueryAsync(HoldersStatement(database.Id), t), cancellationToken).ConfigureAwait(false);
                 foreach (var holder in holders)
                 {
-                    try
-                    {
-                        await ExecuteAsync(open, KillStatement(database.Id, Convert.ToInt32(holder[0], CultureInfo.InvariantCulture)), deadline, cancellationToken)
-                            .ConfigureAwait(false);
-                        ended = true;
-                    }
-                    catch (EngineSqlException gone) when (!gone.OutcomeUnknown)
-                    {
-                        // It left on its own; the others still have to be ended.
-                        ended = true;
-                    }
+                    await ExecuteAsync(open, KillStatement(database, Convert.ToInt32(holder[0], CultureInfo.InvariantCulture)), deadline, cancellationToken)
+                        .ConfigureAwait(false);
+                    ended = true;
                 }
             }
 
-            return (session, ended);
+            returned = true;
+            return (session, ended, null);
+        }
+        catch (EngineSqlException ex) when (ex.Has(DatabaseChanged) && !ex.OutcomeUnknown)
+        {
+            returned = true;
+            return (session, false, null);
         }
 #pragma warning disable CA1031 // The next round starts over, until the deadline.
-        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
 #pragma warning restore CA1031
         {
-            if (session is not null)
+            return (null, false, ex);
+        }
+        finally
+        {
+            if (!returned && session is not null)
             {
                 await session.DisposeAsync().ConfigureAwait(false);
             }
-
-            return (null, false);
         }
     }
 

@@ -10,7 +10,7 @@ namespace SqlBranch.Core.Branches;
 /// <summary>
 /// Steps 1 to 9 of design D3 of add-mcp-server. The clone's files are not writable for the engine when they are attached,
 /// <c>sa</c> takes the database for itself and checks who may act as its owner, and only then makes it writable, gives
-/// the agent its access with the image's database triggers off, and opens it. A branch whose setup fails is dropped.
+/// the agent its access with the image's database triggers off, and opens it. If setup fails, it tries to remove the database.
 /// </summary>
 internal sealed class AgentBranchSetup(
     IEngineConnector connector,
@@ -22,7 +22,7 @@ internal sealed class AgentBranchSetup(
     /// <summary>The names of the steps, as <see cref="AfterStep"/> sees them.</summary>
     public static readonly IReadOnlyList<string> StepNames = ["attach", "take", "check", "writable", "options", "access", "open"];
 
-    /// <summary>How long <c>MULTI_USER</c> is repeated while another login holds the single slot.</summary>
+    /// <summary>How long the opening step may run, including retries.</summary>
     public static readonly TimeSpan OpenLimit = TimeSpan.FromSeconds(10);
 
     /// <summary>
@@ -74,8 +74,8 @@ internal sealed class AgentBranchSetup(
 
     /// <summary>
     /// Attaches the cloned files of <paramref name="branch"/> and returns the name of the agent's user in it, with the database
-    /// open. <paramref name="createLogin"/> makes the agent's login and returns its name. On any failure the database is dropped
-    /// within <paramref name="cleanup"/> and the failure is thrown.
+    /// open. <paramref name="createLogin"/> makes the agent's login and returns its name. On failure it tries to remove the
+    /// database within <paramref name="cleanup"/> and throws the failure with details of anything left.
     /// </summary>
     public async Task<string> RunAsync(
         string branch, ImageManifest manifest, Func<CancellationToken, Task<string>> createLogin, RemovalDeadline cleanup, CancellationToken cancellationToken)
@@ -97,23 +97,41 @@ internal sealed class AgentBranchSetup(
         var paths = string.Join(' ', manifest.Files.Select(f => Quoting.Shell($"{data}/{f.FileName}")));
         await ModeAsync("440", paths, cancellationToken).ConfigureAwait(false);
 
-        var session = await connector.ConnectAsync(endpoint, password, cancellationToken).ConfigureAwait(false);
+        var session = await connector.ConnectKeptAsync(endpoint, password, cancellationToken).ConfigureAwait(false);
         var run = new Run(session, branch);
         try
         {
-            return await StepsAsync(run, manifest, data, paths, createLogin, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                return await StepsAsync(run, manifest, data, paths, createLogin, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                // Release the single-user slot before undo looks for the database.
+                await session.DisposeAsync().ConfigureAwait(false);
+            }
         }
 #pragma warning disable CA1031 // Whatever failed, the database is dropped and then the failure is reported.
         catch (Exception ex)
 #pragma warning restore CA1031
         {
             var leftover = await AbandonAsync(run, BranchDatabases.PrimaryPath(branch, manifest), cleanup).ConfigureAwait(false);
+            var cleanupFailure = leftover is null ? string.Empty : $" The cleanup failed too: {leftover.Message}";
             // SqlClient reports a cancelled statement as a SQL error.
-            var failure = cancellationToken.IsCancellationRequested ? new OperationCanceledException("The setup was cancelled.", ex, cancellationToken)
-                : ex is EngineSqlException or DbException or InvalidOperationException ? Wrap(run, ex) : ex;
-            if (leftover is not null && failure is not OperationCanceledException)
+            if (cancellationToken.IsCancellationRequested)
             {
-                throw new SqlBranchException(ErrorCodes.OperationFailed, $"{failure.Message} The cleanup failed too: {leftover.Message}", failure)
+                throw new OperationCanceledException("The setup was cancelled." + cleanupFailure, ex, cancellationToken);
+            }
+
+            var failure = ex is EngineSqlException or DbException or InvalidOperationException ? Wrap(run, ex) : ex;
+            if (leftover is not null)
+            {
+                if (failure is OperationCanceledException cancelled)
+                {
+                    throw new OperationCanceledException(cancelled.Message + cleanupFailure, cancelled, cancelled.CancellationToken);
+                }
+
+                throw new SqlBranchException(ErrorCodes.OperationFailed, failure.Message + cleanupFailure, failure)
                 {
                     Refusal = (failure as SqlBranchException)?.Refusal,
                 };
@@ -121,10 +139,6 @@ internal sealed class AgentBranchSetup(
 
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
             throw;
-        }
-        finally
-        {
-            await session.DisposeAsync().ConfigureAwait(false);
         }
     }
 
@@ -208,13 +222,7 @@ internal sealed class AgentBranchSetup(
         await DoneAsync("access", session, cancellationToken).ConfigureAwait(false);
 
         // 9. Open. Two batches: in one, a failed MULTI_USER would give up a database that is still SINGLE_USER.
-        await OpenAsync(session, cancellationToken).ConfigureAwait(false);
-        await session.ExecuteAsync("USE master;", cancellationToken).ConfigureAwait(false);
-        if (!await AgentAccess.HasAccessAsync(session, branch, login, cancellationToken).ConfigureAwait(false))
-        {
-            throw Refused(AgentRefusalCause.ConnectDenied, "The image does not let the new user connect. Remove the DENY CONNECT and build the image again.");
-        }
-
+        await OpenAsync(session, branch, login, cancellationToken).ConfigureAwait(false);
         await DoneAsync("open", session, cancellationToken).ConfigureAwait(false);
         return user;
     }
@@ -264,20 +272,44 @@ internal sealed class AgentBranchSetup(
         }
     }
 
-    private async Task OpenAsync(IEngineSession session, CancellationToken cancellationToken)
+    private async Task OpenAsync(IEngineSession session, string branch, string login, CancellationToken cancellationToken)
     {
-        var started = _time.GetTimestamp();
-        while (true)
+        using var limit = new CancellationTokenSource(OpenLimit, _time);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, limit.Token);
+        try
         {
-            try
+            while (true)
             {
-                await session.ExecuteAsync("ALTER DATABASE CURRENT SET MULTI_USER WITH ROLLBACK IMMEDIATE;", cancellationToken).ConfigureAwait(false);
-                return;
+                linked.Token.ThrowIfCancellationRequested();
+                try
+                {
+                    await session.ExecuteAsync("ALTER DATABASE CURRENT SET MULTI_USER WITH ROLLBACK IMMEDIATE;", linked.Token).ConfigureAwait(false);
+                    break;
+                }
+                catch (EngineSqlException ex) when (ex.Has(924) && !ex.OutcomeUnknown)
+                {
+                    await Task.Delay(AgentDatabaseRemover.Pause, _time, linked.Token).ConfigureAwait(false);
+                }
             }
-            catch (EngineSqlException ex) when (ex.Has(924) && !ex.OutcomeUnknown && _time.GetElapsedTime(started) < OpenLimit)
+
+            linked.Token.ThrowIfCancellationRequested();
+            await session.ExecuteAsync("USE master;", linked.Token).ConfigureAwait(false);
+            var hasAccess = await AgentAccess.HasAccessAsync(session, branch, login, linked.Token).ConfigureAwait(false);
+            linked.Token.ThrowIfCancellationRequested();
+            if (!hasAccess)
             {
-                await Task.Delay(AgentDatabaseRemover.Pause, _time, cancellationToken).ConfigureAwait(false);
+                throw Refused(AgentRefusalCause.ConnectDenied, "The image does not let the new user connect. Remove the DENY CONNECT and build the image again.");
             }
+        }
+#pragma warning disable CA1031 // SqlClient reports a cancelled statement in more than one way.
+        catch (Exception ex) when (limit.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+#pragma warning restore CA1031
+        {
+            throw new SqlBranchException(ErrorCodes.OperationFailed,
+                $"SqlBranch could not open the new database within {OpenLimit.TotalSeconds.ToString(CultureInfo.InvariantCulture)} seconds. Try again, or check the image.", ex)
+            {
+                Refusal = new AgentRefusal(AgentRefusalCause.Interrupted, []),
+            };
         }
     }
 
@@ -322,35 +354,9 @@ internal sealed class AgentBranchSetup(
 
     // ---- failure ----
 
-    /// <summary>
-    /// Drops the new database. When the kept connection still holds it, that connection leaves it and drops it; whatever
-    /// is then left, or when the answer is unclear, the removal of design D3 takes over. Returns why it could not.
-    /// </summary>
+    /// <summary>Removes the new database by its files and returns why removal failed, if it did.</summary>
     private async Task<Exception?> AbandonAsync(Run run, string? primaryPath, RemovalDeadline cleanup)
     {
-        if (run.AttachStarted)
-        {
-            try
-            {
-                // Bounded: a database that others are in is not dropped from here, and the removal needs the rest of the time.
-                using var source = cleanup.Token(AgentDatabaseRemover.StatementWait, CancellationToken.None);
-                var held = await run.Session.QueryAsync("SELECT DB_ID(), DB_NAME();", source.Token).ConfigureAwait(false);
-                if (held.Count == 1 && run.DatabaseId is { } id && Convert.ToInt32(held[0][0], CultureInfo.InvariantCulture) == id &&
-                    (string?)held[0][1] == run.Branch)
-                {
-                    await run.Session.ExecuteAsync("USE master;", source.Token).ConfigureAwait(false);
-                    await run.Session.ExecuteAsync($"DROP DATABASE {Quoting.Identifier(run.Branch)};", source.Token).ConfigureAwait(false);
-                }
-            }
-#pragma warning disable CA1031 // The kept connection may be lost; the removal below does not need it.
-            catch (Exception)
-#pragma warning restore CA1031
-            {
-            }
-        }
-
-        // Closed before the removal, so it holds nothing.
-        await run.Session.DisposeAsync().ConfigureAwait(false);
         if (!run.AttachStarted)
         {
             return null;

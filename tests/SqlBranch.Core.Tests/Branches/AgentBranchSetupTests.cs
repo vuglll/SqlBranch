@@ -46,6 +46,19 @@ public sealed class AgentBranchSetupTests
         Assert.True(access.IndexOf("CREATE USER", StringComparison.Ordinal) < access.IndexOf("ENABLE TRIGGER [a]]b]", StringComparison.Ordinal));
         Assert.EndsWith("COMMIT TRANSACTION;';", access, StringComparison.Ordinal);
         Assert.Equal(-1, _engine.IndexOf("DROP DATABASE"));
+        Assert.Equal(1, _engine.Connector.KeptSessions);
+    }
+
+    [Fact]
+    public void Attach_files_quotes_an_apostrophe_in_the_file_name()
+    {
+        var manifest = AgentEngine.Manifest();
+        var data = manifest.Files[0] with { FileName = "shop's.mdf" };
+
+        var files = BranchFiles.AttachFiles(manifest with { Files = [data, manifest.Files[1]] }, BranchPaths.Data(AgentEngine.Branch));
+
+        Assert.Equal("(FILENAME = N'/pool/branches/agent-0000000a/data/shop''s.mdf'), " +
+            "(FILENAME = N'/pool/branches/agent-0000000a/data/shop.ldf')", files);
     }
 
     [Theory]
@@ -54,7 +67,7 @@ public sealed class AgentBranchSetupTests
     [InlineData("GuestRole", "db_owner", null, "guest in the role 'db_owner'")]
     [InlineData("GuestPermission", "INSERT", null, "guest with the permission INSERT")]
     [InlineData("PublicPermission", "CONTROL", null, "public with the permission CONTROL")]
-    public async Task A_finding_of_the_check_refuses_the_image_and_drops_the_database_from_the_same_connection(string kind, string name, string? login, string named)
+    public async Task A_finding_of_the_check_refuses_the_image_and_removes_the_database_by_its_files(string kind, string name, string? login, string named)
     {
         _engine.Findings.Add([kind, name, login]);
 
@@ -62,7 +75,8 @@ public sealed class AgentBranchSetupTests
 
         Assert.Contains(named, failure.Message, StringComparison.Ordinal);
         Assert.Equal(kind, failure.Refusal!.Findings.Single().Kind.ToString());
-        Assert.True(_engine.IndexOf("USE master;") < _engine.IndexOf(Drop));
+        Assert.Equal(-1, _engine.IndexOf("USE master;"));
+        Assert.InRange(_engine.IndexOf(BranchDatabases.FilesSql), 0, _engine.IndexOf(Drop) - 1);
         Assert.Equal(-1, _engine.IndexOf("chmod 640"));
         Assert.Equal(-1, _engine.IndexOf("create login"));
     }
@@ -70,22 +84,49 @@ public sealed class AgentBranchSetupTests
     [Fact]
     public async Task A_finding_of_the_second_check_refuses_too()
     {
-        var setup = new AgentBranchSetup(_engine.Connector, EngineEndpoint.Loopback(1433), "pw", (_, _) => Task.FromResult(FakeContainerRuntime.Ok()), _engine.Clock)
+        var setup = _engine.Setup((step, _, _) =>
         {
-            AfterStep = (step, _, _) =>
+            if (step == "writable")
             {
-                if (step == "writable")
-                {
-                    _engine.Findings.Add(["GuestRole", "db_owner", null]);
-                }
+                _engine.Findings.Add(["GuestRole", "db_owner", null]);
+            }
 
-                return Task.CompletedTask;
-            },
+            return Task.CompletedTask;
+        });
+
+        var failure = await RefusedAsync(AgentRefusalCause.ImageAccess, setup);
+
+        var finding = Assert.Single(failure.Refusal!.Findings);
+        Assert.Equal(AgentFindingKind.GuestRole, finding.Kind);
+        Assert.Equal("db_owner", finding.Name);
+        Assert.Equal(2, _engine.Count("N'UserOfLogin'"));
+        Assert.Equal(-1, _engine.IndexOf("create login"));
+    }
+
+    [Fact]
+    public async Task Undo_leaves_both_databases_when_another_has_a_file_in_the_branch_folder()
+    {
+        _engine.Databases.Add(new AgentEngine.Database(8, "other", "ONLINE",
+            "/var/opt/mssql/data/other.mdf", $"{BranchPaths.Data(AgentEngine.Branch)}/extra.ndf"));
+        _engine.Findings.Add(["Owner", "", null]);
+        var read = _engine.Connector.RowsHandler!;
+        _engine.Connector.RowsHandler = (sql, parameters) =>
+        {
+            if (sql == BranchDatabases.FilesSql)
+            {
+                Assert.Equal(1, _engine.Connector.SessionsDisposed);
+            }
+
+            return read(sql, parameters);
         };
 
-        // The fake's state still says read only, because this script runner writes nothing.
-        await RefusedAsync(AgentRefusalCause.Interrupted, setup);
-        Assert.Equal(-1, _engine.IndexOf("create login"));
+        var failure = await Assert.ThrowsAsync<SqlBranchException>(() => _engine.RunSetupAsync());
+
+        Assert.Equal(AgentRefusalCause.ImageAccess, failure.Refusal!.Cause);
+        Assert.Contains("'other'", failure.Message, StringComparison.Ordinal);
+        Assert.Equal(["other", AgentEngine.Branch], _engine.Databases.Select(d => d.Name));
+        Assert.Equal(-1, _engine.IndexOf(Drop));
+        Assert.Equal(2, _engine.Connector.SessionsDisposed);
     }
 
     [Fact]
@@ -144,15 +185,48 @@ public sealed class AgentBranchSetupTests
         Assert.Equal(1, _engine.Count("USE master;"));
     }
 
-    [Fact]
-    public async Task A_924_that_stays_for_ten_seconds_drops_the_branch_without_giving_up_the_database_first()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task The_opening_limit_cancels_a_blocked_retry_or_the_following_batch(bool afterMultiUser)
     {
-        _engine.Fail = sql => sql.Contains("SET MULTI_USER", StringComparison.Ordinal) ? AgentEngine.Refusal(924) : null;
+        var openingToken = CancellationToken.None;
+        var attempts = 0;
+        _engine.Connector.BeforeExecute = (sql, token) =>
+        {
+            if (sql.Contains("SET MULTI_USER", StringComparison.Ordinal))
+            {
+                if (++attempts == 1)
+                {
+                    openingToken = token;
+                    throw AgentEngine.Refusal(924);
+                }
 
-        await RefusedAsync(AgentRefusalCause.Interrupted);
+                Assert.Equal(openingToken, token);
+                if (afterMultiUser)
+                {
+                    return;
+                }
+            }
+            else if (sql == "USE master;" && afterMultiUser)
+            {
+                Assert.Equal(openingToken, token);
+            }
+            else
+            {
+                return;
+            }
 
-        Assert.Equal(51, _engine.Count("SET MULTI_USER"));
-        Assert.True(_engine.IndexOf("USE master;") > _engine.Log.FindLastIndex(l => l.Contains("SET MULTI_USER", StringComparison.Ordinal)));
+            _engine.Clock.Expire(AgentBranchSetup.OpenLimit);
+            token.ThrowIfCancellationRequested();
+        };
+
+        var failure = await RefusedAsync(AgentRefusalCause.Interrupted);
+
+        Assert.Contains("could not open the new database within 10 seconds", failure.Message, StringComparison.Ordinal);
+        Assert.Equal(2, attempts);
+        Assert.Equal(afterMultiUser ? 1 : 0, _engine.Count("USE master;"));
+        Assert.Equal(-1, _engine.IndexOf("HAS_DBACCESS"));
     }
 
     [Fact]
@@ -171,7 +245,7 @@ public sealed class AgentBranchSetupTests
 
         await RefusedAsync(AgentRefusalCause.Interrupted);
 
-        // The kept connection is gone, so the removal evicts and drops.
+        Assert.Equal(-1, _engine.IndexOf("USE master;"));
         Assert.True(_engine.IndexOf("ALTER DATABASE [agent-0000000a] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;") < _engine.IndexOf(Drop));
         Assert.Equal(-1, _engine.IndexOf("HAS_DBACCESS"));
     }
@@ -197,10 +271,35 @@ public sealed class AgentBranchSetupTests
     }
 
     [Fact]
+    public async Task A_cancelled_setup_names_the_database_and_login_left_by_a_blocked_cleanup()
+    {
+        using var source = new CancellationTokenSource();
+        const string Login = "reporting";
+        _engine.Logins = [Login];
+        _engine.Fail = sql =>
+        {
+            if (sql.Contains("READ_WRITE WITH ROLLBACK", StringComparison.Ordinal))
+            {
+                source.Cancel();
+                return new EngineSqlException("Operation cancelled by user.", [0], 11);
+            }
+
+            return sql.EndsWith(Drop, StringComparison.Ordinal) ? AgentEngine.Refusal(3702) : null;
+        };
+
+        var failure = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => _engine.RunSetupAsync(cancellationToken: source.Token));
+
+        Assert.Equal(source.Token, failure.CancellationToken);
+        Assert.Contains($"The database '{AgentEngine.Branch}' could not be removed", failure.Message, StringComparison.Ordinal);
+        Assert.Contains($"'{Login}'", failure.Message, StringComparison.Ordinal);
+        Assert.Single(_engine.Databases);
+    }
+
+    [Fact]
     public async Task A_cleanup_that_runs_out_of_time_keeps_the_cause_and_names_what_is_left()
     {
         _engine.Findings.Add(["Owner", "", null]);
-        _engine.Fail = sql => sql == Drop ? AgentEngine.Refusal(3702) : null;
+        _engine.Fail = sql => sql.EndsWith(Drop, StringComparison.Ordinal) ? AgentEngine.Refusal(3702) : null;
 
         var failure = await Assert.ThrowsAsync<SqlBranchException>(() => _engine.RunSetupAsync());
 

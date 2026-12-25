@@ -1,4 +1,5 @@
 using SqlBranch.Core.Branches;
+using SqlBranch.Core.Engine;
 using SqlBranch.Core.Tests.Fakes;
 using Database = SqlBranch.Core.Tests.Fakes.AgentEngine.Database;
 
@@ -24,6 +25,7 @@ public sealed class AgentDatabaseRemoverTests
         await _engine.RemoveAsync();
 
         Assert.Empty(_engine.Databases);
+        Assert.Equal(1, _engine.Connector.KeptSessions);
         Assert.True(_engine.IndexOf(Single) < _engine.IndexOf(Drop));
         Assert.Equal(-1, _engine.IndexOf("KILL"));
         Assert.Equal(-1, _engine.IndexOf("dm_tran_locks"));
@@ -34,10 +36,11 @@ public sealed class AgentDatabaseRemoverTests
     {
         Add(AgentEngine.Branch, AgentEngine.Primary);
         _engine.Holders.AddRange([60, 61]);
+        _engine.Waiting.Add(62);
         var held = true;
         _engine.Fail = sql =>
         {
-            if (sql == Single && held)
+            if (sql.EndsWith(Single, StringComparison.Ordinal) && held)
             {
                 return AgentEngine.Refusal(5064);
             }
@@ -55,10 +58,40 @@ public sealed class AgentDatabaseRemoverTests
 
         Assert.Empty(_engine.Databases);
         var kill = _engine.Log[_engine.IndexOf("KILL 61;")];
-        Assert.Contains("d.database_id = 7 AND d.user_access = 1", kill, StringComparison.Ordinal);
-        Assert.Contains("l.request_session_id = 61", kill, StringComparison.Ordinal);
-        Assert.StartsWith("BEGIN TRY IF EXISTS", kill, StringComparison.Ordinal);
+        AssertIdentityCheck(kill);
+        Assert.Contains("d.user_access = 1", kill, StringComparison.Ordinal);
+        Assert.Contains("l.request_status = N'GRANT' AND l.request_session_id = 61", kill, StringComparison.Ordinal);
+        Assert.Contains("IF ERROR_NUMBER() <> 6106 THROW;", kill, StringComparison.Ordinal);
+        Assert.Equal(-1, _engine.IndexOf("KILL 62;"));
         Assert.Equal(2, _engine.Count("KILL "));
+    }
+
+    [Fact]
+    public async Task An_unexpected_kill_error_stops_the_holder_round_and_is_reported()
+    {
+        Add(AgentEngine.Branch, AgentEngine.Primary);
+        _engine.Holders.AddRange([60, 61]);
+        _engine.Fail = sql =>
+        {
+            if (sql.EndsWith(Single, StringComparison.Ordinal))
+            {
+                return AgentEngine.Refusal(5064);
+            }
+
+            if (sql.Contains("KILL 60;", StringComparison.Ordinal))
+            {
+                _engine.Clock.Advance(RemovalDeadline.Default);
+                return new EngineSqlException("KILL permission denied", [6102]);
+            }
+
+            return null;
+        };
+
+        var failure = await Assert.ThrowsAsync<SqlBranchException>(() => _engine.RemoveAsync());
+
+        Assert.Equal(-1, _engine.IndexOf("KILL 61;"));
+        Assert.Contains("Last error: KILL permission denied", failure.Message, StringComparison.Ordinal);
+        Assert.Single(_engine.Databases);
     }
 
     [Fact]
@@ -69,7 +102,7 @@ public sealed class AgentDatabaseRemoverTests
         var first = true;
         _engine.Fail = sql =>
         {
-            if (sql != Single || !first)
+            if (!sql.EndsWith(Single, StringComparison.Ordinal) || !first)
             {
                 return null;
             }
@@ -92,7 +125,7 @@ public sealed class AgentDatabaseRemoverTests
     {
         Add(AgentEngine.Branch, AgentEngine.Primary);
         _engine.Holders.Add(60);
-        _engine.Fail = sql => sql == Single ? AgentEngine.Refusal(5064) : null;
+        _engine.Fail = sql => sql.EndsWith(Single, StringComparison.Ordinal) ? AgentEngine.Refusal(5064) : null;
 
         await Assert.ThrowsAsync<SqlBranchException>(() => _engine.RemoveAsync());
 
@@ -111,7 +144,7 @@ public sealed class AgentDatabaseRemoverTests
         // What the engine does while a login keeps coming back: the eviction only ends when it is cancelled.
         _engine.Fail = sql =>
         {
-            if (sql != Single)
+            if (!sql.EndsWith(Single, StringComparison.Ordinal))
             {
                 return null;
             }
@@ -148,13 +181,64 @@ public sealed class AgentDatabaseRemoverTests
     [Fact]
     public async Task A_renamed_database_is_found_by_its_primary_file_and_one_with_only_the_name_is_left_alone()
     {
-        Add("ren]amed", AgentEngine.Primary);
+        const string Primary = "/pool/branches/agent-0000000a/data/shop's.mdf";
+        const string DropRenamed = "DROP DATABASE [ren]]a'med];";
+        Add("ren]a'med", Primary);
         Add(AgentEngine.Branch, "/var/opt/mssql/data/other.mdf");
+
+        await _engine.RemoveAsync(Primary);
+
+        Assert.Equal([AgentEngine.Branch], _engine.Databases.Select(d => d.Name));
+        var drop = _engine.Log[_engine.IndexOf(DropRenamed)];
+        Assert.Contains("N'/pool/branches/agent-0000000a/data/shop''s.mdf'", drop, StringComparison.Ordinal);
+        Assert.Contains("N'ren]a''med'", drop, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(Single)]
+    [InlineData(Drop)]
+    public async Task A_name_replaced_after_discovery_is_left_alone_and_the_renamed_database_is_found(string operation)
+    {
+        Add(AgentEngine.Branch, AgentEngine.Primary);
+        var replaced = false;
+        _engine.Fail = sql =>
+        {
+            if (replaced || !sql.EndsWith(operation, StringComparison.Ordinal))
+            {
+                return null;
+            }
+
+            replaced = true;
+            _engine.Databases[0] = _engine.Databases[0] with { Name = "renamed" };
+            Add(AgentEngine.Branch, "/var/opt/mssql/data/other.mdf");
+            // Model the server's refusal when the batch checks the identity it discovered.
+            return sql.Contains("THROW 51000", StringComparison.Ordinal) ? AgentEngine.Refusal(51000) : null;
+        };
 
         await _engine.RemoveAsync();
 
-        Assert.Equal([AgentEngine.Branch], _engine.Databases.Select(d => d.Name));
-        Assert.True(_engine.IndexOf("DROP DATABASE [ren]]amed];") >= 0);
+        var stale = _engine.IndexOf(operation);
+        if (operation == Drop)
+        {
+            AssertIdentityCheck(_engine.Log[stale]);
+        }
+        else
+        {
+            // Cheap to compile, or an ended holder is back before the eviction asks for its lock.
+            Assert.StartsWith($"IF ISNULL(DB_ID(N'{AgentEngine.Branch}'), 0) <> 7 THROW 51000", _engine.Log[stale], StringComparison.Ordinal);
+            Assert.DoesNotContain("sys.", _engine.Log[stale], StringComparison.Ordinal);
+        }
+
+        var rediscovery = _engine.Log.FindIndex(stale + 1, sql => sql == BranchDatabases.FilesSql);
+        Assert.InRange(rediscovery, stale + 1, _engine.IndexOf("DROP DATABASE [renamed];") - 1);
+        Assert.Equal(AgentEngine.Branch, Assert.Single(_engine.Databases).Name);
+    }
+
+    private static void AssertIdentityCheck(string sql)
+    {
+        Assert.StartsWith("IF NOT EXISTS (SELECT 1 FROM sys.databases AS d WHERE d.database_id = 7", sql, StringComparison.Ordinal);
+        Assert.Contains($"CONVERT(varbinary(max), d.name) = CONVERT(varbinary(max), N'{AgentEngine.Branch}')", sql, StringComparison.Ordinal);
+        Assert.Contains($"f.file_id = 1) = CONVERT(varbinary(max), N'{AgentEngine.Primary}')", sql, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -179,7 +263,7 @@ public sealed class AgentDatabaseRemoverTests
     {
         Add(AgentEngine.Branch, AgentEngine.Primary);
         var stuck = true;
-        _engine.Fail = sql => stuck && sql == Drop ? AgentEngine.Refusal(3702) : null;
+        _engine.Fail = sql => stuck && sql.EndsWith(Drop, StringComparison.Ordinal) ? AgentEngine.Refusal(3702) : null;
         var started = _engine.Clock.GetTimestamp();
 
         var failure = await Assert.ThrowsAsync<SqlBranchException>(() => _engine.RemoveAsync());
@@ -192,6 +276,44 @@ public sealed class AgentDatabaseRemoverTests
         stuck = false;
         await _engine.RemoveAsync();
         Assert.Empty(_engine.Databases);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Cancellation_during_the_holder_round_disposes_the_new_sa_session(bool duringHolderQuery)
+    {
+        Add(AgentEngine.Branch, AgentEngine.Primary);
+        _engine.Fail = sql => sql.EndsWith(Single, StringComparison.Ordinal) ? AgentEngine.Refusal(5064) : null;
+        using var source = new CancellationTokenSource();
+        var read = _engine.Connector.RowsHandler!;
+        var query = _engine.Connector.QueryHandler!;
+        _engine.Connector.RowsHandler = (sql, parameters) =>
+        {
+            if (!duringHolderQuery && _engine.Connector.SessionsOpened == 2)
+            {
+                source.Cancel();
+                source.Token.ThrowIfCancellationRequested();
+            }
+
+            return read(sql, parameters);
+        };
+        _engine.Connector.QueryHandler = sql =>
+        {
+            if (duringHolderQuery && sql.StartsWith("SELECT DISTINCT l.request_session_id", StringComparison.Ordinal))
+            {
+                source.Cancel();
+                source.Token.ThrowIfCancellationRequested();
+            }
+
+            return query(sql);
+        };
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => _engine.Remover().RemoveAsync(
+            AgentEngine.Branch, AgentEngine.Primary, new RemovalDeadline(_engine.Clock, RemovalDeadline.Default), source.Token));
+
+        Assert.Equal(2, _engine.Connector.SessionsOpened);
+        Assert.Equal(2, _engine.Connector.SessionsDisposed);
     }
 
     [Fact]

@@ -39,6 +39,8 @@ internal sealed class AgentEngine
 
     public List<int> Holders { get; } = [];
 
+    public List<int> Waiting { get; } = [];
+
     /// <summary>The logins with a session in the database; null: reading them fails.</summary>
     public List<string>? Logins { get; set; } = [];
 
@@ -65,12 +67,12 @@ internal sealed class AgentEngine
         [new ImageFile("Shop", "shop.mdf", "data", 1), .. log ? new[] { new ImageFile("Shop_log", "shop.ldf", "log", 1) } : []],
         "FULL", "SIMPLE", 1, false, DateTimeOffset.UnixEpoch, null, null, new Dictionary<string, string>());
 
-    public AgentBranchSetup Setup() => new(Connector, EngineEndpoint.Loopback(1433), "pw", (script, _) =>
+    public AgentBranchSetup Setup(Func<string, IEngineSession, CancellationToken, Task>? afterStep = null) => new(Connector, EngineEndpoint.Loopback(1433), "pw", (script, _) =>
     {
         Log.Add("sh: " + script);
         _writable |= script.StartsWith("chmod 640", StringComparison.Ordinal);
         return Task.FromResult(FakeContainerRuntime.Ok());
-    }, Clock) { NewUserName = () => "sqlbranch_0123456789ab" };
+    }, Clock) { NewUserName = () => "sqlbranch_0123456789ab", AfterStep = afterStep };
 
     public Task<string> RunSetupAsync(AgentBranchSetup? setup = null, ImageManifest? manifest = null, CancellationToken cancellationToken = default) =>
         (setup ?? Setup()).RunAsync(Branch, manifest ?? Manifest(), _ =>
@@ -92,6 +94,12 @@ internal sealed class AgentEngine
     {
         if (Fail?.Invoke(sql) is { } failure)
         {
+            if (failure is EngineSqlException error && error.Has(6106) &&
+                sql.Contains("IF ERROR_NUMBER() <> 6106 THROW", StringComparison.Ordinal))
+            {
+                return;
+            }
+
             throw failure;
         }
 
@@ -100,9 +108,9 @@ internal sealed class AgentEngine
             Databases.Add(new Database(7, Branch, "ONLINE", Primary, "/pool/branches/agent-0000000a/data/shop.ldf"));
         }
 
-        if (sql.StartsWith("DROP DATABASE ", StringComparison.Ordinal))
+        if (sql.Contains("DROP DATABASE [", StringComparison.Ordinal))
         {
-            Databases.RemoveAll(d => sql == $"DROP DATABASE [{d.Name.Replace("]", "]]", StringComparison.Ordinal)}];");
+            Databases.RemoveAll(d => sql.EndsWith($"DROP DATABASE [{d.Name.Replace("]", "]]", StringComparison.Ordinal)}];", StringComparison.Ordinal));
         }
     }
 
@@ -147,7 +155,13 @@ internal sealed class AgentEngine
             return [.. Triggers.Select(t => new object?[] { t })];
         }
 
-        return sql.Contains("dm_tran_locks", StringComparison.Ordinal) ? [.. Holders.Select(h => new object?[] { h })] : [];
+        if (!sql.Contains("dm_tran_locks", StringComparison.Ordinal))
+        {
+            return [];
+        }
+
+        var sessions = sql.Contains("l.request_status = N'GRANT'", StringComparison.Ordinal) ? Holders : Holders.Concat(Waiting);
+        return [.. sessions.Select(h => new object?[] { h })];
     }
 
     /// <summary>A short pause passes at once and moves the clock; a timer of a statement's limit never fires.</summary>
