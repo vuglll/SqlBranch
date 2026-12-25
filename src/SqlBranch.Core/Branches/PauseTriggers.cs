@@ -14,10 +14,12 @@ internal static class PauseTriggers
         "SELECT t.name FROM sys.server_triggers t JOIN sys.server_trigger_events e ON e.object_id = t.object_id " +
         "WHERE t.is_disabled = 0 AND e.type_desc = N'ALTER_DATABASE' ORDER BY t.name;";
 
+    // Copies of one image can share their broker's id. Only one of them can have the broker on, and that one gets the
+    // messages; a database with the broker off is not held back, even when it has the queue (measured on 2022 and 2025).
     internal const string NotificationsSql =
         "SELECT n.name FROM sys.server_event_notifications n JOIN sys.server_events e ON e.object_id = n.object_id " +
         "JOIN sys.databases d ON TRY_CONVERT(uniqueidentifier, n.broker_instance) = d.service_broker_guid " +
-        "WHERE d.name = @database AND e.type_desc = N'ALTER_DATABASE' ORDER BY n.name;";
+        "WHERE d.name = @database AND d.is_broker_enabled = 1 AND e.type_desc = N'ALTER_DATABASE' ORDER BY n.name;";
 
     internal static async Task RefuseAsync(IEngineSession session, string database, CancellationToken cancellationToken)
     {

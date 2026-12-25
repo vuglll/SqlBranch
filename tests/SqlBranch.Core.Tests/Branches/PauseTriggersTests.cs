@@ -67,6 +67,6 @@ public class PauseTriggersTests
     {
         Assert.Contains("sys.server_events e ON e.object_id = n.object_id", PauseTriggers.NotificationsSql, StringComparison.Ordinal);
         Assert.Contains("TRY_CONVERT(uniqueidentifier, n.broker_instance) = d.service_broker_guid", PauseTriggers.NotificationsSql, StringComparison.Ordinal);
-        Assert.Contains("d.name = @database AND e.type_desc = N'ALTER_DATABASE'", PauseTriggers.NotificationsSql, StringComparison.Ordinal);
+        Assert.Contains("d.name = @database AND d.is_broker_enabled = 1 AND e.type_desc = N'ALTER_DATABASE'", PauseTriggers.NotificationsSql, StringComparison.Ordinal);
     }
 }
