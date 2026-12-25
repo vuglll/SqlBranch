@@ -79,7 +79,7 @@ On storage that enforces file ownership, after `sqlbranch init` exits 0 and whil
 - **AND** the file still holds `not json`
 
 ### Requirement: Warn when the storage cannot protect the password file
-When the engine's user can still write to the credentials file after the repair, `sqlbranch init` and an `image build` that runs scripts, post-scripts or a BACPAC import SHALL print a warning on standard error and go on. The warning SHALL name the pool, say that a build script could destroy the engine password file, and name `poolBackend: loop-xfs`. It MUST NOT change the exit code, the JSON output or the choice of clone mode.
+When the engine's user can still write to the credentials file after the repair, `sqlbranch init` and an `image build` that runs scripts, post-scripts or a BACPAC import SHALL print a warning on standard error and go on. `sqlbranch pool upgrade` SHALL print the same warning and go on when the storage refuses the repair. The warning SHALL name the pool, say that a build script could destroy the engine password file, and name `poolBackend: loop-xfs`. It MUST NOT change the exit code, the JSON output or the choice of clone mode.
 
 #### Scenario: Plain pool that ignores ownership
 - **WHEN** `poolBackend` is `plain`, the storage accepts changes of owner but the engine's user can still open the credentials file for writing (tested with a fake runtime), and the user runs `sqlbranch init --format json`, then runs it again

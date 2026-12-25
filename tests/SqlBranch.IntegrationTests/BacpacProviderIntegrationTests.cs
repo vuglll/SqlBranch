@@ -132,7 +132,7 @@ public sealed class BacpacProviderIntegrationTests(CloudSourceFixture fixture, I
         }
     }
 
-    [IntegrationTheory]
+    [SqlPackageIntegrationTheory]
     [InlineData(BackupUrlKind.S3)]
     [InlineData(BackupUrlKind.AzureBlob)]
     public async Task Builds_a_queryable_branch_and_reports_provider_failures(BackupUrlKind kind)
@@ -225,7 +225,7 @@ public sealed class BacpacProviderIntegrationTests(CloudSourceFixture fixture, I
         }
     }
 
-    [IntegrationTheory]
+    [SqlPackageIntegrationTheory]
     [InlineData(BackupUrlKind.S3)]
     [InlineData(BackupUrlKind.AzureBlob)]
     public async Task Ctrl_C_during_partial_download_preserves_the_concurrent_build_scratch(BackupUrlKind kind)

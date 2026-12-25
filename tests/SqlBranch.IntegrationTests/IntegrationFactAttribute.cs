@@ -42,6 +42,12 @@ public sealed class SqlPackageIntegrationFactAttribute : FactAttribute
     }
 }
 
+/// <summary>A theory that needs Docker and a user-provided SqlPackage executable.</summary>
+public sealed class SqlPackageIntegrationTheoryAttribute : TheoryAttribute
+{
+    public SqlPackageIntegrationTheoryAttribute() => Skip = new SqlPackageIntegrationFactAttribute().Skip;
+}
+
 /// <summary>A scenario that must begin with a format-1 fixture pool.</summary>
 public sealed class IntegrationFormat1FactAttribute : FactAttribute
 {

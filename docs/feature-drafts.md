@@ -479,11 +479,3 @@ database and default settings waits for a 15 GB copy and then gets exit 1.
   file in the container layer survives until the container is recreated, so
   `status` or the next build must clean it.
 - Re-run the 9.5 bench with the default 60 GB pool.
-
-## Follow-up from harden-credentials-file: a teardown unit test depends on timing
-
-`TeardownCommandTests.Databases_are_dropped_only_after_their_recovery_has_finished`
-needs two polls to finish within `CliWorld`'s 100 ms `RecoveryTimeout`. It failed
-once in a full test run on 2026-12-25 and passed in the next run and in six runs on
-its own. Give that test a long timeout, or control the clock in
-`TeardownRunner.WaitForRecoveryAsync`.

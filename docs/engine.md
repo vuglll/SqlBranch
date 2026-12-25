@@ -297,7 +297,10 @@ deleting or renaming the password file or the engine folder. A script that
 `init` sets this up, repairs it on an existing pool, and `pool upgrade` repairs
 it before its first write. After `init`, a check runs as SQL Server's user. If
 that user can still write to the file, `init` prints this warning on standard
-error and goes on; the exit code and the JSON output do not change:
+error and goes on; the exit code and the JSON output do not change. An
+`image build` with scripts, post-scripts or a BACPAC repairs and checks in the
+same way before it runs any of them. `pool upgrade` prints the warning when the
+storage refuses the repair:
 
 ```text
 warning: SQL Server can still write to the engine password file in <pool>, so a build script could destroy it and make the pool unusable. This usually means that the pool is a folder shared from macOS or Windows. Run only scripts you trust, or use a managed pool (poolBackend: loop-xfs).
