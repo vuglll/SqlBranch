@@ -173,12 +173,15 @@ public abstract partial class AgentPermissionScenarios
                         output.WriteLine($"{variant}: sa creates a table: {await AttemptAsync(sa, "CREATE TABLE dbo.BySa (Id int);")}");
                         output.WriteLine($"{variant}: READ_WRITE before chmod: {await AttemptAsync(sa, "ALTER DATABASE CURRENT SET READ_WRITE WITH ROLLBACK IMMEDIATE;")}");
                         await ModeAsync("640", paths);
+                        // A failed READ_WRITE has thrown the session out to master.
+                        output.WriteLine($"{variant}: after the failure sa is in {await sa.ScalarAsync("SELECT DB_NAME()", CancellationToken.None)}; back in: {await AttemptAsync(sa, "USE [agent-target];")}");
                         output.WriteLine($"{variant}: READ_WRITE after chmod: {await AttemptAsync(sa, "ALTER DATABASE CURRENT SET READ_WRITE WITH ROLLBACK IMMEDIATE;")}");
                         output.WriteLine($"{variant}: sa creates a table: {await AttemptAsync(sa, "CREATE TABLE dbo.BySa2 (Id int);")}; {await StateAsync(sa, agent.Name)}");
                     }
                 }
 
                 await AttemptAsync(sa, "USE master;");
+                output.WriteLine($"{variant}: drop by the same session: {await AttemptAsync(sa, "IF DB_ID(N'agent-target') IS NOT NULL DROP DATABASE [agent-target];")}");
                 await RemoveAsync("agent-target");
             }
 
