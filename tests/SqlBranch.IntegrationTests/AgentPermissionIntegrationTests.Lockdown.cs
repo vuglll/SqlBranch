@@ -295,7 +295,8 @@ public abstract partial class AgentPermissionScenarios
                 await BranchKit.ExecuteAsync(planter, "USE [agent-target]");
                 string[] plant =
                 [
-                    FiredTable, .. EventNotificationCode, "ALTER DATABASE CURRENT SET MULTI_USER",
+                    FiredTable, .. EventNotificationCode, "CREATE TRIGGER planted ON DATABASE FOR CREATE_TABLE AS PRINT 1",
+                    "GRANT CONTROL TO public", "GRANT CONNECT TO guest", "ALTER DATABASE CURRENT SET MULTI_USER",
                     "ALTER ROLE db_owner DROP MEMBER guest", "ALTER ROLE db_owner DROP MEMBER planter",
                 ];
                 foreach (var statement in plant)
@@ -313,7 +314,10 @@ public abstract partial class AgentPermissionScenarios
 
             var setup = new LockedSetup(sa, agent);
             await setup.EnterAsync();
-            Assert.Empty(await setup.UnexpectedOwnersAsync());
+            var owners = await setup.UnexpectedOwnersAsync();
+            output.WriteLine($"unexpected owners after two logins hid themselves: [{string.Join(", ", owners)}]");
+            output.WriteLine("triggers: " + string.Join("; ", await RowsAsync(sa, TriggerDates)));
+            Assert.Empty(owners);
             await Task.Delay(3000);
             var before = (await FiredAsync(sa, agent.Name)).Count;
             await setup.GrantAsync();
@@ -325,6 +329,15 @@ public abstract partial class AgentPermissionScenarios
             var opened = (await FiredAsync(sa, agent.Name)).Skip(before + held.Length).ToArray();
             output.WriteLine("broker enabled: " + await sa.ScalarAsync("SELECT is_broker_enabled FROM sys.databases WHERE name = N'agent-target'", CancellationToken.None));
             output.WriteLine("ran after MULTI_USER: " + string.Join("; ", opened));
+            await using (var back = new SqlConnection(ConnectionString(other, "master")))
+            {
+                await back.OpenAsync();
+                await BranchKit.ExecuteAsync(back, "USE [agent-target]");
+                output.WriteLine("the first intruder is back in the finished branch with CONTROL = " +
+                    await BranchKit.CountAsync(back, "SELECT HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'CONTROL')"));
+            }
+
+            output.WriteLine("triggers after the setup (name, disabled): " + string.Join("; ", await RowsAsync(sa, "SELECT name, is_disabled FROM [agent-target].sys.triggers WHERE parent_class = 0")));
             Assert.Empty(held);
             Assert.Empty(opened);
         }
