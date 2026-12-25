@@ -367,6 +367,8 @@ public sealed class CliProcess : IDisposable
         var id = _pidFile is null ? _process.Id.ToString(System.Globalization.CultureInfo.InvariantCulture) : File.ReadAllText(_pidFile).Trim();
         using var kill = Process.Start(new ProcessStartInfo("kill") { ArgumentList = { "-" + name, id }, UseShellExecute = false });
         kill!.WaitForExit();
+        // A test that believes it stopped a client, and did not, would pass for the wrong reason.
+        Assert.True(kill.ExitCode == 0, $"kill -{name} {id} exited {kill.ExitCode}.");
     }
 
     /// <summary>Ends the process at once, as a crash or a closed terminal would.</summary>

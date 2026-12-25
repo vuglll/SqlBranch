@@ -205,12 +205,17 @@ public abstract class BranchPauseIntegrationTests(PauseFixture fixture, ITestOut
         await using var database = await Database.CreateAsync(this);
         await using var trigger = await ServerTrigger.CreateAsync(this, database, "RAISERROR(N'100%% bad %%s %%d here', 16, 1)", "ALTER_DATABASE");
 
+        await using var main = await new SqlClientEngineConnector().ConnectAsync(World.Endpoint, World.Password, CancellationToken.None);
+        var before = await CountAsync("SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE program_name = N'sqlbranch'");
+
         var error = await PauseFailsAsync(database, new ActionCopy());
 
         output.WriteLine(error.Message);
         Assert.Contains("100% bad %s %d here", error.Message, StringComparison.Ordinal);
         Assert.Equal(0, await PausedAsync(database));
-        await UntilAsync(async () => await PauseSessionsAsync() == 0, "the pause session to be gone");
+        await UntilAsync(
+            async () => await CountAsync("SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE program_name = N'sqlbranch'") == before,
+            "the sessions of the attempt to be gone");
         await database.WriteAsync().WaitAsync(Patience);
     }
 
@@ -224,6 +229,7 @@ public abstract class BranchPauseIntegrationTests(PauseFixture fixture, ITestOut
         var pause = PauseFailsAsync(database, new ActionCopy(), TimeSpan.FromSeconds(limit));
         await UntilAsync(async () => await PausedAsync(database) == 1, "the pause");
         var clock = Stopwatch.StartNew();
+        var session = await PauseSessionAsync(database);
         await database.WriteAsync().WaitAsync(Patience);
 
         output.WriteLine($"blocking trigger, limit {limit} s, running client: the write finished {clock.Elapsed.TotalSeconds:0.00} s after the pause was seen");
@@ -232,7 +238,7 @@ public abstract class BranchPauseIntegrationTests(PauseFixture fixture, ITestOut
         output.WriteLine(error.Message);
         Assert.Contains("did not end in time", error.Message, StringComparison.Ordinal);
         Assert.Equal(0, await PausedAsync(database));
-        await UntilAsync(async () => await PauseSessionsAsync() == 0, "the pause session to be gone");
+        await UntilGoneAsync(session);
     }
 
     [IntegrationFact]
@@ -244,6 +250,7 @@ public abstract class BranchPauseIntegrationTests(PauseFixture fixture, ITestOut
         using var client = World.StartCliStoppable("pause-probe", database.Name, limit.ToString(CultureInfo.InvariantCulture), "600");
         await UntilPausedAsync(database, client);
         var clock = Stopwatch.StartNew();
+        var session = await PauseSessionAsync(database);
         client.Signal("STOP");
         Task write;
         try
@@ -251,6 +258,11 @@ public abstract class BranchPauseIntegrationTests(PauseFixture fixture, ITestOut
             write = database.WriteAsync();
             await Task.Delay(TimeSpan.FromSeconds(limit + 20));
             Assert.False(write.IsCompleted, "Nothing but the client ends this pause.");
+            Assert.Equal(1, await PausedAsync(database));
+
+            await trigger.DisableAsync();
+            await Task.Delay(TimeSpan.FromSeconds(5));
+            Assert.False(write.IsCompleted, "Disabling the trigger does not free the branch.");
             Assert.Equal(1, await PausedAsync(database));
         }
         finally
@@ -265,7 +277,7 @@ public abstract class BranchPauseIntegrationTests(PauseFixture fixture, ITestOut
         Assert.Equal(1, ended.Exit);
         Assert.Contains("did not end in time", ended.Out, StringComparison.Ordinal);
         Assert.Equal(0, await PausedAsync(database));
-        await UntilAsync(async () => await PauseSessionsAsync() == 0, "the pause session to be gone");
+        await UntilGoneAsync(session);
     }
 
     [IntegrationFact]
@@ -310,22 +322,55 @@ public abstract class BranchPauseIntegrationTests(PauseFixture fixture, ITestOut
         await using var trigger = await ServerTrigger.CreateAsync(this, database, "PRINT 1", events);
         await using var session = await new SqlClientEngineConnector().ConnectAsync(World.Endpoint, World.Password, CancellationToken.None);
 
-        var error = await Assert.ThrowsAsync<SqlBranchException>(() => PauseTriggers.RefuseAsync(session, CancellationToken.None));
+        var error = await Assert.ThrowsAsync<SqlBranchException>(() => PauseTriggers.RefuseAsync(session, database.Name, CancellationToken.None));
         Assert.Equal(ErrorCodes.UnsupportedFeature, error.Code);
         Assert.Contains(trigger.Name, error.Message, StringComparison.Ordinal);
 
         await session.ExecuteAsync($"DISABLE TRIGGER [{trigger.Name}] ON ALL SERVER", CancellationToken.None);
-        await PauseTriggers.RefuseAsync(session, CancellationToken.None);
+        await PauseTriggers.RefuseAsync(session, database.Name, CancellationToken.None);
+    }
+
+    [IntegrationTheory]
+    [InlineData("ALTER_DATABASE", false)]
+    [InlineData("ALTER_DATABASE", true)]
+    [InlineData("DDL_SERVER_LEVEL_EVENTS", false)]
+    [InlineData("DDL_SERVER_LEVEL_EVENTS", true)]
+    public async Task An_event_notification_with_its_queue_in_the_branch_is_refused(string events, bool byGuid)
+    {
+        await using var database = await Database.CreateAsync(this);
+        await using var notification = await EventNotification.CreateAsync(this, database, events, byGuid);
+        await using var session = await new SqlClientEngineConnector().ConnectAsync(World.Endpoint, World.Password, CancellationToken.None);
+
+        var error = await Assert.ThrowsAsync<SqlBranchException>(() => PauseTriggers.RefuseAsync(session, database.Name, CancellationToken.None));
+
+        output.WriteLine(error.Message);
+        Assert.Equal(ErrorCodes.UnsupportedFeature, error.Code);
+        Assert.Contains(notification.Name, error.Message, StringComparison.Ordinal);
     }
 
     [IntegrationFact]
-    public async Task An_event_notification_is_allowed()
+    public async Task An_event_notification_for_an_unrelated_event_is_allowed()
+    {
+        await using var database = await Database.CreateAsync(this);
+        await using var notification = await EventNotification.CreateAsync(this, database, "CREATE_LOGIN");
+        await using var session = await new SqlClientEngineConnector().ConnectAsync(World.Endpoint, World.Password, CancellationToken.None);
+
+        await PauseTriggers.RefuseAsync(session, database.Name, CancellationToken.None);
+
+        await PauseAsync(database, new ActionCopy());
+        await database.WriteAsync();
+    }
+
+    [IntegrationTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_event_notification_with_its_queue_elsewhere_is_allowed(bool byGuid)
     {
         await using var database = await Database.CreateAsync(this);
         await using var other = await Database.CreateAsync(this);
-        await using var notification = await EventNotification.CreateAsync(this, other);
+        await using var notification = await EventNotification.CreateAsync(this, other, byGuid: byGuid);
         await using var session = await new SqlClientEngineConnector().ConnectAsync(World.Endpoint, World.Password, CancellationToken.None);
-        await PauseTriggers.RefuseAsync(session, CancellationToken.None);
+        await PauseTriggers.RefuseAsync(session, database.Name, CancellationToken.None);
 
         await PauseAsync(database, new ActionCopy());
 
@@ -334,9 +379,8 @@ public abstract class BranchPauseIntegrationTests(PauseFixture fixture, ITestOut
     }
 
     /// <summary>
-    /// What an event notification does when its queue is in the database that is paused: delivery has to write there, so
-    /// the pause statement does not return and the client has to end its session, as for a blocking trigger. The design
-    /// says that notifications run outside the statement; this pins what was measured instead.
+    /// What such a notification does when it is created after the check: delivery has to write to the paused database, so
+    /// the pause statement does not return and the client has to end its session, as for a blocking trigger.
     /// </summary>
     [IntegrationFact]
     public async Task An_event_notification_queued_in_the_paused_database_blocks_the_pause_until_the_client_ends_it()
@@ -402,6 +446,12 @@ public abstract class BranchPauseIntegrationTests(PauseFixture fixture, ITestOut
         return Convert.ToInt32(await command.ExecuteScalarAsync(), CultureInfo.InvariantCulture);
     }
 
+    private static async Task<string> TextAsync(SqlConnection connection, string sql)
+    {
+        await using var command = new SqlCommand(sql, connection);
+        return Convert.ToString(await command.ExecuteScalarAsync(), CultureInfo.InvariantCulture) ?? "";
+    }
+
     private async Task<int> CountAsync(string sql)
     {
         await using var master = await ConnectAsync("master");
@@ -414,10 +464,23 @@ public abstract class BranchPauseIntegrationTests(PauseFixture fixture, ITestOut
     private Task<int> RunningBackupAsync(int session) =>
         CountAsync($"SELECT COUNT(*) FROM sys.dm_exec_requests WHERE session_id = {session} AND command LIKE N'BACKUP%'");
 
-    /// <summary>Sessions of the tool that still run a pause batch.</summary>
-    private Task<int> PauseSessionsAsync() => CountAsync(
-        "SELECT COUNT(*) FROM sys.dm_exec_requests r CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) t " +
-        "WHERE r.session_id <> @@SPID AND t.text LIKE N'%SUSPEND[_]FOR[_]SNAPSHOT[_]BACKUP = ON%' AND t.text LIKE N'%sqlbranch pause%'");
+    /// <summary>The session that holds the pause, as session id and login time: SQL Server uses ids again.</summary>
+    private async Task<(int Id, string LoginTime)> PauseSessionAsync(Database database)
+    {
+        await using var master = await ConnectAsync("master");
+        await using var command = new SqlCommand(
+            "SELECT s.session_id, CONVERT(varchar(27), s.login_time, 121) FROM sys.dm_server_suspend_status p " +
+            $"JOIN sys.dm_exec_sessions s ON s.session_id = p.suspend_session_id WHERE p.db_id = DB_ID(N'{database.Name}')", master);
+        await using var reader = await command.ExecuteReaderAsync();
+        Assert.True(await reader.ReadAsync(), "No session holds the pause.");
+        return (Convert.ToInt32(reader.GetValue(0), CultureInfo.InvariantCulture), reader.GetString(1));
+    }
+
+    /// <summary>Waits until that session is gone, also as a sleeping one that only holds its connection.</summary>
+    private Task UntilGoneAsync((int Id, string LoginTime) session) => UntilAsync(
+        async () => await CountAsync(
+            $"SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE session_id = {session.Id} AND CONVERT(varchar(27), login_time, 121) = '{session.LoginTime}'") == 0,
+        "the pause session to be gone");
 
     private async Task<string> StateAsync(Database database)
     {
@@ -503,7 +566,8 @@ public abstract class BranchPauseIntegrationTests(PauseFixture fixture, ITestOut
     /// <summary>A server event notification for <c>ALTER_DATABASE</c> with its queue in one database of the test.</summary>
     private sealed class EventNotification(BranchPauseIntegrationTests tests, string name, string queueDatabase) : IAsyncDisposable
     {
-        public static async Task<EventNotification> CreateAsync(BranchPauseIntegrationTests tests, Database queueDatabase)
+        public static async Task<EventNotification> CreateAsync(
+            BranchPauseIntegrationTests tests, Database queueDatabase, string events = "ALTER_DATABASE", bool byGuid = false)
         {
             var notification = new EventNotification(tests, queueDatabase.Name + "_notify", queueDatabase.Name);
             await using var master = await tests.ConnectAsync("master");
@@ -512,11 +576,14 @@ public abstract class BranchPauseIntegrationTests(PauseFixture fixture, ITestOut
             await using var queue = await tests.ConnectAsync(queueDatabase.Name);
             await ExecuteAsync(queue, "CREATE QUEUE dbo.events;");
             await ExecuteAsync(queue, "CREATE SERVICE events_service ON QUEUE dbo.events ([http://schemas.microsoft.com/SQL/Notifications/PostEventNotification]);");
-            await ExecuteAsync(queue, $"CREATE EVENT NOTIFICATION [{notification.Name}] ON SERVER FOR ALTER_DATABASE TO SERVICE 'events_service', 'current database';");
+            var broker = byGuid
+                ? await TextAsync(master, $"SELECT CONVERT(varchar(36), service_broker_guid) FROM sys.databases WHERE name = N'{queueDatabase.Name}'")
+                : "current database";
+            await ExecuteAsync(queue, $"CREATE EVENT NOTIFICATION [{notification.Name}] ON SERVER FOR {events} TO SERVICE 'events_service', '{broker}';");
             return notification;
         }
 
-        private string Name { get; } = name;
+        public string Name { get; } = name;
 
         public async Task<int> ReceivedAsync()
         {
@@ -549,6 +616,12 @@ public abstract class BranchPauseIntegrationTests(PauseFixture fixture, ITestOut
         /// <summary>The trigger writes to the database it runs for, which is paused: it waits for itself.</summary>
         public static Task<ServerTrigger> CreateBlockingAsync(BranchPauseIntegrationTests tests, Database database) =>
             CreateAsync(tests, database, $"INSERT [{database.Name}].dbo.audit DEFAULT VALUES", "ALTER_DATABASE");
+
+        public async Task DisableAsync()
+        {
+            await using var master = await tests.ConnectAsync("master");
+            await ExecuteAsync(master, $"DISABLE TRIGGER [{Name}] ON ALL SERVER");
+        }
 
         public async ValueTask DisposeAsync()
         {
