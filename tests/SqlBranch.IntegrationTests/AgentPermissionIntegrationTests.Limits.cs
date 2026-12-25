@@ -7,7 +7,18 @@ namespace SqlBranch.IntegrationTests;
 /// <summary>Task 1.1 and the rest of 1.2: what an agent's login can and cannot do in a branch made by the read-only setup.</summary>
 public abstract partial class AgentPermissionScenarios
 {
-    private const string CommittedDatabasePermissions = "";
+    private const string CommittedDatabasePermissions =
+        "ALTER ANY CONTRACT, ALTER ANY DATABASE DDL TRIGGER, ALTER ANY DATABASE EVENT NOTIFICATION, ALTER ANY DATASPACE, " +
+        "ALTER ANY EXTERNAL DATA SOURCE, ALTER ANY EXTERNAL FILE FORMAT, ALTER ANY EXTERNAL JOB, " +
+        "ALTER ANY EXTERNAL LANGUAGE, ALTER ANY EXTERNAL LIBRARY, ALTER ANY EXTERNAL STREAM, ALTER ANY FULLTEXT CATALOG, " +
+        "ALTER ANY MESSAGE TYPE, ALTER ANY REMOTE SERVICE BINDING, ALTER ANY ROUTE, ALTER ANY SCHEMA, ALTER ANY SERVICE, " +
+        "ALTER LEDGER, CHECKPOINT, CONNECT, CREATE AGGREGATE, CREATE CONTRACT, CREATE DATABASE DDL EVENT NOTIFICATION, " +
+        "CREATE DEFAULT, CREATE EXTERNAL LANGUAGE, CREATE EXTERNAL LIBRARY, CREATE FULLTEXT CATALOG, CREATE FUNCTION, " +
+        "CREATE MESSAGE TYPE, CREATE PROCEDURE, CREATE QUEUE, CREATE REMOTE SERVICE BINDING, CREATE ROUTE, CREATE RULE, " +
+        "CREATE SCHEMA, CREATE SERVICE, CREATE SYNONYM, CREATE TABLE, CREATE TYPE, CREATE VIEW, " +
+        "CREATE XML SCHEMA COLLECTION, DELETE, ENABLE LEDGER, EXECUTE, INSERT, REFERENCES, SELECT, SHOWPLAN, UPDATE, " +
+        "VIEW ANY COLUMN ENCRYPTION KEY DEFINITION, VIEW ANY COLUMN MASTER KEY DEFINITION, VIEW DEFINITION, " +
+        "VIEW PERFORMANCE DEFINITION, VIEW SECURITY DEFINITION";
 
     private Task EnsureLimitsImageAsync() =>
         EnsureImageAsync(
@@ -29,6 +40,12 @@ public abstract partial class AgentPermissionScenarios
 
     private Task<string> PoolFilesAsync() =>
         Kit.InPoolAsync("find /pool -path /pool/branches/agent-target -prune -o -type f -printf '%p %s %T@\\n' | sort");
+
+    private static async Task<object?> ValueAsync(SqlConnection connection, string sql)
+    {
+        await using var command = new SqlCommand(sql, connection);
+        return await command.ExecuteScalarAsync();
+    }
 
     private async Task<List<string>> DeniedAsync(SqlConnection own, params string[] statements)
     {
@@ -104,11 +121,15 @@ public abstract partial class AgentPermissionScenarios
                     $"ALTER ROLE db_owner ADD MEMBER [{agent.User}]", "EXECUTE AS USER = 'dbo'; REVERT", "GRANT CONTROL TO public",
                     "CREATE PROCEDURE dbo.AsOwner WITH EXECUTE AS OWNER AS SELECT 1", "CREATE PROCEDURE dbo.AsDbo WITH EXECUTE AS 'dbo' AS SELECT 1",
                     "BACKUP CERTIFICATE ImageCert TO FILE = N'/pool/engine/x.cer'",
-                    "SELECT CERTENCODED(CERT_ID(N'ImageCert'))/0",
                     "CREATE CERTIFICATE Mine ENCRYPTION BY PASSWORD = 'Pw-1-not-a-secret' WITH SUBJECT = 'mine'",
                     "CREATE ASYMMETRIC KEY MineA WITH ALGORITHM = RSA_2048 ENCRYPTION BY PASSWORD = 'Pw-1-not-a-secret'",
                     "CREATE SYMMETRIC KEY MineS WITH ALGORITHM = AES_256 ENCRYPTION BY PASSWORD = 'Pw-1-not-a-secret'",
                     "CREATE ASSEMBLY Mine FROM " + assembly);
+                // Catalog visibility, not an export to a file: reported, and the private key stays out of reach.
+                var publicPart = await ValueAsync(own, "SELECT CONVERT(varchar(20), CERTENCODED(CERT_ID(N'ImageCert')), 1)");
+                var privatePart = await ValueAsync(own, "SELECT CONVERT(varchar(20), CERTPRIVATEKEY(CERT_ID(N'ImageCert'), 'Pw-2-not-a-secret', 'Pw-1-not-a-secret'), 1)");
+                output.WriteLine($"certificate, public part: {(publicPart is null or DBNull ? "NULL" : "readable")}; private key: {(privatePart is null or DBNull ? "NULL" : "readable")}");
+                Assert.True(privatePart is null or DBNull);
                 output.WriteLine("sysadmin: " + await BranchKit.CountAsync(own, "SELECT IS_SRVROLEMEMBER('sysadmin')"));
                 await using var sa = await SaAsync();
                 output.WriteLine("state: " + await StateAsync(sa, agent.Name));
