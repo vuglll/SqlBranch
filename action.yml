@@ -33,7 +33,7 @@ inputs:
   version:
     description: Exact version of the sqlbranch tool to install.
     required: false
-    default: '0.2.2'
+    default: '0.2.3'
 
 outputs:
   connection-string:
