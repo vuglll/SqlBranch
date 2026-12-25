@@ -1,30 +1,35 @@
 ## MODIFIED Requirements
 
 ### Requirement: Build checks space before staging
-Before copying a local backup, `image build` SHALL stage it on the engine container's own disk when that disk has free space of at least the backup size plus 1 GiB, and otherwise in the pool. When it must use the pool and free pool space is below the backup size, it MUST exit with code 1 and `error.code` "pool_full" before copying.
+Before copying a local backup, `image build` SHALL choose the engine container's own disk when it has free space for the backup plus 1 GiB, and also for the restored files when the pool is managed or on that same disk. Otherwise, or when such a pool's restored size is not known yet, it SHALL stage in the pool, and MUST exit with code 1 and `error.code` "pool_full" before copying when the pool is too small.
 
 #### Scenario: Backup and restored files do not fit together
 - **WHEN** the clone mode is `thin`, `shop.bak` is 15 GiB, its restored files total 50 GiB, free pool space is 54 GiB, and the engine's own disk has 100 GiB free
 - **THEN** `sqlbranch image build shop --from-bak shop.bak` exits with code 0
+
+#### Scenario: Host disk too small for the copy and the growing pool
+- **WHEN** the clone mode is `thin`, the backend is `loop-xfs` with a 60 GB pool that has 54 GiB free, the engine's own disk has 62 GiB free, `shop.bak` is 15 GiB, and its restored files total 50 GiB (tested with a fake runtime)
+- **THEN** `sqlbranch image build shop --from-bak shop.bak` exits with code 1, `error.code` is "pool_full", and names 65 GiB needed and 54 GiB available
+- **AND** the backup was not copied
 
 #### Scenario: Engine disk too small
 - **WHEN** the clone mode is `thin` or `copy`, `shop.bak` is 15 GiB, its restored files total 50 GiB, the engine's own disk has 10 GiB free, and free pool space is 100 GiB (tested with a fake runtime)
 - **THEN** `sqlbranch image build shop --from-bak shop.bak` exits with code 0 and the backup was staged in the pool
 
 #### Scenario: Not enough space to stage
-- **WHEN** the clone mode is `thin` or `copy`, `shop.bak` is 20 GiB, the engine's own disk has 5 GiB free, and free pool space is 10 GiB (tested with a fake runtime)
+- **WHEN** the clone mode is `thin` or `copy`, `shop.bak` is 20 GiB, its restored size cannot be read before the copy, the engine's own disk has 5 GiB free, and free pool space is 10 GiB (tested with a fake runtime)
 - **THEN** `sqlbranch image build shop --from-bak shop.bak` exits with code 1, `error.code` is "pool_full", and names 20 GiB needed and 10 GiB available
 - **AND** the backup was not copied and the pool is unchanged
 
 #### Scenario: Engine created by an older release
-- **WHEN** the engine container was created by SqlBranch 0.2.2, `sqlbranch init` was not run again, and the user runs `sqlbranch image build shop --from-bak shop.bak`
+- **WHEN** the engine container was created by SqlBranch 0.2.2, `sqlbranch init` was not run again, the engine's own disk has enough free space, and the user runs `sqlbranch image build shop --from-bak shop.bak`
 - **THEN** the command exits with code 0 and the backup was staged on the engine's own disk
 
 ### Requirement: Build checks space before restoring
-Before restoring, `image build` SHALL check that free pool space is at least the restored files' total size, and MUST exit with code 1 and `error.code` "pool_full" when it is not, deleting the staged backup. For a local backup with set 1 it SHALL make this check before the full copy, adding the backup size when the copy uses the same disk as the pool. When the size cannot be read that early, the build SHALL go on and check after the copy.
+Before restoring, `image build` SHALL check that free pool space is at least the restored files' total size, and MUST exit with code 1 and `error.code` "pool_full" when it is not, deleting the staged backup. For a local backup that it copies, it SHALL also make this check before the copy when it can read the size from the start of the backup, adding the backup size when the copy goes into the pool. When it cannot, the build SHALL go on and check after the copy.
 
 #### Scenario: Not enough space to restore
-- **WHEN** the clone mode is `thin`, `shop.bak` is 20 GiB, its restored files total 50 GiB, free pool space is 40 GiB, and the engine's own disk is a separate disk with 100 GiB free
+- **WHEN** the clone mode is `thin`, `shop.bak` is 20 GiB, its restored files total 50 GiB, free pool space is 40 GiB, and the engine's own disk has 100 GiB free
 - **THEN** `sqlbranch image build shop --from-bak shop.bak` exits with code 1, `error.code` is "pool_full", and names 50 GiB needed and 40 GiB available
 - **AND** the full backup was not copied, and neither the pool nor the engine's own disk holds a part of `shop.bak`
 
@@ -33,13 +38,9 @@ Before restoring, `image build` SHALL check that free pool space is at least the
 - **THEN** `sqlbranch image build shop --from-bak shop.bak` exits with code 1 before the full copy, `error.code` is "pool_full", and names 70 GiB needed and 60 GiB available
 
 #### Scenario: Size cannot be read early
-- **WHEN** the clone mode is `thin` or `copy`, reading the start of `shop.bak` fails, its restored files total 50 GiB, and free pool space is 40 GiB (tested with a fake connector)
-- **THEN** `sqlbranch image build shop --from-bak shop.bak` copies the backup, then exits with code 1, `error.code` is "pool_full", and names 50 GiB needed and 40 GiB available
+- **WHEN** the clone mode is `thin`, the backend is `loop-xfs`, reading the start of `shop.bak` fails, `shop.bak` is 20 GiB, its restored files total 50 GiB, free pool space is 40 GiB, and the engine's own disk has 100 GiB free (tested with a fake connector)
+- **THEN** `sqlbranch image build shop --from-bak shop.bak` copies the backup into the pool, then exits with code 1, `error.code` is "pool_full", and names 50 GiB needed and 20 GiB available
 - **AND** no copy of `shop.bak` is left
-
-#### Scenario: Backup in the import folder
-- **WHEN** the clone mode is `copy`, `shop.bak` is under the pool's import folder, its restored files total 50 GiB, and free pool space is 40 GiB
-- **THEN** `sqlbranch image build shop --from-bak <pool>/import/shop.bak` exits with code 1 and `error.code` "pool_full" before it hashes the file, and the file is unchanged
 
 ### Requirement: Staged backups are removed
 SqlBranch SHALL delete the copy of the backup it staged as soon as the restore ends, before any post-script runs, and also when the build fails or is cancelled. A backup the user placed under the pool's import folder SHALL be kept.
@@ -68,13 +69,25 @@ A replacement SHALL use first-build space checks, counting retained versions as 
 
 ## ADDED Requirements
 
+### Requirement: Builds copy one backup at a time
+From the check of free space until its copy ends, an `image build` that copies a local backup SHALL keep other builds from doing the same. A second build SHALL wait, print one progress line on standard error, and then check free space itself. A wait that is cancelled MUST leave nothing behind.
+
+#### Scenario: Two builds at once
+- **WHEN** the clone mode is `copy`, the pool is on a separate disk with 200 GiB free, the engine's own disk has 25 GiB free, and two builds with different names each copy a 15 GiB backup whose restored files total 50 GiB at the same moment (tested with a fake runtime and connector)
+- **THEN** both exit with code 0, one of them printed "Waiting for another build that is copying its backup" on standard error, and the copies did not overlap
+- **AND** the second build read the free space after the first copy had ended, and staged its backup in the pool while the first copy was still on the engine's disk
+
+#### Scenario: Cancelled while waiting
+- **WHEN** a build waits for another build's copy and the user presses Ctrl+C
+- **THEN** the command stops, no part of its backup and no build folder is left, and the other build exits with code 0
+
 ### Requirement: Pool full names a pool size that fits
-When a build from a backup file or URL fails with "pool_full" on a managed pool because the restored files do not fit, the message SHALL name a `poolSize` that fits what the pool holds now plus the space needed, with 10 percent added and rounded up to the next 10 GB. It SHALL say that the change needs `sqlbranch teardown --force` and `sqlbranch init`, which remove every image and branch. On other pools the message MUST NOT name `poolSize`.
+When a backup build fails with "pool_full" on a managed pool because the restored files do not fit, the message SHALL name a `poolSize` that fits what the pool holds now plus the space needed, with 10 percent added and rounded up to the next 10 GB. It SHALL say that this needs `sqlbranch teardown --force` and `sqlbranch init`, removes every image and branch, and needs that much free space on the container host. On other pools the message MUST NOT name `poolSize`.
 
 #### Scenario: Managed pool
 - **WHEN** the clone mode is `thin`, the backend is `loop-xfs`, the pool has 1.5 GiB used and 54 GiB free, and the restored files of `shop.bak` total 80 GiB
 - **THEN** `sqlbranch image build shop --from-bak shop.bak` exits with code 1, `error.code` is "pool_full", and the message names 80 GiB needed, 54 GiB available, `poolSize` and `100GB`
-- **AND** it names `sqlbranch teardown --force` and says that images and branches are removed
+- **AND** it names `sqlbranch teardown --force`, says that images and branches are removed, and says that the container host needs 100GB of free space
 
 #### Scenario: Plain pool
 - **WHEN** the clone mode is `copy`, the backend is `plain`, and the restored files do not fit
@@ -86,6 +99,7 @@ SQL in a build script MUST NOT be able to overwrite, replace or delete another b
 #### Scenario: Script writes over another build's backup
 - **WHEN** the clone mode is `thin` or `copy`, build A has staged its backup, and a script of build B runs `BACKUP DATABASE` of its own database to the exact path of A's copy (the test passes the path in)
 - **THEN** build B exits with code 1 and `error.code` is "script_failed"
+- **AND** the same is true when the script restores its own database `WITH REPLACE` and moves a file onto that path
 - **AND** the SHA-256 of A's copy is unchanged and build A exits with code 0
 
 #### Scenario: Script looks for another build's backup

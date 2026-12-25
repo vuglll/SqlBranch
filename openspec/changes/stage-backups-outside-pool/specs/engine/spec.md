@@ -12,6 +12,10 @@
 - **WHEN** `sqlbranch image build shop --from-bak shop.bak` is copying in another process and nothing else is out of place
 - **THEN** `sqlbranch status` exits with code 0 and shows the build as in progress
 
+#### Scenario: Folder cannot be listed
+- **WHEN** listing the staging folder fails (tested with a fake runtime) and the user runs `sqlbranch status`
+- **THEN** the command exits with code 1 and `error.code` is "operation_failed"
+
 #### Scenario: Engine without a staging folder
 - **WHEN** no build has staged a backup in this engine container and nothing else is out of place
 - **THEN** `sqlbranch status` exits with code 0

@@ -7,8 +7,9 @@
 ## What Changes
 
 - The copy goes to the engine container's own disk instead of the pool. This works in existing engines, with no new mount and no new `init`.
-- When that disk has too little room, the copy goes into the pool as today. This is decided before the copy.
 - The build reads the size of the restored files from the first 1 MiB of the backup. A pool that is too small now fails in seconds, not after the copy.
+- The copy still goes into the pool, as today, when the engine's disk has too little room. A managed pool grows on the host's disk, so there the restored files count too.
+- Builds copy one backup at a time, so two builds cannot both count on the same free space. The second one waits.
 - `pool_full` names the space needed and, on a managed pool, a `poolSize` that fits.
 - The copy is deleted right after the restore, before any script runs. A copy left by a killed build is listed by `status` and removed by the next `image build`.
 - A build script cannot overwrite another build's copy, and cannot find its path.
@@ -35,7 +36,7 @@ None.
 | Path | Change |
 |---|---|
 | Local `.bak`, with or without `--replace`, pool format 1 or 2 | New place, earlier check |
-| `.bak` under `<pool>/import/` | Still used in place and kept. The space check now comes before hashing |
+| `.bak` under `<pool>/import/` | Only the `pool_full` message. Still used in place and kept |
 | Backup URL | Only the `pool_full` message |
 | SQL scripts | Only removes leftover copies at the start |
 | BACPAC, `image import` | None |
@@ -47,12 +48,13 @@ Exit codes, error codes and pool formats do not change. `status --format json` g
 
 - Resizing a pool.
 - Restoring without any copy from a path outside the pool.
-- Checking that the Docker disk has room for a managed pool file to grow. A build that fills that disk fails as today.
+- Reserving disk space for a restore. Two builds that restore at the same time can still fill the host's disk.
+- Removing the `/pool/build/<id>` folder of a killed build. `status` lists it, as today; a draft is in `docs/feature-drafts.md`.
 
 ## Not verified yet
 
 | Fact | Settled by |
 |---|---|
 | The 50 GB bench passes on the default 60 GB pool | Task 4.2 |
-| Reading the file list from 1 MiB on other SQL Server versions. Microsoft does not document it | No test needed: if the read fails, the build goes on as today |
+| Reading the file list from 1 MiB on other SQL Server versions. Microsoft does not document it | No test needed: if the read fails, a managed pool stages in the pool, as today |
 | Staging and `df` on native Linux with a `loop-xfs` pool | Task 4.1 |
