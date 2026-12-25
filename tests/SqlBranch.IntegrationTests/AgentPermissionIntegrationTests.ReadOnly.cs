@@ -36,6 +36,11 @@ public abstract partial class AgentPermissionScenarios
         "WHERE grantee_principal_id IN (0, 2) AND state IN ('G', 'W') AND (permission_name IN (N'CONTROL', N'TAKE OWNERSHIP', N'ALTER', N'IMPERSONATE') " +
         "OR (class = 0 AND (permission_name LIKE N'ALTER ANY%' OR permission_name LIKE N'CREATE%') AND permission_name NOT LIKE N'%COLUMN%'))";
 
+    /// <summary>A login that gets in as <c>guest</c> must have no more than <c>public</c>: no role and no permission but <c>CONNECT</c>.</summary>
+    private const string GuestBeyondConnect =
+        "SELECT CONCAT(N'guest in role ', USER_NAME(role_principal_id)) FROM sys.database_role_members WHERE member_principal_id = 2 " +
+        "UNION ALL SELECT CONCAT(N'guest has ', permission_name) FROM sys.database_permissions WHERE grantee_principal_id = 2 AND state IN ('G', 'W') AND permission_name <> N'CONNECT'";
+
     private const string DatabaseState =
         "SELECT state_desc, user_access_desc, is_read_only, recovery_model_desc, is_broker_enabled, page_verify_option_desc, " +
         "compatibility_level, containment, is_trustworthy_on, is_db_chaining_on, SUSER_SNAME(owner_sid), collation_name " +
@@ -88,6 +93,8 @@ public abstract partial class AgentPermissionScenarios
     private static async Task<string> StateAsync(IEngineSession sa, string database) =>
         string.Join("; ", await RowsAsync(sa, DatabaseState + database + "'"));
 
+    private sealed class RefusedException(string found) : Exception("refused: " + found);
+
     private sealed class ReadOnlySetup(AgentPermissionScenarios tests, IEngineSession sa, AgentBranch agent, string files)
     {
         public LockedSetup Locked { get; } = new(sa, agent);
@@ -100,7 +107,7 @@ public abstract partial class AgentPermissionScenarios
 
         /// <summary>Who owns the database, or may act as an owner through <c>public</c> or <c>guest</c>. Empty: the check passes.</summary>
         public async Task<IReadOnlyList<string>> CheckAsync() =>
-            [.. await Locked.UnexpectedOwnersAsync(), .. await RowsAsync(sa, OwnerLikeGrants)];
+            [.. await Locked.UnexpectedOwnersAsync(), .. await RowsAsync(sa, OwnerLikeGrants), .. await RowsAsync(sa, GuestBeyondConnect)];
 
         public async Task MakeWritableAsync()
         {
@@ -111,9 +118,24 @@ public abstract partial class AgentPermissionScenarios
         public async Task RunAsync()
         {
             await AttachAsync();
+            await ContinueAsync();
+        }
+
+        /// <summary>Every step after the attach. A step that fails throws, and nothing after it runs.</summary>
+        public async Task ContinueAsync()
+        {
+            Assert.True(Convert.ToBoolean(await sa.ScalarAsync($"SELECT is_read_only FROM sys.databases WHERE name = N'{agent.Name}'", CancellationToken.None), CultureInfo.InvariantCulture),
+                "The attach is not read only.");
             await Locked.EnterAsync();
-            Assert.Empty(await CheckAsync());
+            var found = await CheckAsync();
+            if (found.Count > 0)
+            {
+                throw new RefusedException(string.Join(", ", found));
+            }
+
             await MakeWritableAsync();
+            Assert.Equal($"{agent.Name} | SINGLE_USER", (await RowsAsync(sa, "SELECT DB_NAME(), user_access_desc FROM sys.databases WHERE database_id = DB_ID()"))[0]);
+            Assert.Empty(await CheckAsync());
             await Locked.GrantAsync();
             await Locked.OpenAsync();
         }
@@ -216,7 +238,7 @@ public abstract partial class AgentPermissionScenarios
                 "UNION ALL SELECT N'queue' FROM sys.service_queues WHERE name = N'PlantedQueue' UNION ALL SELECT N'user ' + name FROM sys.database_principals WHERE name IN (N'helper', N'planter')");
             output.WriteLine("left behind: " + string.Join(", ", left));
             Assert.Empty(left);
-            Assert.Equal(["guest"], found);
+            Assert.Contains("guest", found);
         }
         finally
         {
@@ -226,98 +248,300 @@ public abstract partial class AgentPermissionScenarios
         }
     }
 
-    /// <summary>Question b: the same statements from four connections in a loop that starts before the attach.</summary>
+    /// <summary>Everything of a database that a login could have added to: objects, principals, members, permissions, triggers, notifications.</summary>
+    private const string Catalog =
+        "SELECT CONCAT(N'object ', s.name, N'.', o.name, N' ', o.type) FROM sys.objects AS o JOIN sys.schemas AS s ON s.schema_id = o.schema_id WHERE o.is_ms_shipped = 0 " +
+        "UNION ALL SELECT CONCAT(N'principal ', name, N' ', type) FROM sys.database_principals WHERE is_fixed_role = 0 AND principal_id > 4 " +
+        "UNION ALL SELECT CONCAT(N'member ', USER_NAME(member_principal_id), N' of ', USER_NAME(role_principal_id)) FROM sys.database_role_members " +
+        "UNION ALL SELECT CONCAT(N'permission ', state, N' ', permission_name, N' ', class, N' ', USER_NAME(grantee_principal_id)) FROM sys.database_permissions WHERE class <> 1 OR major_id >= 0 " +
+        "UNION ALL SELECT CONCAT(N'trigger ', name, N' ', is_disabled) FROM sys.triggers " +
+        "UNION ALL SELECT CONCAT(N'notification ', name) FROM sys.event_notifications";
+
+    private async Task<string[]> CatalogAsync(string database, string without)
+    {
+        await using var sa = await SaAsync();
+        await sa.ExecuteAsync($"USE [{database}];", CancellationToken.None);
+        var rows = (await RowsAsync(sa, Catalog)).Where(r => !r.Contains(without, StringComparison.Ordinal)).Order(StringComparer.Ordinal).ToArray();
+        await sa.ExecuteAsync("USE master;", CancellationToken.None);
+        return rows;
+    }
+
+    /// <summary>
+    /// Question b: two other logins try from before the attach until after <c>MULTI_USER</c>, inside the database and from
+    /// <c>master</c> by its name. With <c>guest</c> in <c>db_owner</c> the setup refuses; with a connecting <c>guest</c> it finishes.
+    /// </summary>
     [IntegrationFact]
     public async Task ReadOnly_intruders_in_a_loop_from_before_the_attach_change_nothing()
     {
-        await EnsureImageAsync("guestowner", "ALTER ROLE db_owner ADD MEMBER guest");
+        await EnsureImageAsync("guestowner", "CREATE TABLE dbo.Item (Id int NOT NULL)", "ALTER ROLE db_owner ADD MEMBER guest");
+        await EnsureImageAsync("connectguest", "CREATE TABLE dbo.Item (Id int NOT NULL)", "GRANT CONNECT TO guest");
         await EnsureImageAsync("plain", "CREATE TABLE dbo.Item (Id int NOT NULL)");
         var done = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
         var outcomes = new List<string>();
+        var changed = new List<string>();
         try
         {
             var other = await CreateAgentAsync("agent-other", "plain");
-            for (var round = 0; round < 5; round++)
+            var second = await CreateAgentAsync("agent-second", "plain");
+            var expected = new Dictionary<string, string[]>();
+            foreach (var image in new[] { "guestowner", "connectguest" })
             {
-                var (agent, files) = await DetachedBranchAsync("agent-target", "guestowner");
-                var stop = false;
-                var tries = Task.WhenAll(Enumerable.Range(0, 4).Select(_ => Task.Run(async () =>
+                await Kit.CreateAsync("agent-as-is", image);
+                expected[image] = await CatalogAsync("agent-as-is", "sqlbranch_");
+                await Kit.DropBranchAsync("agent-as-is");
+            }
+
+            // The single slot, going offline, renaming and dropping only take the branch away; the cleanup test covers them.
+            string[] inside = [.. IntruderSteps.Where(s => !s.Contains("SINGLE_USER", StringComparison.Ordinal)), "INSERT dbo.Item (Id) VALUES (1)", $"CREATE USER planter FOR LOGIN [{second.Login}]", "ALTER ROLE db_owner ADD MEMBER planter"];
+            string[] outside =
+            [
+                "ALTER DATABASE [agent-target] SET READ_WRITE WITH ROLLBACK IMMEDIATE", "ALTER DATABASE [agent-target] SET MULTI_USER WITH ROLLBACK IMMEDIATE",
+                "ALTER DATABASE [agent-target] SET ENABLE_BROKER WITH ROLLBACK IMMEDIATE",
+            ];
+            foreach (var image in new[] { "guestowner", "connectguest" })
+            {
+                for (var round = 0; round < 5; round++)
                 {
-                    await using var intruder = new SqlConnection(ConnectionString(other, "master"));
-                    await intruder.OpenAsync();
-                    while (!Volatile.Read(ref stop))
+                    var (agent, files) = await DetachedBranchAsync("agent-target", image);
+                    var stop = false;
+                    var entered = 0;
+                    var tries = Task.WhenAll(new[] { other, second, other, second }.Select(login => Task.Run(async () =>
                     {
-                        if (intruder.State != System.Data.ConnectionState.Open)
+                        await using var intruder = new SqlConnection(ConnectionString(login, "master"));
+                        await intruder.OpenAsync();
+                        while (!Volatile.Read(ref stop))
                         {
-                            await intruder.OpenAsync();
-                        }
-
-                        if (await AttemptAsync(intruder, "USE [agent-target]") != "done")
-                        {
-                            continue;
-                        }
-
-                        // All but taking the single slot, which would only end the round.
-                        foreach (var step in IntruderSteps.Where(s => !s.Contains("SINGLE_USER", StringComparison.Ordinal)))
-                        {
-                            if (await AttemptAsync(intruder, step) == "done")
+                            if (intruder.State != System.Data.ConnectionState.Open)
                             {
-                                done.AddOrUpdate(step, 1, (_, n) => n + 1);
+                                await intruder.OpenAsync();
                             }
-                        }
 
-                        await AttemptAsync(intruder, "USE master");
+                            foreach (var step in outside)
+                            {
+                                if (await AttemptAsync(intruder, step) == "done")
+                                {
+                                    done.AddOrUpdate($"{image}: {step}", 1, (_, n) => n + 1);
+                                }
+                            }
+
+                            if (await AttemptAsync(intruder, "USE [agent-target]") != "done")
+                            {
+                                continue;
+                            }
+
+                            Interlocked.Increment(ref entered);
+                            foreach (var step in inside)
+                            {
+                                if (await AttemptAsync(intruder, step) == "done")
+                                {
+                                    done.AddOrUpdate($"{image}: {step}", 1, (_, n) => n + 1);
+                                }
+                            }
+
+                            await AttemptAsync(intruder, "USE master");
+                        }
+                    })));
+                    var outcome = "finished";
+                    await using var sa = await SaAsync();
+                    try
+                    {
+                        var setup = new ReadOnlySetup(this, sa, agent, files);
+                        await setup.AttachAsync();
+                        await Task.Delay(1000);
+                        await setup.ContinueAsync();
+                        await Task.Delay(1000);
                     }
-                })));
-                await using var sa = await SaAsync();
-                try
-                {
-                    var setup = new ReadOnlySetup(this, sa, agent, files);
-                    await setup.AttachAsync();
-                    await Task.Delay(1000);
-                    await setup.Locked.EnterAsync();
-                    var found = await setup.CheckAsync();
-                    var state = await StateAsync(sa, agent.Name);
-                    var planted = await sa.ScalarAsync("SELECT COUNT(*) FROM sys.objects WHERE name LIKE N'Planted%'", CancellationToken.None);
-                    outcomes.Add($"check [{string.Join(", ", found)}], planted {planted}, read only {state.Split('|')[2].Trim()}");
-                }
-                catch (EngineSqlException ex)
-                {
-                    outcomes.Add("sa failed: " + ex.Message.ReplaceLineEndings(" "));
-                }
-                finally
-                {
-                    Volatile.Write(ref stop, true);
-                    await tries;
-                    await AttemptAsync(sa, "USE master;");
+                    catch (Exception ex) when (ex is RefusedException or EngineSqlException or Xunit.Sdk.XunitException)
+                    {
+                        outcome = ex.Message.ReplaceLineEndings(" ");
+                    }
+                    finally
+                    {
+                        Volatile.Write(ref stop, true);
+                        await tries;
+                        await AttemptAsync(sa, "USE master;");
+                    }
+
+                    if (outcome == "finished")
+                    {
+                        var after = await CatalogAsync("agent-target", agent.User);
+                        var difference = after.Except(expected[image]).Concat(expected[image].Except(after)).ToArray();
+                        var rows = Convert.ToInt32(await sa.ScalarAsync("SELECT COUNT(*) FROM [agent-target].dbo.Item", CancellationToken.None), CultureInfo.InvariantCulture);
+                        if (difference.Length > 0 || rows != 0)
+                        {
+                            changed.Add($"{image} round {round}: {string.Join("; ", difference)}, rows {rows}");
+                        }
+                    }
+
+                    outcomes.Add($"{image} {round}: {outcome} (entries {entered})");
                     await RemoveAsync("agent-target");
                 }
             }
 
             output.WriteLine("rounds: " + string.Join(" / ", outcomes));
             output.WriteLine("statements that succeeded: " + string.Join("; ", done.Select(d => $"{d.Key} x {d.Value}")));
-            Assert.DoesNotContain(done.Keys, k => k.StartsWith("CREATE", StringComparison.Ordinal) || k.StartsWith("GRANT", StringComparison.Ordinal) ||
-                k.StartsWith("EXEC", StringComparison.Ordinal) || k.StartsWith("ALTER ROLE", StringComparison.Ordinal) || k.Contains("READ_WRITE", StringComparison.Ordinal));
+            Assert.Empty(changed);
+            Assert.DoesNotContain(outcomes, o => o.StartsWith("guestowner", StringComparison.Ordinal) && o.Contains(": finished", StringComparison.Ordinal));
+            Assert.DoesNotContain(done.Keys, k => k.Contains(": CREATE", StringComparison.Ordinal) || k.Contains(": GRANT", StringComparison.Ordinal) ||
+                k.Contains(": EXEC", StringComparison.Ordinal) || k.Contains(": INSERT", StringComparison.Ordinal) || k.Contains(": ALTER ROLE", StringComparison.Ordinal) ||
+                k.Contains("READ_WRITE", StringComparison.Ordinal));
         }
         finally
         {
+            await RemoveAsync("agent-target");
+            await Kit.DropBranchAsync("agent-as-is");
+            await RemoveAsync("agent-other");
+            await RemoveAsync("agent-second");
+        }
+    }
+
+    private static readonly string[] Settings =
+    [
+        "ENABLE_BROKER WITH ROLLBACK IMMEDIATE", "NEW_BROKER WITH ROLLBACK IMMEDIATE", "HONOR_BROKER_PRIORITY ON", "RECOVERY SIMPLE", "AUTO_CLOSE ON",
+        "AUTO_SHRINK ON", "PAGE_VERIFY NONE", "ANSI_NULLS ON", "RECURSIVE_TRIGGERS ON", "CURSOR_DEFAULT LOCAL", "AUTO_UPDATE_STATISTICS OFF",
+        "PARAMETERIZATION FORCED", "ALLOW_SNAPSHOT_ISOLATION ON", "READ_COMMITTED_SNAPSHOT ON", "DELAYED_DURABILITY = FORCED",
+        "TARGET_RECOVERY_TIME = 120 SECONDS", "TRUSTWORTHY ON", "DB_CHAINING ON", "CONTAINMENT = PARTIAL", "ENCRYPTION ON",
+        "COMPATIBILITY_LEVEL = 100", "QUERY_STORE = OFF", "DATE_CORRELATION_OPTIMIZATION ON", "ACCELERATED_DATABASE_RECOVERY = ON",
+    ];
+
+    private async Task<Dictionary<string, string>> DatabaseRowAsync(string database)
+    {
+        await using var connection = new SqlConnection(new SqlConnectionStringBuilder
+        {
+            DataSource = $"127.0.0.1,{World.Port.ToString(CultureInfo.InvariantCulture)}",
+            UserID = "sa",
+            Password = World.Password,
+            TrustServerCertificate = true,
+            Pooling = false,
+        }.ConnectionString);
+        await connection.OpenAsync();
+        await using var command = new SqlCommand($"SELECT * FROM sys.databases WHERE name = N'{database}'", connection);
+        await using var reader = await command.ExecuteReaderAsync();
+        Assert.True(await reader.ReadAsync());
+        string[] own = ["name", "database_id", "create_date", "service_broker_guid", "log_reuse_wait", "log_reuse_wait_desc"];
+        return Enumerable.Range(0, reader.FieldCount).Where(i => !own.Contains(reader.GetName(i)))
+            .ToDictionary(reader.GetName, i => Convert.ToString(reader.GetValue(i), CultureInfo.InvariantCulture) ?? "");
+    }
+
+    /// <summary>
+    /// Question b: which settings changed on the read-only database are still there after <c>READ_WRITE</c>, and which of them a
+    /// login that only connects as <c>guest</c> can change. The setup of a <c>guest</c> owner is refused; it is finished here only to look.
+    /// </summary>
+    [IntegrationFact]
+    public async Task ReadOnly_settings_an_intruder_changed_and_what_is_left_of_them()
+    {
+        await EnsureImageAsync("guestowner", "CREATE TABLE dbo.Item (Id int NOT NULL)", "ALTER ROLE db_owner ADD MEMBER guest");
+        await EnsureImageAsync("connectguest", "CREATE TABLE dbo.Item (Id int NOT NULL)", "GRANT CONNECT TO guest");
+        await EnsureImageAsync("plain", "CREATE TABLE dbo.Item (Id int NOT NULL)");
+        try
+        {
+            var other = await CreateAgentAsync("agent-other", "plain");
+            foreach (var image in new[] { "connectguest", "guestowner" })
+            {
+                await Kit.CreateAsync("agent-as-is", image);
+                var expected = await DatabaseRowAsync("agent-as-is");
+                await Kit.DropBranchAsync("agent-as-is");
+
+                var (agent, files) = await DetachedBranchAsync("agent-target", image);
+                await using var sa = await SaAsync();
+                var setup = new ReadOnlySetup(this, sa, agent, files);
+                await setup.AttachAsync();
+                var attached = await DatabaseRowAsync("agent-target");
+                var accepted = new List<string>();
+                await using (var intruder = new SqlConnection(ConnectionString(other, "master")))
+                {
+                    await intruder.OpenAsync();
+                    foreach (var setting in Settings)
+                    {
+                        var result = await AttemptAsync(intruder, $"ALTER DATABASE [agent-target] SET {setting}");
+                        if (result == "done")
+                        {
+                            accepted.Add(setting);
+                        }
+                        else
+                        {
+                            output.WriteLine($"{image}: {setting} -> {result}");
+                        }
+                    }
+                }
+
+                output.WriteLine($"{image}: accepted from the intruder: {string.Join("; ", accepted)}");
+                await setup.Locked.EnterAsync();
+                await setup.MakeWritableAsync();
+                await setup.Locked.GrantAsync();
+                await setup.Locked.OpenAsync();
+                var after = await DatabaseRowAsync("agent-target");
+                output.WriteLine($"{image}: differs from today's branch: {string.Join("; ", expected.Where(e => after[e.Key] != e.Value).Select(e => $"{e.Key}: {e.Value} -> {after[e.Key]}"))}");
+                output.WriteLine($"{image}: right after the attach differs: {string.Join("; ", expected.Where(e => attached[e.Key] != e.Value).Select(e => $"{e.Key}: {e.Value} -> {attached[e.Key]}"))}");
+                if (image == "connectguest")
+                {
+                    Assert.Empty(accepted);
+                }
+
+                await RemoveAsync("agent-target");
+            }
+        }
+        finally
+        {
+            await RemoveAsync("agent-target");
+            await Kit.DropBranchAsync("agent-as-is");
             await RemoveAsync("agent-other");
         }
     }
 
-    /// <summary>Question c: the connection of <c>sa</c> is lost at each step, for an image that only lets <c>guest</c> connect.</summary>
+    /// <summary>The check refuses every image in which a login that enters as <c>guest</c> would have more than <c>public</c>.</summary>
+    [IntegrationFact]
+    public async Task ReadOnly_check_refuses_a_guest_with_more_than_connect()
+    {
+        (string Image, string Grant)[] cases =
+        [
+            ("guestsecurity", "ALTER ROLE db_securityadmin ADD MEMBER guest"), ("guestwriter", "ALTER ROLE db_datawriter ADD MEMBER guest"),
+            ("guestinsert", "GRANT INSERT TO guest"), ("publiccontrol", "GRANT CONTROL TO public"),
+            ("nestedowner", "CREATE ROLE r1; ALTER ROLE db_owner ADD MEMBER r1; ALTER ROLE r1 ADD MEMBER guest"),
+        ];
+        try
+        {
+            foreach (var (image, grant) in cases)
+            {
+                await EnsureImageAsync(image, "CREATE TABLE dbo.Item (Id int NOT NULL)", "GRANT CONNECT TO guest", grant);
+                var (agent, files) = await DetachedBranchAsync("agent-target", image);
+                await using var sa = await SaAsync();
+                var setup = new ReadOnlySetup(this, sa, agent, files);
+                var refused = await Assert.ThrowsAsync<RefusedException>(setup.RunAsync);
+                output.WriteLine($"{image}: {refused.Message}");
+                await AttemptAsync(sa, "USE master;");
+                await RemoveAsync("agent-target");
+            }
+        }
+        finally
+        {
+            await RemoveAsync("agent-target");
+        }
+    }
+
+    /// <summary>
+    /// Question c: the connection of <c>sa</c> is lost at each step. With a <c>guest</c> that only connects, whoever enters has no more
+    /// than <c>public</c>. With <c>guest</c> in <c>db_owner</c> the setup refuses before the files are writable, and nothing can be written.
+    /// </summary>
     [IntegrationFact]
     public async Task ReadOnly_losing_the_sa_connection_leaves_at_most_public_rights_and_a_removable_branch()
     {
         await EnsureImageAsync("connectguest", "CREATE TABLE dbo.Item (Id int NOT NULL)", "GRANT CONNECT TO guest");
+        await EnsureImageAsync("guestowner", "CREATE TABLE dbo.Item (Id int NOT NULL)", "ALTER ROLE db_owner ADD MEMBER guest");
         await EnsureImageAsync("plain", "CREATE TABLE dbo.Item (Id int NOT NULL)");
         var problems = new List<string>();
         try
         {
             var other = await CreateAgentAsync("agent-other", "plain");
-            foreach (var step in new[] { "attached", "single user", "read write", "halfway through the setup" })
+            (string Image, string Step)[] cases =
+            [
+                ("connectguest", "attached"), ("connectguest", "single user"), ("connectguest", "chmod"), ("connectguest", "read write"),
+                ("connectguest", "halfway through the setup"), ("guestowner", "attached"), ("guestowner", "single user"),
+            ];
+            foreach (var (image, step) in cases)
             {
-                var (agent, files) = await DetachedBranchAsync("agent-target", "connectguest");
+                var name = $"{image}, lost when {step}";
+                var (agent, files) = await DetachedBranchAsync("agent-target", image);
                 await using var sa = await SaAsync();
                 var setup = new ReadOnlySetup(this, sa, agent, files);
                 await setup.AttachAsync();
@@ -325,7 +549,13 @@ public abstract partial class AgentPermissionScenarios
                 if (step != "attached")
                 {
                     await setup.Locked.EnterAsync();
-                    Assert.Empty(await setup.CheckAsync());
+                    var found = await setup.CheckAsync();
+                    Assert.Equal(image == "guestowner", found.Count > 0);
+                }
+
+                if (step == "chmod")
+                {
+                    await ModeAsync("640", PathsOf(files));
                 }
 
                 if (step is "read write" or "halfway through the setup")
@@ -349,56 +579,136 @@ public abstract partial class AgentPermissionScenarios
 
                 await Task.Delay(1000);
                 await using var check = await SaAsync();
-                output.WriteLine($"lost when {step}: {await StateAsync(check, agent.Name)}");
+                var modes = (await Kit.InPoolAsync($"stat -c %a {string.Join(' ', PathsOf(files))}")).ReplaceLineEndings(" ");
+                output.WriteLine($"{name}: {await StateAsync(check, agent.Name)}; file modes {modes}");
 
-                var stop = false;
                 var holder = new SqlConnection(ConnectionString(other, "master"));
                 await holder.OpenAsync();
                 var entered = await AttemptAsync(holder, $"USE [{agent.Name}]");
-                output.WriteLine($"lost when {step}: another agent enters: {entered}");
+                output.WriteLine($"{name}: another agent enters: {entered}");
                 if (entered == "done")
                 {
                     var rights = await ColumnsAsync(holder,
                         "SELECT IS_MEMBER('db_owner'), HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'CONTROL'), HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'ALTER'), " +
                         "HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'CREATE TABLE'), HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'INSERT'), HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'SELECT')");
                     var all = await ColumnsAsync(holder, "SELECT permission_name FROM sys.fn_my_permissions(NULL, 'DATABASE') ORDER BY 1");
-                    output.WriteLine($"lost when {step}: db_owner|CONTROL|ALTER|CREATE TABLE|INSERT|SELECT = {rights[0]}; all: {string.Join(", ", all)}");
-                    if (!rights[0].StartsWith("0 | 0 | 0 | 0 | 0", StringComparison.Ordinal))
+                    var create = await AttemptAsync(holder, "CREATE TABLE dbo.Planted (Id int)");
+                    var insert = await AttemptAsync(holder, "INSERT dbo.Item (Id) VALUES (1)");
+                    var writable = await AttemptAsync(holder, "ALTER DATABASE CURRENT SET READ_WRITE");
+                    output.WriteLine($"{name}: db_owner|CONTROL|ALTER|CREATE TABLE|INSERT|SELECT = {rights[0]}; all: {string.Join(", ", all)}; CREATE TABLE {create}; INSERT {insert}; SET READ_WRITE {writable}");
+                    if (create == "done" || insert == "done" || (image == "connectguest" && !rights[0].StartsWith("0 | 0 | 0 | 0 | 0", StringComparison.Ordinal)))
                     {
-                        problems.Add($"{step}: {rights[0]}");
+                        problems.Add($"{name}: {rights[0]}, CREATE TABLE {create}, INSERT {insert}");
                     }
                 }
 
-                // The entered login keeps its connection and takes the database back whenever it is put out.
-                var keep = Task.Run(async () =>
+                if (image == "guestowner" && modes.Split(' ').Any(m => m != "440"))
                 {
-                    while (!Volatile.Read(ref stop))
-                    {
-                        try
-                        {
-                            if (holder.State != System.Data.ConnectionState.Open)
-                            {
-                                await holder.OpenAsync();
-                            }
-
-                            await AttemptAsync(holder, $"USE [{agent.Name}]");
-                        }
-                        catch (Exception ex) when (ex is SqlException or InvalidOperationException)
-                        {
-                            await Task.Delay(10);
-                        }
-                    }
-                });
-                var removed = World.RunCli("branch", "rm", agent.Name, "--format", "json");
-                Volatile.Write(ref stop, true);
-                await keep;
-                await holder.DisposeAsync();
-                output.WriteLine($"lost when {step}: branch rm while the login keeps trying: exit {removed.Exit} {(removed.Exit == 0 ? "" : removed.Out.ReplaceLineEndings(" "))}");
-                if (removed.Exit != 0)
-                {
-                    problems.Add($"{step}: branch rm exit {removed.Exit}");
+                    problems.Add($"{name}: file modes {modes}");
                 }
 
+                var removed = await RemoveWhileHeldAsync(holder, agent.Name);
+                output.WriteLine($"{name}: branch rm while the login keeps trying: {removed}");
+                if (removed != "exit 0")
+                {
+                    problems.Add($"{name}: branch rm {removed}");
+                }
+
+                await RemoveAsync("agent-target");
+            }
+
+            Assert.Empty(problems);
+        }
+        finally
+        {
+            await RemoveAsync("agent-target");
+            await RemoveAsync("agent-other");
+        }
+    }
+
+    /// <summary><c>branch rm</c> while <paramref name="holder"/> keeps its connection and takes the database again whenever it is put out.</summary>
+    private async Task<string> RemoveWhileHeldAsync(SqlConnection holder, string branch)
+    {
+        var stop = false;
+        var keep = Task.Run(async () =>
+        {
+            while (!Volatile.Read(ref stop))
+            {
+                try
+                {
+                    if (holder.State != System.Data.ConnectionState.Open)
+                    {
+                        await holder.OpenAsync();
+                    }
+
+                    await AttemptAsync(holder, $"USE [{branch}]");
+                }
+                catch (Exception ex) when (ex is SqlException or InvalidOperationException)
+                {
+                    await Task.Delay(10);
+                }
+            }
+        });
+        var removed = World.RunCli("branch", "rm", branch, "--format", "json");
+        Volatile.Write(ref stop, true);
+        await keep;
+        await holder.DisposeAsync();
+        return removed.Exit == 0 ? "exit 0" : $"exit {removed.Exit} {removed.Out.ReplaceLineEndings(" ")}";
+    }
+
+    /// <summary>Question c: whatever a <c>db_owner</c> intruder does to the read-only database, the setup refuses and the branch can be removed.</summary>
+    [IntegrationFact]
+    public async Task ReadOnly_the_branch_can_be_removed_whatever_the_intruder_did()
+    {
+        await EnsureImageAsync("guestowner", "CREATE TABLE dbo.Item (Id int NOT NULL)", "ALTER ROLE db_owner ADD MEMBER guest");
+        await EnsureImageAsync("plain", "CREATE TABLE dbo.Item (Id int NOT NULL)");
+        var problems = new List<string>();
+        try
+        {
+            var other = await CreateAgentAsync("agent-other", "plain");
+            foreach (var damage in new[]
+            {
+                "ALTER DATABASE [agent-target] SET SINGLE_USER WITH ROLLBACK IMMEDIATE", "ALTER DATABASE [agent-target] SET OFFLINE WITH ROLLBACK IMMEDIATE",
+                "ALTER DATABASE [agent-target] SET EMERGENCY WITH ROLLBACK IMMEDIATE", "ALTER DATABASE [agent-target] MODIFY NAME = [agent-renamed]",
+                "DROP DATABASE [agent-target]",
+            })
+            {
+                var (agent, files) = await DetachedBranchAsync("agent-target", "guestowner");
+                await using var sa = await SaAsync();
+                var setup = new ReadOnlySetup(this, sa, agent, files);
+                await setup.AttachAsync();
+                var holder = new SqlConnection(ConnectionString(other, "master"));
+                await holder.OpenAsync();
+                if (damage.Contains("SINGLE_USER", StringComparison.Ordinal))
+                {
+                    await AttemptAsync(holder, "USE [agent-target]");
+                }
+
+                var did = await AttemptAsync(holder, damage);
+                string outcome;
+                try
+                {
+                    await setup.ContinueAsync();
+                    outcome = "the setup went through";
+                    problems.Add($"{damage}: {outcome}");
+                }
+                catch (Exception ex) when (ex is RefusedException or EngineSqlException or InvalidOperationException or Xunit.Sdk.XunitException)
+                {
+                    outcome = ex.Message.ReplaceLineEndings(" ");
+                }
+
+                await AttemptAsync(sa, "USE master;");
+                var removed = await RemoveWhileHeldAsync(holder, agent.Name);
+                await using var check = await SaAsync();
+                var databases = await RowsAsync(check, "SELECT name, state_desc FROM sys.databases WHERE name LIKE N'agent-target%' OR name LIKE N'agent-renamed%'");
+                var left = await Kit.InPoolAsync($"ls {string.Join(' ', PathsOf(files))} 2>/dev/null || true");
+                output.WriteLine($"{damage}: intruder {did}; setup: {outcome}; branch rm {removed}; databases left [{string.Join("; ", databases)}]; files left [{left.ReplaceLineEndings(" ")}]");
+                if (removed != "exit 0" || databases.Count > 0 || left.Length > 0)
+                {
+                    problems.Add($"{damage}: rm {removed}, databases {databases.Count}, files {left}");
+                }
+
+                await AttemptAsync(check, "IF DB_ID(N'agent-renamed') IS NOT NULL DROP DATABASE [agent-renamed];");
                 await RemoveAsync("agent-target");
             }
 
@@ -424,14 +734,17 @@ public abstract partial class AgentPermissionScenarios
             var asIs = (await FiredAsync(sa, "noisy-as-is")).Count;
             var (agent, files) = await DetachedBranchAsync("agent-target", "noisy");
             var setup = new ReadOnlySetup(this, sa, agent, files);
-            await setup.RunAsync();
+            await setup.AttachAsync();
+            // As an intruder could: with the broker on, the image's own notification and activation can run.
+            await sa.ExecuteAsync("ALTER DATABASE [agent-target] SET ENABLE_BROKER WITH ROLLBACK IMMEDIATE;", CancellationToken.None);
+            await setup.ContinueAsync();
             await Task.Delay(5000);
             var rows = await FiredAsync(sa, agent.Name);
             output.WriteLine($"rows in the image {asIs}, after the setup {rows.Count}: {string.Join("; ", rows.Skip(asIs))}");
             output.WriteLine("state: " + await StateAsync(sa, agent.Name));
             output.WriteLine("events waiting in the queue: " + await sa.ScalarAsync("SELECT COUNT(*) FROM [agent-target].dbo.EventQueue", CancellationToken.None));
             output.WriteLine("notifications kept: " + await sa.ScalarAsync("SELECT COUNT(*) FROM [agent-target].sys.event_notifications", CancellationToken.None));
-            Assert.Equal(asIs, rows.Count);
+            Assert.DoesNotContain(rows.Skip(asIs), r => r.Contains("t_all", StringComparison.Ordinal) || r.Contains("sysadmin=1", StringComparison.Ordinal));
         }
         finally
         {
