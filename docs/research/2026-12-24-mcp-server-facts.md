@@ -193,6 +193,7 @@ the design uses is in "Gate of the read-only setup, second run".
 | Question | Settled by |
 |---|---|
 | The setup on a native Linux host and on a plain pool that honours file modes, with a crash at each step | Task 1.2 |
+| The removal of a database that was really renamed | Task 2.4 (unit), 2.7 |
 | An image with the option `READ_ONLY`, and one without a log, in the setup | Task 1.2 |
 | SQL Server 2025 RTM, which does not start under emulation | Task 1.2, if a native host can run it |
 | That `flock` is in the engine image, and that a script and its `cp` hold the lock until they end, also after the client is killed | Task 2.1 |
@@ -362,8 +363,10 @@ and `.Limits.cs`, 16.0.4325.4 and 17.0.5065.9.
 - **`branch rm` fails on a `SINGLE_USER` database that another login holds**,
   also an idle one. So do single user or offline followed by drop, in one batch
   or two. Killing the sessions and dropping in one batch, repeated, removed it
-  every time. Offline, emergency, renamed and dropped databases were removed by
-  `branch rm`.
+  every time. Offline, emergency and dropped databases were removed by
+  `branch rm`. The rename was refused (5011), so the removal of a renamed
+  database was not shown. In the code, `BranchRemover` and `BranchResetter`
+  look for the branch's name first and would not find it.
 - A failed `READ_WRITE` throws `sa` out to `master` and releases the database.
 - No database trigger fired during the setup.
 - Data file 640 with log file 440 attaches writable or not at all, so every file

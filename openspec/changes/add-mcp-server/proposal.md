@@ -21,7 +21,9 @@ Prerequisite, checked 2026-12-24: "0.2 archived (agent skill)" is met. `add-test
 
 - If the image has a module that runs as the database owner and calls other code, the agent can change that code and gain the owner's rights in its branch. That includes `BACKUP`, which can overwrite pool files such as another branch's record.
 - What an image denies to `public` is not a wall. A procedure the agent creates can reach such data through ownership chaining.
-- If the image has `guest` in `db_owner`, another agent may, on every attempt, read the new branch, change its settings, take it offline or delete it before SqlBranch refuses the image. It can never change data, schema or permissions, and the create fails.
+- If the image has `guest` in `db_owner`, another agent may, on every attempt, read the new branch, change its settings, take it offline or delete it before SqlBranch refuses the image. The create then fails.
+- After a lost connection, another login may write what the image allows `public` into an unfinished branch. Such a branch is never handed out.
+- When a branch is removed, SqlBranch ends the sessions that hold it by their number. In a very small window that number can belong to a new, unrelated connection, which is then ended.
 - An event notification in the image can run its code as the database owner, not as `sysadmin`.
 - An agent that also has a shell can run `sqlbranch` or `docker` itself.
 - Databases that let `guest` connect stay open to it, and it can fill the pool or slow the engine.
@@ -45,11 +47,12 @@ Prerequisite, checked 2026-12-24: "0.2 archived (agent skill)" is met. `add-test
 ## Impact
 
 - `SqlBranch.Cli`: the new command and the SDK reference. Publish size grows by about 2.2 MiB, and two `Microsoft.Extensions.*` abstractions packages move from 10.0.15 to 11.0.1. `SqlBranch.Testing` gets no new dependency.
-- `SqlBranch.Core`: an optional guard and login step in create, remove, prune and status, and a refusal in reset. No change to pool formats, `branch.json` fields, error codes or settings. The JSON of `branch prune` gets one new list, `removedLogins`.
+- `SqlBranch.Core`: an optional guard and login step in create, remove, prune and status, and two refusals in reset. No change to pool formats, `branch.json` fields, error codes or settings. The JSON of `branch prune` gets one new list, `removedLogins`.
 - Pool formats 1 and 2 both work. The server never upgrades a pool.
-- `create_branch` refuses an image that denies `CONNECT` to `public`, gives `guest` more than `CONNECT`, or gives owner-like rights to `public` or to a login that is not a `sysadmin`. It refuses an image whose files need a version upgrade on this engine: build the image again there. It refuses a pool that ignores file modes, such as a folder shared from macOS: use the managed pool. The CLI still makes ordinary branches in all these cases.
+- `create_branch` refuses an image that denies `CONNECT` to `public`, gives `guest` more than `CONNECT`, gives owner-like rights to `public`, or has a user of a login on this engine that is not a `sysadmin`. The last happens with an image made from a backup of an agent's branch that still exists. It refuses an image whose files need a version upgrade on this engine: build the image again there. It refuses a pool that ignores file modes, such as a folder shared from macOS: use the managed pool. The CLI still makes ordinary branches in all these cases.
 - An agent branch takes 0.6 to 1.1 seconds longer to create than an ordinary one, measured on an emulated engine.
-- `create_branch` also refuses while the engine has a login that someone added and that is not a `sysadmin`. Such a login could match a user inside an image and have that user's rights in the agent's branch. The error names the logins to remove. It refuses for the same reason while `contained database authentication` is on, which SqlBranch never does. The CLI checks neither.
+- `create_branch` also refuses while the engine has a login that someone added and that is not a `sysadmin`. Such a login could get into the agent's branch in ways the check of the image does not see, for example through a group. The error names the logins to remove. It refuses for the same reason while `contained database authentication` is on, which SqlBranch never does. The CLI checks neither.
+- `branch rm` and `branch prune` find the database of any branch by its files. Today they delete the files of a renamed database while it is still attached. `branch reset` refuses a renamed database.
 - `master` gets a small table with one row per agent login.
 - When reading the engine credentials fails, the CLI's message no longer quotes Docker's error output.
 - On a format-2 pool the tools refuse an image that has no version yet, instead of giving it one as `branch create` does.

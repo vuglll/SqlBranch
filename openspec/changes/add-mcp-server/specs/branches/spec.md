@@ -3,7 +3,7 @@
 ## ADDED Requirements
 
 ### Requirement: Agent branches cannot be reset
-`branch reset`, with or without `--latest`, MUST refuse a branch created by `sqlbranch mcp` before it changes anything, exit with code 1 and `error.code` "operation_failed", and say to create a new branch instead. On a pool that uses format 1, `--latest` SHALL still exit with code 3 and "pool_upgrade_required".
+`branch reset`, with or without `--latest`, MUST refuse a branch created by `sqlbranch mcp` before it changes anything, exit with code 1 and `error.code` "operation_failed", and say to create a new branch instead, also when the image, the base or a current version is gone. On a pool that uses format 1, `--latest` SHALL still exit with code 3 and "pool_upgrade_required".
 
 #### Scenario: Person resets an agent's branch
 - **WHEN** the clone mode is `thin` or `copy`, the pool uses format 2, a session with the agent's string is open, and the user runs `sqlbranch branch reset agent-0000000b`, and then the same with `--latest`
@@ -46,12 +46,50 @@
 - **THEN** no login is changed or removed
 
 ### Requirement: Agent branches can be removed while someone holds them
-`branch rm`, `branch prune` and `remove_branch` SHALL remove an agent branch also when another login holds its database in single-user mode or keeps trying to enter it, and when its database is offline or was renamed. They SHALL end only sessions that use that database.
+`branch rm`, `branch prune` and `remove_branch` SHALL remove an agent branch also when another login holds its database in single-user mode or keeps trying to enter it, when the database is offline, and when the branch's own login has a session in any database. They SHALL look only for sessions that use that database or belong to that login, and end only those.
 
 #### Scenario: Another login holds the database
 - **WHEN** a `create_branch` was killed while its database was in single-user mode, another agent's login entered that database and stays in it, and the user runs `sqlbranch branch rm` with that branch's name
 - **THEN** the command exits with code 0, and the database, folder and login of the branch are gone
 - **AND** a session of the other login in its own branch still answers a query
+
+#### Scenario: Pooled session in master
+- **WHEN** a session opened with the string of `agent-0000000b` is idle in `master`, and the user runs `sqlbranch branch rm agent-0000000b`
+- **THEN** the command exits with code 0, and the login is gone
+
+#### Scenario: Pooled session of a leftover login
+- **WHEN** SqlBranch 0.2.2 removed agent branch `agent-0000000c` (tested by deleting the branch without its login), a session of its login is idle in `master`, and the user runs `sqlbranch branch prune`
+- **THEN** the command exits with code 0, and the login is gone
+
+### Requirement: A removal that runs out of time can be repeated
+When the sessions, database or login of an agent branch cannot be removed within 30 seconds, `branch rm` SHALL exit with code 1, and `branch prune` SHALL list the branch in `failed`, go on with the others and exit with code 1. Both SHALL name what is left and keep the branch's record and expiry. Running the command again SHALL finish the removal.
+
+#### Scenario: Large transaction rolls back
+- **WHEN** another session holds the database of expired branch `agent-0000000a` with a large open transaction whose rollback takes longer than 30 seconds, and the user runs `sqlbranch branch prune`, and again after the rollback
+- **THEN** the first run exits with code 1 and `sqlbranch branch list` still shows the branch, and the second exits with code 0 and the branch is gone
+
+#### Scenario: Others are still pruned
+- **WHEN** the database of expired branch `agent-0000000a` cannot be dropped for 30 seconds (tested with a fake connector and a fake clock), `agent-0000000b` has expired too, and the user runs `sqlbranch branch prune --format json`
+- **THEN** the command exits with code 1, `failed` names `agent-0000000a`, and `removed` contains `agent-0000000b`
+
+### Requirement: Removal finds the database by its files
+`branch rm`, `branch prune`, `remove_branch` and the cleanup of a failed create SHALL drop the database that has files in the branch's folder, whatever its name, and MUST NOT delete the folder while any database has a file in it. A database that has the branch's name but no file there SHALL be left alone.
+
+#### Scenario: Renamed database
+- **WHEN** the clone mode is `thin` or `copy`, `sa` renamed the database of branch `dev1` to `dev1-old` (the test asserts that the rename worked) and created an unrelated database `dev1`, and the user runs `sqlbranch branch rm dev1`
+- **THEN** the command exits with code 0, warns that it left database `dev1` alone, and `dev1-old` and the branch's folder are gone
+- **AND** the unrelated database `dev1` is online
+
+#### Scenario: Database cannot be dropped
+- **WHEN** dropping the renamed database fails (tested with a fake connector) and the user runs `sqlbranch branch rm dev1`
+- **THEN** the command exits with code 1 and no file of the branch is deleted
+
+### Requirement: Reset refuses a renamed database
+When the database that has files in the branch's folder does not have the branch's name, `branch reset` MUST exit with code 1 and `error.code` "operation_failed" before it changes anything, name that database, and say to rename it back or to remove the branch.
+
+#### Scenario: Reset after a rename
+- **WHEN** the clone mode is `thin` or `copy`, `sa` renamed the database of branch `dev1` to `dev1-old`, and the user runs `sqlbranch branch reset dev1`
+- **THEN** the command exits with code 1, `error.code` is "operation_failed", the message names `dev1-old`, and `dev1-old` is online with its data
 
 ### Requirement: Prune removes leftover agent logins
 `branch prune` SHALL also drop the login of an agent branch that is gone, and list it in `removedLogins` in the JSON document. It SHALL do so only when the management record holds the same name and the same full SID, and, while it holds the branch's lock, there is no branch record, folder or database of that name. A record it cannot read counts as present.
@@ -114,3 +152,10 @@ A login whose name starts with `sqlbranch_mcp_` and that belongs to no agent bra
 #### Scenario: Plain reset after a refresh keeps its base
 - **WHEN** the clone mode is `thin` or `copy`, the pool uses format 2, `dev1` was created from `shop@20261201T020000000Z` and has local edits, and shop's current version is now `shop@20261202T020000000Z`
 - **THEN** `sqlbranch branch reset dev1 --format json` exits 0, `branch.imageVersion` is "shop@20261201T020000000Z", `dev1` holds that version's rows, and `sqlbranch branch list --format json` shows `dev1` with `outdated` true
+
+### Requirement: Prune output
+With nothing expired and no leftover of an agent branch, `branch prune` SHALL exit with code 0 and report that nothing was removed. Its JSON document SHALL contain `removed` (names), `removedLogins` (login names), `skipped` (names) and `failed` (objects with `name`, `path` and `message`), each an empty list when there is nothing to report.
+
+#### Scenario: Nothing to prune
+- **WHEN** no expired short-lived branch and no leftover of an agent branch exists, and the user runs `sqlbranch branch prune --format json`
+- **THEN** the command exits with code 0 and `removed`, `removedLogins`, `skipped` and `failed` are empty lists

@@ -82,7 +82,7 @@ A call with an unknown argument, a missing required argument or a wrong type MUS
 - **THEN** the result has `error.code` "usage_error" and the message names `handle`
 
 ### Requirement: List images
-`list_images` SHALL return `images`, one entry for each image a branch can be created from, with `name`, `imageVersion`, `sizeBytes`, `builtAt` and `isDefault`. `imageVersion` SHALL be null on a pool that uses format 1. It SHALL NOT return backup paths, URLs or branch names. Any other image SHALL be left out and named in `warnings`.
+`list_images` SHALL return `images`, one entry for each image whose record can be read and that has a version if the pool needs one, with `name`, `imageVersion`, `sizeBytes`, `builtAt` and `isDefault`. `imageVersion` SHALL be null on a pool that uses format 1. It SHALL NOT return backup paths, URLs or branch names. Any other image SHALL be left out and named in `warnings`. `create_branch` MAY still refuse a listed image for what its database holds.
 
 #### Scenario: Default image on a format-2 pool
 - **WHEN** the pool uses format 2, `defaultImage` is `shop`, and images `shop` (current version `shop@20261201T090000000Z`) and `crm` exist
@@ -271,7 +271,7 @@ The login SHALL have no server permission beyond `public` and SHALL NOT own its 
 - **THEN** it names owner-run modules with `BACKUP`, ownership chaining past a `DENY`, and event notifications
 
 ### Requirement: Other databases are closed to an agent
-The login of an agent branch MUST NOT be able to enter another database, except `master`, `tempdb`, `msdb` and a database that grants `CONNECT` to its `guest` user. The documentation SHALL state that exception.
+The login of an agent branch MUST NOT be able to enter another database, except `master`, `tempdb`, `msdb`, a database that grants `CONNECT` to its `guest` user or has `guest` in `db_owner`, and a database that holds this agent's user, such as an ordinary branch of an image made from a backup of the agent's branch. `docs/mcp.md` SHALL state these exceptions.
 
 #### Scenario: Another branch
 - **WHEN** branch `pr-142` exists and a connection opened with an agent's string runs `USE [pr-142]`, and then `DROP DATABASE [pr-142]`
@@ -302,10 +302,6 @@ The login of an agent branch MUST NOT be able to enter another database, except 
 - **WHEN** another agent branch exists, `sqlbranch image build` is running a SQL script or a BACPAC import, and a client calls `create_branch` with `image` "shop"
 - **THEN** the call succeeds
 
-#### Scenario: Login added during the copy
-- **WHEN** login `app1` is created while `create_branch` clones files (tested with a step hook)
-- **THEN** the call fails in the same way, and no database, folder or login of the branch is left
-
 ### Requirement: Contained database authentication stops a create
 `create_branch` MUST fail with "operation_failed", name the option, and leave nothing while the engine option `contained database authentication` is on, because users inside an image can then connect without a login. `error.hint` SHALL say to ask the user to turn it off.
 
@@ -314,8 +310,8 @@ The login of an agent branch MUST NOT be able to enter another database, except 
 - **THEN** the call fails with `error.code` "operation_failed" and a message that contains "contained database authentication", and no database, folder or login was created
 - **AND** `sqlbranch branch create dev1 --from shop` exits with code 0
 
-### Requirement: No one else changes a new branch before it is ready
-Until the agent's access is complete, no login of another agent or of an image build SHALL be able to change data, schema or permissions in a new branch. `docs/mcp.md` SHALL say plainly what is left: when `guest` is in `db_owner` in the image, another agent may, on every attempt, read the new branch, change its settings, take it offline or delete it before SqlBranch refuses the image.
+### Requirement: No one else has changed a branch that is handed out
+Until SqlBranch opens a branch that `create_branch` returns, no login of another agent or of an image build SHALL have changed its data, schema or permissions. A branch whose setup failed or was interrupted SHALL never be handed out.
 
 #### Scenario: Guest may connect
 - **WHEN** image `open` grants `CONNECT` to `guest`, and the login of another agent branch tries in a loop, from before the attach until `create_branch` has finished, to insert a row, create a table, a user and a trigger, and grant a permission in the new database
@@ -323,15 +319,43 @@ Until the agent's access is complete, no login of another agent or of an image b
 
 #### Scenario: Guest owns the database
 - **WHEN** image `guestowner` has `guest` in `db_owner`, and the login of another agent branch makes the same attempts while a client calls `create_branch` with `image` "guestowner"
-- **THEN** every attempt fails, and the call fails with `error.code` "operation_failed" and a hint that names `guest`
-- **AND** no database, folder or login of the branch is left, also when the other login set the database to single user, took it offline or dropped it
+- **THEN** every attempt fails, the call fails with `error.code` "operation_failed", and no database, folder or login of the branch is left
+- **AND** `error.hint` names `guest`
+
+#### Scenario: Guest owner takes the database away
+- **WHEN** the other login of the scenario above sets the new database to single user, takes it offline or drops it before the check
+- **THEN** the call fails with `error.code` "operation_failed" and a hint to try again or ask the user to check the image, and no database, folder or login of the branch is left
 
 #### Scenario: Connection lost during the setup
-- **WHEN** the connection that prepares the database is ended after the attach, after taking the database, after making it writable, and halfway through the access setup (tested with a step hook), while another agent's login keeps trying to enter
-- **THEN** each time the call fails, the other login changed nothing, and no database, folder or login of the branch is left
+- **WHEN** image `open` also grants `INSERT` on `dbo.Item` to `public`, and the connection that prepares the database is ended after the attach, after taking the database, after making it writable, and halfway through the access setup (tested with a step hook), while another agent's login keeps trying to enter and insert
+- **THEN** each time the call fails and returns no handle, and no database, folder or login of the branch is left
 
-### Requirement: Images that give others owner rights are refused
-`create_branch` MUST fail with "operation_failed", name what it found, and leave nothing when the image's database gives owner-like rights to others: to `guest` through any role or any permission beyond `CONNECT`; to `public` through `CONTROL`, `ALTER`, `TAKE OWNERSHIP` or `IMPERSONATE`, or a database-wide `ALTER ANY` or `CREATE`; or to a login that is not `sysadmin` through `db_owner`. `error.hint` SHALL say to change that and build the image again.
+#### Scenario: Answer to the opening is lost
+- **WHEN** the database was opened but the engine's answer never arrived (tested with a fake connector)
+- **THEN** the call fails and returns no handle, and no database, folder or login of the branch is left
+
+### Requirement: What others can do before that is documented
+`docs/mcp.md` SHALL say plainly that, when `guest` is in `db_owner` in the image, another agent may on every attempt read the new branch, change its settings, take it offline or delete it before SqlBranch refuses the image; and that, after a lost connection, another login may write what the image allows `public` or `guest` into an unfinished branch, which is never handed out.
+
+#### Scenario: Both are named
+- **WHEN** a user reads the section on what the login protects against in `docs/mcp.md`
+- **THEN** it names `guest` in `db_owner` and what another agent may then do, and writes into an unfinished branch
+
+### Requirement: A failed create that cannot be removed stays listed
+When the database or login of a failed or cancelled `create_branch` cannot be removed within 30 seconds, the branch SHALL stay listed as `broken` with its expiry, and what is left SHALL stay for a later `branch prune`. A call that is still answered MUST then fail with "operation_failed", name the branch, and say to ask the user to run `sqlbranch branch prune` after the expiry.
+
+#### Scenario: Removal runs out of time
+- **WHEN** `create_branch` with `ttl` "1m" fails in the setup, and the database cannot be dropped for 30 seconds (tested with a fake connector and a fake clock)
+- **THEN** the call fails with `error.code` "operation_failed", names the branch and returns no handle, and `sqlbranch branch list` shows the branch as `broken`
+- **AND** `sqlbranch branch prune` after the expiry, when the database can be dropped again, removes the branch and exits with code 0
+
+### Requirement: Images that give others access are refused
+`create_branch` MUST fail with "operation_failed", name what it found, and leave nothing when the image's database has a user with the SID of a login on this engine that is not `sysadmin`, whatever its roles; gives `guest` a role or any permission beyond `CONNECT`; or gives `public` `CONTROL`, `ALTER`, `TAKE OWNERSHIP` or `IMPERSONATE`, or a database-wide `ALTER ANY` or `CREATE`. `error.hint` SHALL say what to change before the image is built again.
+
+#### Scenario: Image from a live agent's branch
+- **WHEN** image `fromagent` was built from a backup of agent branch `agent-0000000b`, which still exists, and a client calls `create_branch` with `image` "fromagent"
+- **THEN** the call fails with `error.code` "operation_failed", and `error.hint` says to remove the branch `agent-0000000b`, or to drop the user and build the image again
+- **AND** after `sqlbranch branch rm agent-0000000b` the same call succeeds
 
 #### Scenario: Guest with a role or a permission
 - **WHEN** an image has `guest` in `db_datawriter`, in a role nested in `db_owner`, or with `INSERT` on a table, and a client calls `create_branch` with it
@@ -362,7 +386,7 @@ The agent's access SHALL NOT collide with a user or role of the image. The image
 - **THEN** `create_branch` succeeds with another user name, and the image's user is unchanged in the branch
 
 #### Scenario: Image with triggers
-- **WHEN** image `audited` has an enabled database trigger on `CREATE_USER` that writes to `dbo.Audit`, an enabled one that rolls back, and a disabled one, and a client calls `create_branch` with `image` "audited"
+- **WHEN** image `audited` has an enabled database trigger on `CREATE_USER` that writes to `dbo.Audit`, an enabled one named `a]b` that rolls back, and a disabled one, and a client calls `create_branch` with `image` "audited"
 - **THEN** the call succeeds, `dbo.Audit` in the branch has no new row, and the first two triggers are enabled and the third is disabled
 
 #### Scenario: Read-only image
@@ -393,7 +417,7 @@ The engine password MUST NOT appear in any tool result, protocol message or log 
 - **THEN** the user in the string is not `sa`, and the structured content and the text block hold the same string
 
 ### Requirement: Error texts hold no raw diagnostics
-`error.message`, `error.hint` and `warnings` SHALL be the tool server's own texts, chosen by error code and cause, and hold only values approved for them, such as image names, limits, commands, names of added logins, and the roles and permissions a check found. They MUST NOT contain text from the engine or Docker, or repeat the `handle` argument. `handle` and `connectionString` of a successful result SHALL be returned unchanged.
+`error.message`, `error.hint` and `warnings` SHALL be the tool server's own texts, chosen by error code and cause, and hold only values approved for them, such as image names, limits, commands, names of logins and agent branches, and the roles and permissions a check found. They MUST NOT contain text from the engine or Docker, or repeat the `handle` argument. `handle` and `connectionString` of a successful result SHALL be returned unchanged.
 
 #### Scenario: Handle is returned whole
 - **WHEN** a client calls `create_branch` and then `get_connection_string` with `branch.handle` from the structured content, and again with the one from the text block
@@ -409,6 +433,10 @@ The engine password MUST NOT appear in any tool result, protocol message or log 
 #### Scenario: Remove
 - **WHEN** a client calls `remove_branch` while a connection with the agent's string is open
 - **THEN** the call succeeds, the branch, its files and its login are gone, and a second `remove_branch` with the same handle has `error.code` "branch_not_found"
+
+#### Scenario: Database is held too long
+- **WHEN** the database cannot be dropped for 30 seconds (tested with a fake connector and a fake clock), a client calls `remove_branch`, and calls it again once the database can be dropped
+- **THEN** the first call fails with `error.code` "operation_failed" and a hint to try again, and the second succeeds
 
 ### Requirement: Environment problems go to the user
 The server SHALL start and list its tools when Docker, the pool or the engine is not ready. A call that needs them SHALL then fail with the CLI's code, and for "not_initialized", "engine_stopped" and "pool_upgrade_required" `error.hint` SHALL tell the agent to ask the user to run the command that fixes it. Each call SHALL check again, so a fixed problem needs no restart of the server.
@@ -437,7 +465,7 @@ When the file given with `--config` is missing or a config file is not valid, th
 - **THEN** the result has `error.code` "config_error" and no Docker command runs
 
 ### Requirement: Cancelled calls clean up
-When a client cancels a call, the server SHALL stop it and send no result for it. A cancelled `create_branch` MUST leave no database, folder or login when a running copy ends within 10 seconds. If it does not, or the engine cannot be reached, the branch SHALL stay listed with its expiry, so that a later `branch prune` can remove it. After a cancelled `remove_branch` the branch SHALL be unchanged, removable by calling it again, or gone.
+When a client cancels a call, the server SHALL stop it and send no result for it. A cancelled `create_branch` MUST leave no database, folder or login when a running copy ends within 10 seconds and the database can be removed within 30. If not, or if the engine cannot be reached, the branch SHALL stay listed with its expiry, so that a later `branch prune` can remove it. After a cancelled `remove_branch` the branch SHALL be unchanged, removable by calling it again, or gone.
 
 #### Scenario: Cancelled create
 - **WHEN** a client cancels `create_branch` while the image's files are being cloned, and the copy ends 3 seconds later (tested with a fake runtime and a fake clock)
@@ -453,7 +481,7 @@ When a client cancels a call, the server SHALL stop it and send no result for it
 - **THEN** the branch's record with its expiry is still in the pool, and `sqlbranch branch prune` after the expiry removes the database, login and folder
 
 ### Requirement: Shutdown cancels running calls
-When standard input ends, or the process gets SIGINT or SIGTERM, while a call is running, the server SHALL cancel the call as a client would, finish its cleanup, and exit with code 0. When the cleanup takes longer than 30 seconds, or a second signal arrives, it SHALL exit with code 1 at once. What is left SHALL then be removable by `branch prune` after the expiry.
+When standard input ends, or the process gets SIGINT or SIGTERM, while a call is running, the server SHALL cancel the call as a client would, finish its cleanup, and exit with code 0. When the cleanup takes longer than 45 seconds, or a second signal arrives, it SHALL exit with code 1 at once. What is left SHALL then be removable by `branch prune` after the expiry.
 
 #### Scenario: Input ends during a create
 - **WHEN** standard input ends while `create_branch` is cloning files, and the copy ends 3 seconds later (tested with a fake runtime and a fake clock)
@@ -465,7 +493,7 @@ When standard input ends, or the process gets SIGINT or SIGTERM, while a call is
 
 #### Scenario: Cleanup hangs
 - **WHEN** standard input ends during `create_branch` and the cleanup does not return (tested with a fake runtime and a fake clock)
-- **THEN** the process exits with code 1 after 30 seconds, and earlier when it gets SIGINT
+- **THEN** the process exits with code 1 after 45 seconds, and earlier when it gets SIGINT
 
 ### Requirement: A killed create can be cleaned up
 The branch's folder SHALL appear in the pool together with its record and expiry, never without them. A server killed at any step SHALL leave nothing that `sqlbranch branch prune` cannot remove, once the expiry has passed and no copy for that branch is still running in the engine.
