@@ -278,12 +278,16 @@ The login of an agent branch MUST NOT be able to enter another database, except 
 - **THEN** both statements fail and `pr-142` is online with its data unchanged
 
 ### Requirement: Added logins stop a create
-`create_branch` MUST fail with "operation_failed", name the logins, and leave nothing while the engine has an added login: one, of any type that can connect, that is not a member of `sysadmin`, not SQL Server's own, and not made by SqlBranch for an agent branch or a running image build. `error.hint` SHALL say to ask the user to remove them. A name that looks like SqlBranch's MUST NOT be enough. `list_images` and `sqlbranch branch create` SHALL still work.
+`create_branch` MUST fail with "operation_failed", name the logins, and leave nothing while the engine has, also just before the attach, an added login: one, of any type that can connect, that is not a member of `sysadmin`, not SQL Server's own, and not made by SqlBranch for an agent branch or a running image build. `error.hint` SHALL say to ask the user to remove them. A name that looks like SqlBranch's MUST NOT be enough. `list_images` and `sqlbranch branch create` SHALL still work.
 
 #### Scenario: Added login
 - **WHEN** an administrator created login `app1`, and a client calls `list_images` and then `create_branch` with `image` "shop"
 - **THEN** the first call succeeds, and the second fails with `error.code` "operation_failed", a message that names `app1` and a hint to ask the user to remove it
 - **AND** no database, folder or login was created, and `sqlbranch branch create dev1 --from shop` exits with code 0
+
+#### Scenario: Login added during the copy
+- **WHEN** login `app1` is created while `create_branch` clones files (tested with a step hook)
+- **THEN** the call fails in the same way before any database is attached, and no database, folder or login of the branch is left
 
 #### Scenario: Windows and external logins
 - **WHEN** the engine has a Windows group or an external login that is not in `sysadmin` (tested with a fake connector) and a client calls `create_branch` with `image` "shop"
@@ -342,7 +346,7 @@ Until SqlBranch opens a branch that `create_branch` returns, no login of another
 - **THEN** it names `guest` in `db_owner` and what another agent may then do, and writes into an unfinished branch
 
 ### Requirement: A failed create that cannot be removed stays listed
-When the database or login of a failed or cancelled `create_branch` cannot be removed within 30 seconds, the branch SHALL stay listed as `broken` with its expiry, and what is left SHALL stay for a later `branch prune`. A call that is still answered MUST then fail with "operation_failed", name the branch, and say to ask the user to run `sqlbranch branch prune` after the expiry.
+When the database or login of a failed or cancelled `create_branch` cannot be removed within 30 seconds, the branch SHALL stay listed as `broken` with its expiry, and what is left SHALL stay for a later `branch prune`. A call that is still answered MUST then fail with "operation_failed", name the branch, and say to ask the user to run `sqlbranch branch prune` after the expiry. Wherever a create is said to leave nothing, that holds only when both are removed in time.
 
 #### Scenario: Removal runs out of time
 - **WHEN** `create_branch` with `ttl` "1m" fails in the setup, and the database cannot be dropped for 30 seconds (tested with a fake connector and a fake clock)
@@ -518,6 +522,10 @@ The branch's folder SHALL appear in the pool together with its record and expiry
 #### Scenario: Killed after the login was created
 - **WHEN** the process dies right after the login was created and before the call was answered (tested with a fake runtime)
 - **THEN** `sqlbranch branch prune` after the expiry removes the database, the login and the folder
+
+#### Scenario: Killed within the last step
+- **WHEN** the process dies between any two writes of the step that marks the new branch ready (tested with a fake runtime and a real script that is stopped there)
+- **THEN** `sqlbranch branch list` shows the branch as `broken` with its expiry, and `sqlbranch branch prune` after the expiry removes it
 
 #### Scenario: Lost session, name used again
 - **WHEN** the SQL session is lost while `create_branch` attaches the database, and another command has replaced the branch of that name before the cleanup gets the lock (tested with a fake connector)

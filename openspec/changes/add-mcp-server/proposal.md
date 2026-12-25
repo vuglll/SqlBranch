@@ -23,7 +23,7 @@ Prerequisite, checked 2026-12-24: "0.2 archived (agent skill)" is met. `add-test
 - What an image denies to `public` is not a wall. A procedure the agent creates can reach such data through ownership chaining.
 - If the image has `guest` in `db_owner`, another agent may, on every attempt, read the new branch, change its settings, take it offline or delete it before SqlBranch refuses the image. The create then fails.
 - After a lost connection, another login may write what the image allows `public` into an unfinished branch. Such a branch is never handed out.
-- When a branch is removed, SqlBranch ends the sessions that hold it by their number. In a very small window that number can belong to a new, unrelated connection, which is then ended.
+- When a branch is removed, SqlBranch lets the database itself disconnect whoever uses it. Only a session that still holds it in single-user mode after that is ended by its number. In a very small window that session may just have moved to another database, or its number been given to a new connection; that connection is then ended and its open work rolled back.
 - An event notification in the image can run its code as the database owner, not as `sysadmin`.
 - An agent that also has a shell can run `sqlbranch` or `docker` itself.
 - Databases that let `guest` connect stay open to it, and it can fill the pool or slow the engine.
@@ -52,11 +52,11 @@ Prerequisite, checked 2026-12-24: "0.2 archived (agent skill)" is met. `add-test
 - `create_branch` refuses an image that denies `CONNECT` to `public`, gives `guest` more than `CONNECT`, gives owner-like rights to `public`, or has a user of a login on this engine that is not a `sysadmin`. The last happens with an image made from a backup of an agent's branch that still exists. It refuses an image whose files need a version upgrade on this engine: build the image again there. It refuses a pool that ignores file modes, such as a folder shared from macOS: use the managed pool. The CLI still makes ordinary branches in all these cases.
 - An agent branch takes 0.6 to 1.1 seconds longer to create than an ordinary one, measured on an emulated engine.
 - `create_branch` also refuses while the engine has a login that someone added and that is not a `sysadmin`. Such a login could get into the agent's branch in ways the check of the image does not see, for example through a group. The error names the logins to remove. It refuses for the same reason while `contained database authentication` is on, which SqlBranch never does. The CLI checks neither.
-- `branch rm` and `branch prune` find the database of any branch by its files. Today they delete the files of a renamed database while it is still attached. `branch reset` refuses a renamed database.
+- `branch rm` and `branch prune` find the database of any branch by its files. Today they delete the files of a renamed database while it is still attached. A database that is not provably the branch's is never dropped. `branch reset` refuses a renamed database.
 - `master` gets a small table with one row per agent login.
 - When reading the engine credentials fails, the CLI's message no longer quotes Docker's error output.
 - On a format-2 pool the tools refuse an image that has no version yet, instead of giving it one as `branch create` does.
-- A 0.2.x client on a format-1 pool that resets an agent branch cuts off its login, so the agent has to create a new branch. One that removes it leaves an unused login until `branch prune` runs.
+- A 0.2.x client on a format-1 pool that resets an agent branch cuts off its login, so the agent has to create a new branch. One that removes it leaves an unused login until `branch prune` runs. A 0.2.x `branch rm` still deletes the files of a renamed database while it is attached.
 
 ## Out of scope
 

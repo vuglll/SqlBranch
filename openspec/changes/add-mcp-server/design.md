@@ -114,13 +114,15 @@ On a refusal, a failure or a lost connection the branch is dropped and never han
 
 **Removing a database that someone may hold.** `SINGLE_USER` does not work while another login has the single slot. So for an agent branch, each round does this, with a pause of 200 ms between rounds:
 
-1. Find the database by its files under this branch's folder, never by its name.
-2. For each user session that holds it, one batch: check that the session still holds this database, and `KILL` it. Each has its own error handling, so one that is already gone does not stop the others.
-3. `DROP DATABASE`.
+1. Find the database by its files under this branch's folder, and require that it is the branch's (D4). Any other database with a file there ends the removal before any drop or delete.
+2. `SET SINGLE_USER WITH ROLLBACK IMMEDIATE`, which disconnects exactly the connections that use this database at that moment, with no session number involved, and `DROP DATABASE`.
+3. Only when another session still holds the single-user database after that: for each such session, one batch that checks that the database is still `SINGLE_USER` and that the session still holds it, and `KILL`s it. Each has its own error handling, so one that is already gone does not stop the others.
+
+After a statement runs into its time limit, the database is looked up again before anything else is done.
 
 This and ending the login's sessions (D4) share one limit of 30 seconds, and no statement may run past it. A large transaction that rolls back can take longer. Then the record, its expiry and everything left stay, and the next `remove_branch`, `rm` or `prune` goes on from there.
 
-*Accepted:* between the check and the `KILL`, a session can end and its number can go to a new connection, which is then ended instead. SQL Server has no `KILL` that names more than the number. `docs/mcp.md` says so.
+*Accepted:* `KILL` stays as the last resort, on the maintainer's decision. Between the check and the `KILL` of one batch, the session may just have moved to another database, or ended and its number gone to a new connection. That connection is ended and its open work rolled back. SQL Server has no `KILL` that names more than the number. `docs/mcp.md` says so. *Rejected:* never ending another login's connection, because a holder then blocks the cleanup until it leaves.
 
 *What this promises:* until SqlBranch opens a branch that it hands out, no other agent has changed its data, schema or permissions. *What it does not:*
 
@@ -136,17 +138,17 @@ An event notification in the image can run its code after `MULTI_USER`, as the d
 
 An image with the option `READ_ONLY` cannot be told from one that is read only because of its files, so its agent branch becomes writable. The image does not change.
 
-**Added logins.** Step 5 finds a login whose SID is in the image. It does not find a person who comes in through a Windows or external group, or a login with a server permission such as `CONNECT ANY DATABASE`. So `create_branch` lists the logins before it creates anything, and refuses when one is left that is none of these:
+**Added logins.** Step 5 finds a login whose SID is in the image. It does not find a person who comes in through a Windows or external group, or a login with a server permission such as `CONNECT ANY DATABASE`. So `create_branch` lists the logins before it creates anything, and again right before the attach, because one can be added during a long copy, and refuses when one is left that is none of these:
 
 - a member of `sysadmin`, by `IS_SRVROLEMEMBER`. This includes the three Windows logins of a clean engine;
-- a login made from a certificate or key, which cannot connect;
+- a login that cannot connect, for which `IS_SRVROLEMEMBER` returns `NULL`, as it does for one made from a certificate or key;
 - `##MS_PolicyEventProcessingLogin##` or `##MS_PolicyTsqlExecutionLogin##`, with any SID, while it is a disabled SQL login and no live session is logged in as it (disabling a login does not end its sessions). Their SIDs differ between engine builds;
 - an agent login whose name and full SID are in the management table (D4);
 - the login of a running image build: a SQL login `sqlbranch_build_<id>` while another session holds that build's lock. The ID is 12 hex characters, or for a BACPAC `l` and 32 hex characters, which must then equal the login's SID. When the lock is free, the login is read again and refused only if it still exists, because the build may just have ended.
 
 Anything else counts as added: SQL, Windows and external logins and groups, disabled or not, except the two above. A name that only looks like SqlBranch's is not enough. The held lock is: only someone who may create logins could fake a build login, and that person already administers the engine. An agent's login cannot create logins. A killed build's leftover login gets its own hint: run `sqlbranch status`, remove the leftover database, then the login.
 
-It also refuses while `contained database authentication` is on (`value_in_use` in `sys.configurations`), because a user with a password inside the image then needs no login. SqlBranch never turns it on.
+Both checks also refuse while `contained database authentication` is on (`value_in_use` in `sys.configurations`), because a user with a password inside the image then needs no login. SqlBranch never turns it on.
 
 *Rejected:* a writable attach with `RESTRICTED_USER` or `SINGLE_USER` and a check after it. A `guest` in `db_owner` got in first, planted a trigger and removed the traces that the check reads (gates 1 and 2).
 
@@ -180,9 +182,9 @@ An ordinary create whose name has the form `agent-` and 8 hex characters makes i
 
 1. Check for added logins (D3), and that no folder, database, login or management record has the name. If one does, the server picks another. Then claim the name.
 2. One script makes the folder `/pool/branches/.tmp-<name>-<attempt ID>`, probes the pool in it (D3, step 1), writes the branch record with its expiry and the state `broken` into it, and renames it to `<name>`. The rename fails when `<name>` exists. Listings skip names with a dot, in 0.2.x too.
-3. Clone, then steps 2 to 7 of D3. Changing file modes is a script like the others, with the lock and the ID.
+3. Clone, check for added logins and the engine option again (D3), then steps 2 to 7 of D3. Changing file modes is a script like the others, with the lock and the ID.
 4. Create the login, with a password no one knows, and its management record. Then step 8 of D3.
-5. Open the database (step 9), check that the login can connect, take `broken` out of the record, and close the ID.
+5. Open the database (step 9) and check that the login can connect. Then one script, under the file lock, writes the healthy record beside the old one, closes the ID, and as its last write renames the new record over the old one. That rename is the commit point: a script that dies before it leaves the branch `broken`.
 
 Undo first waits up to 10 seconds for the file lock. Then it runs in reverse: database (as in D3), login, management record, and the folder as in Remove. If a copy is still running or a step fails, the rest stays, so a prune after the expiry can finish. Before the folder is published, undo only deletes the `.tmp-` folder and closes its own ID. Until step 5 is done, `branch list` shows the branch as `broken`, and `get_connection_string` refuses it. Ordinary creates keep today's order.
 
@@ -192,9 +194,9 @@ The session that holds the branch lock is not the kept connection of D3. When on
 
 **Remove**, in the one method that `rm`, `prune` and the testing library share: for an agent branch claim the name, read the record again, disable the login once its name and full SID match the management record, remove the database as in D3, end the login's own sessions, drop the login, delete the management record once no login has its SID. Then one script renames the verified branch folder, record inside, to `.tmp-<name>-<attempt ID>`, closes the ID, and deletes that folder. The branch disappears at the rename, and its name can be used again once the ID is closed and the lock released. If the script dies between the two, prune frees the name; if it dies later, prune deletes the rest. When the rename worked and the deletion failed, `rm` exits with code 1 and names `sqlbranch branch prune`. Ordinary branches are removed as today. The login's sessions can be in any database, such as a pooled one in `master`, and a disabled login keeps them. They are found by `original_security_id` and ended by the same rule and limit as in D3. A login that cannot be dropped is an error that names it, and both records stay. The sweep below ends such sessions too. A login without a matching management record is left alone with a warning. When `branch.json` cannot be read, a management record or a login with the branch's name makes it an agent branch.
 
-**The database is found by its files**, for ordinary branches too, in `rm`, `prune`, `remove_branch`, the undo of a create and the testing library. Today `BranchRemover` looks for the name first. When the database was renamed, it finds none and deletes the files under a database that is still attached. Now it looks in `sys.master_files` for a database with a file under the branch's folder, drops that one, checks that no database has a file there any more, and only then deletes the folder. A database that only has the branch's old name is left alone, with the warning of today. Ordinary branches keep `SINGLE_USER` and `DROP`.
+**The database is found by its files**, for ordinary branches too, in `rm`, `prune`, `remove_branch`, the undo of a create and the testing library. Today `BranchRemover` looks for the name first. When the database was renamed, it finds none and deletes the files under a database that is still attached. Now it looks in `sys.master_files` for the databases with a file under the branch's folder. One is the branch's when it has the branch's name, or when its primary file (file 1) has exactly the path the branch's clone gave the primary file: the branch's data folder and the file name in the manifest of the image version the record names, compared byte for byte. Any other database with a file there is never dropped: the command exits with code 1, names it, and drops and deletes nothing. So does a database with another name when the path cannot be known, because the image is gone or the record has no base. Otherwise the branch's database is dropped, and the folder is deleted only when no database has a file there any more. The undo of a create follows the same rule. A database that only has the branch's old name is left alone, with the warning of today. Ordinary branches keep `SINGLE_USER` and `DROP`.
 
-`BranchResetter` has the same gap: with a renamed database it would replace the files under it. It now refuses before it changes anything, and names the database and the way back. It does not drop it, because someone who renamed a branch's database may want to keep it.
+`BranchResetter` has the same gap: with a renamed database it would replace the files under it. It now refuses before it prepares `next/` or changes anything, and names the database and the way back. For an ordinary branch this comes after the format check; an agent branch gets the agent refusal first. It does not drop it, because someone who renamed a branch's database may want to keep it.
 
 **Sweep in `branch prune`.** For each login named `sqlbranch_mcp_<name>`, each management record, each `.tmp-<name>-*` folder and each open attempt ID, prune claims the name, or skips it when a lock is held. Under both locks it reads everything again, the expiry too:
 
@@ -210,7 +212,7 @@ A `.tmp-` folder counts only when its name is exactly `.tmp-`, an agent branch n
 
 **`branch reset`** reads the owner label under the branch lock and refuses an agent branch, before it looks at the image, the base or the current version. `--latest` on a format-1 pool still ends with `pool_upgrade_required` first. The code for other branches does not change.
 
-**A 0.2.x client** on a format-1 pool knows none of this. If it resets an agent branch, the new database has no user for the login. The agent can no longer connect, `get_connection_string` says to create a new branch, and remove and prune still work. If it resets one while the copy of a killed create still runs, that copy can write into the new files, and the branch has to be removed. If it removes the branch, the login is a leftover for `branch prune`.
+**A 0.2.x client** on a format-1 pool knows none of this. If it resets an agent branch, the new database has no user for the login. The agent can no longer connect, `get_connection_string` says to create a new branch, and remove and prune still work. If it resets one while the copy of a killed create still runs, that copy can write into the new files, and the branch has to be removed. If it removes the branch, the login is a leftover for `branch prune`. Its `rm` and `prune` also keep the old fault with a renamed database: they delete its files while it is attached.
 
 **`get_connection_string`**, under the branch lock: check the branch record, the database, and the login against its management record. Check that the login is enabled, that the database has its user, and that `HAS_DBACCESS`, asked as that login, is 1. Only then set the new password. If the answer is lost after that, the agent calls again.
 
