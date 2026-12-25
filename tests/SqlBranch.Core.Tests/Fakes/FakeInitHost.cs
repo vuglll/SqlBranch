@@ -72,6 +72,17 @@ internal sealed class FakeInitHost
             return FakeContainerRuntime.Ok(CredentialsProtected ? "SQLBRANCH_PROTECTED=yes" : string.Empty);
         }
 
+        // The engine's own disk is a large disk apart from the pool, so a backup build stages there by default.
+        if (script.Contains("SQLBRANCH_GROUP=", StringComparison.Ordinal))
+        {
+            return FakeContainerRuntime.Ok("SQLBRANCH_GROUP=10001");
+        }
+
+        if (script.Contains("SQLBRANCH_DF=", StringComparison.Ordinal))
+        {
+            return FakeContainerRuntime.Ok($"SQLBRANCH_DF={2000L << 30} {1000L << 30}\nSQLBRANCH_DF={500L << 30} {100L << 30}");
+        }
+
         if (script == SqlBranch.Core.Engine.StatusReporter.ListingScript)
         {
             var lines = new List<string>();

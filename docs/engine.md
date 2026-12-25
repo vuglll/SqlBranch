@@ -106,6 +106,11 @@ For a running engine, `branches` includes expired branches. The JSON field
 Text output names the branches and suggests `sqlbranch branch prune`.
 Expiry alone leaves the exit code at 0.
 
+A copy of a backup that a killed build left on the engine's own disk appears as
+a `staged_backup` mismatch, named by the build id, with its size. The next
+`sqlbranch image build` from a backup or scripts removes it. The copy of a
+running build is not a mismatch.
+
 An abandoned script login appears as a `build_login` mismatch after its build
 lock is released. A subsequent image build attempts to remove it and reports
 a warning if cleanup fails or the login owns another database.
@@ -361,6 +366,11 @@ next write deletes it, and after the rename none is left.
 /pool/.probe/                 clone-mode probe files
 /pool/.sqlbranch-pool         pool marker
 ```
+
+`image build` copies a local backup to `/sqlbranch-staging/`, outside the pool in
+the engine container's own file system, when Docker's disk has room for it, and
+into `/pool/build/<id>/` otherwise. The copy is deleted right after the restore.
+See [images.md](images.md#building-an-image).
 
 An upgrade binds a branch to the image's first version when its `createdAt` is
 at or after the manifest's `builtAt`; it does not use the manifest's filesystem

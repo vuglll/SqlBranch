@@ -145,6 +145,16 @@ public sealed partial class ImageBuildIntegrationTests(ImageEngineFixture fixtur
         return result.StdOut.Trim();
     }
 
+    /// <summary>Like <see cref="InPoolAsync"/>, as root: only root can list the staging folder on the engine's own disk.</summary>
+    private async Task<string> AsRootAsync(string script)
+    {
+        var result = await World.Runtime.ExecAsRootAsync(World.EngineName, ["sh", "-c", script], CancellationToken.None);
+        return result.StdOut.Trim();
+    }
+
+    /// <summary>Every staged copy of a backup, in the pool or on the engine's own disk.</summary>
+    private Task<string> StagedCopiesAsync() => AsRootAsync("find /pool /sqlbranch-staging -name '*.bak' 2>/dev/null | sort");
+
     /// <summary>Everything in the build and images folders, as a snapshot a test compares before and after.</summary>
     private Task<string> PoolSnapshotAsync() => InPoolAsync("find /pool/build /pool/images -mindepth 1 2>/dev/null | sort");
 
@@ -402,7 +412,7 @@ public sealed partial class ImageBuildIntegrationTests(ImageEngineFixture fixtur
             {
                 if (done == "stage")
                 {
-                    seen = await InPoolAsync("find /pool/build -type f | sort");
+                    seen = await StagedCopiesAsync();
                 }
 
                 if (done == step)
@@ -426,12 +436,13 @@ public sealed partial class ImageBuildIntegrationTests(ImageEngineFixture fixtur
         output.WriteLine(seen);
 
         Assert.Equal("injected after restore", failure.Message);
-        Assert.EndsWith("/backup.bak", seen, StringComparison.Ordinal);   // the copy existed while the build ran
+        // The copy existed while the build ran, on the engine's own disk.
+        Assert.Matches("^/sqlbranch-staging/[0-9a-f]{12}-[0-9a-f]{32}\\.bak$", seen);
         Assert.Equal(before, await PoolSnapshotAsync());
         Assert.Equal(string.Empty, await InPoolAsync("ls -A /pool/build"));
         Assert.DoesNotContain("doomed", await InPoolAsync("ls /pool/images"), StringComparison.Ordinal);
         Assert.Equal(0, Convert.ToInt32(await fixture.ScalarAsync("SELECT COUNT(*) FROM sys.databases WHERE name LIKE 'sqlbranch[_]build[_]%'"), CultureInfo.InvariantCulture));
-        Assert.Equal(string.Empty, await InPoolAsync("find /pool -name '*.bak'"));
+        Assert.Equal(string.Empty, await StagedCopiesAsync());
         Assert.Equal(0, World.RunCli("status").Exit);
 
         // The name is free again.
@@ -470,7 +481,7 @@ public sealed partial class ImageBuildIntegrationTests(ImageEngineFixture fixtur
             {
                 if (done == "restore")
                 {
-                    duringBuild = await InPoolAsync("find /pool -name '*.bak' | sort; echo; ls -A /pool/build/*/");
+                    duringBuild = await AsRootAsync("find /pool /sqlbranch-staging -name '*.bak' 2>/dev/null | sort; echo; ls -A /pool/build/*/");
                 }
             },
         };
@@ -481,7 +492,7 @@ public sealed partial class ImageBuildIntegrationTests(ImageEngineFixture fixtur
 
         // While the build ran, the only .bak in the pool was the import one, and the build folder held no copy of it.
         Assert.Equal("/pool/import/imported.bak", duringBuild.Split("\n\n")[0]);
-        Assert.DoesNotContain("backup.bak", duringBuild, StringComparison.Ordinal);
+        Assert.DoesNotContain(".bak", duringBuild.Split("\n\n")[1], StringComparison.Ordinal);
         Assert.Equal("/pool/import/imported.bak", await InPoolAsync("find /pool -name '*.bak'"));
         Assert.Equal(hash, await InPoolAsync("sha256sum /pool/import/imported.bak | cut -d' ' -f1"));
         Assert.Equal(hash, result.Manifest.BackupSha256);

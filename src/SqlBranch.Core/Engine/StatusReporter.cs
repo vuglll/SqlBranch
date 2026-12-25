@@ -11,7 +11,7 @@ using SqlBranch.Core.Secrets;
 namespace SqlBranch.Core.Engine;
 
 /// <summary>One thing <c>status</c> found that does not match.</summary>
-/// <param name="Kind">A stable word: <c>branch_missing_database</c>, <c>database_missing_folder</c>, <c>build_database</c>, <c>build_folder</c>, <c>build_credential</c>, <c>reset_files</c>, <c>image_removal</c>, <c>catalog_temporary</c>, <c>unpublished_version</c> or <c>pruned_version</c>.</param>
+/// <param name="Kind">A stable word: <c>branch_missing_database</c>, <c>database_missing_folder</c>, <c>build_database</c>, <c>build_folder</c>, <c>build_credential</c>, <c>reset_files</c>, <c>image_removal</c>, <c>catalog_temporary</c>, <c>unpublished_version</c>, <c>pruned_version</c> or <c>staged_backup</c>.</param>
 /// <param name="Name">The branch, image, database or folder it is about.</param>
 /// <param name="Message">What is wrong, in a sentence.</param>
 public sealed record StatusMismatch(string Kind, string Name, string Message);
@@ -126,6 +126,7 @@ public sealed class StatusReporter
         await FindMismatchesAsync(session, databases, listing, mismatches, inProgress, cancellationToken).ConfigureAwait(false);
         await FindUpgradeAsync(session, credentials, listing, mismatches, inProgress, cancellationToken).ConfigureAwait(false);
         await FindVersionLeftoversAsync(session, credentials, listing, mismatches, inProgress, cancellationToken).ConfigureAwait(false);
+        await FindStagedCopiesAsync(session, mismatches, cancellationToken).ConfigureAwait(false);
 
         foreach (var scratch in BacpacScratch.FindAbandoned(engine.Id))
         {
@@ -140,6 +141,23 @@ public sealed class StatusReporter
             ExpiredBranches = listing.Branches.Where(b => b.ExpiresAt < now).Select(b => b.Name).Order(StringComparer.Ordinal).ToArray(),
             PoolFormat = credentials.Format,
         };
+    }
+
+    // A running build's copy is no mismatch; its build folder already shows it as in progress.
+    private async Task FindStagedCopiesAsync(IEngineSession session, List<StatusMismatch> mismatches, CancellationToken cancellationToken)
+    {
+        // The listing of the pool runs as SQL Server's user, which cannot read this folder.
+        var copies = await StagingFolder.ListAsync(_runtime, _engineName, cancellationToken).ConfigureAwait(false);
+        foreach (var build in copies.GroupBy(c => c.BuildId))
+        {
+            if (await EngineLocks.IsHeldAsync(session, EngineLocks.Build(build.Key), cancellationToken).ConfigureAwait(false))
+            {
+                continue;
+            }
+
+            mismatches.AddRange(build.Select(copy => new StatusMismatch("staged_backup", build.Key,
+                $"A {new ByteSize(copy.Bytes).ToBinary()} copy of a backup from build {build.Key}, which is not running, is left on the engine's own disk. The next 'sqlbranch image build' from a backup or scripts removes it.")));
+        }
     }
 
     /// <summary>

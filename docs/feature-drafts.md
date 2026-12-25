@@ -435,6 +435,9 @@ because the name check sees the folder.
 - `status` reports an image folder with no manifest and no running build lock
   as a mismatch, and the name check treats it the same way.
 - The same sweep covers `/pool/images/.removing-*`.
+- A Ctrl+C while the build creates `/pool/images/<name>` can leave the empty
+  folder too, although the message says that everything was removed. Found by
+  reading the code, not reproduced.
 
 **Needs first.** 0.1 archived.
 
@@ -479,3 +482,20 @@ database and default settings waits for a 15 GB copy and then gets exit 1.
   file in the container layer survives until the container is recreated, so
   `status` or the next build must clean it.
 - Re-run the 9.5 bench with the default 60 GB pool.
+
+## Follow-up from stage-backups-outside-pool: the next build does not remove a dead build's folder
+
+**Why.** A build whose client was killed leaves `/pool/build/<id>/` behind, with
+partly restored files and sometimes a copy of the backup. `status` lists it as
+`build_folder`, but only builds with a leftover login get their folder removed by
+the next `image build`. For other builds the user has to remove it by hand.
+
+**Behavior sketch.** At its start, `image build` takes the build lock of each folder
+in `/pool/build/`. If it gets the lock, it drops the leftover database and deletes the
+folder. It skips its own id, running builds, BACPAC builds (they have their own
+cleanup) and a folder whose credential record is still needed. A failure is a warning.
+
+**Needs first.** `stage-backups-outside-pool` archived.
+
+**Verify before proposing.** What SQL Server does with a database that was still
+restoring when the client died, and that dropping it is safe at that point.

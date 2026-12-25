@@ -39,11 +39,15 @@ public sealed partial class ImageBuildTests
         Assert.NotEmpty(buildPath);
         foreach (var removal in _timeline.Where(l => l.StartsWith("sh: rm ", StringComparison.Ordinal)))
         {
-            var paths = Regex.Matches(removal, "'(/pool/[^']+)'").Select(m => m.Groups[1].Value).ToArray();
+            var paths = Regex.Matches(removal, "'(/pool/[^']+)'").Select(m => m.Groups[1].Value)
+                .Concat(Regex.Matches(removal, "/sqlbranch-staging/[^ ']+").Select(m => m.Value))
+                .Concat(Regex.Matches(removal, "/tmp/[^ ']+").Select(m => m.Value)).ToArray();
             Assert.NotEmpty(paths);
             Assert.All(paths, path => Assert.True(
                 path == buildPath || path.StartsWith(buildPath + "/", StringComparison.Ordinal) ||
                 path == "/pool/images/shop/catalog.json.new" ||
+                Regex.IsMatch(path, $@"\A/sqlbranch-staging/{Path.GetFileName(buildPath)}-[0-9a-f]{{32}}\.bak\z") ||
+                Regex.IsMatch(path, @"\A/tmp/sqlbranch-head-[0-9a-f]{12}-[0-9a-f]{32}\.bak\z") ||
                 allowedImagePaths.Contains(path),
                 $"Unexpected deletion of {path}."));
         }
@@ -104,12 +108,13 @@ public sealed partial class ImageBuildTests
         Assert.Equal(1, run.Exit);
         Assert.Equal("pool_full", ErrorCode(run.Json));
         Assert.Contains("50 GiB", ErrorMessage(run.Json), StringComparison.Ordinal);
-        Assert.Contains("20 GiB", ErrorMessage(run.Json), StringComparison.Ordinal);
+        Assert.Contains("40 GiB", ErrorMessage(run.Json), StringComparison.Ordinal);
         Assert.False(Ran("RESTORE DATABASE"));
-        Assert.Single(RemovedFolders(), l => l.Contains("/pool/build/", StringComparison.Ordinal));
+        // Refused before the copy, so there is no build folder to remove.
+        Assert.False(Ran("mkdir '/pool/build/"));
+        Assert.Empty(_world.Runtime.Copies);
         AssertFirstVersionStillCurrent(files);
         Assert.False(Ran(".ids/shop.new"));
-        AssertDeletionsAreOwn();
     }
 
     [Fact]
@@ -180,8 +185,7 @@ public sealed partial class ImageBuildTests
                     ? throw exception() : false;
                 break;
             case Fault.StagedBackupCleanup:
-                _failScript = script => script.StartsWith("rm -f '/pool/build/", StringComparison.Ordinal) &&
-                    script.EndsWith("/backup.bak'", StringComparison.Ordinal) ? throw exception() : false;
+                _failScript = script => script == StagingFolder.DeleteScript ? throw exception() : false;
                 break;
             default:
                 throw new ArgumentOutOfRangeException(nameof(fault));
@@ -249,7 +253,7 @@ public sealed partial class ImageBuildTests
         Assert.Equal(0, run.Exit);
         var released = IndexOf("release: sqlbranch:catalog:shop");
         Assert.True(released >= 0);
-        Assert.True(released < IndexOf("rm -rf '/pool/build/"));
+        Assert.True(released < _timeline.IndexOf(RemovedFolders().First(l => l.Contains("/pool/build/", StringComparison.Ordinal))));
         Assert.True(released < IndexOf($"rm -rf '{VersionFolderOf(UnlistedShop)}'"), "Leftover cleanup follows the release.");
         Assert.DoesNotContain("sqlbranch:image:shop", _world.Connector.ReleasedLocks);
         Assert.DoesNotContain("sqlbranch:image-holder:shop:build", _world.Connector.ReleasedLocks);

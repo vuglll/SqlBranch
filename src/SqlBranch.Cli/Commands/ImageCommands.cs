@@ -709,48 +709,60 @@ internal static partial class ImageCommands
             }
         }
         var context = CommandContext.RequireAsync(services, redactor, configFile, CancellationToken.None).GetAwaiter().GetResult();
+        ImageBuildRequest request;
         if (url is not null)
         {
             // The engine reads the backup itself: nothing is staged, so there is no file to look at on the client.
-            var urlRequest = new ImageBuildRequest(name, url.Url, 0, null, 1, keepRecoveryModel)
+            request = new ImageBuildRequest(name, url.Url, 0, null, 1, keepRecoveryModel)
             { SourceScripts = scripts, PostScripts = post, ScriptTimeout = limit, Url = url, Secrets = secrets };
-            using var cancel = new CancellationTokenSource();
-            var presses = 0;
-            void OnCancel(object? sender, ConsoleCancelEventArgs e)
-            {
-                // The first Ctrl+C ends a wait for a credential at once and lets the build undo what it made; a second one ends the process.
-                if (Interlocked.Increment(ref presses) == 1)
-                {
-                    e.Cancel = true;
-                    cancel.Cancel();
-                }
-            }
+        }
+        else
+        {
+            var (path, bytes) = fromBak is null ? (string.Empty, 0L) : checkedBackup ?? CheckBackup(fromBak);
+            request = new ImageBuildRequest(name, path, bytes, fromBak is null ? null : ImagePaths.ImportPathOf(path, context.Pool.Location), backupSet, keepRecoveryModel)
+            { SourceScripts = scripts, PostScripts = post, ScriptTimeout = limit };
+        }
 
-            Console.CancelKeyPress += OnCancel;
-            try
+        var builder = new ImageBuilder(services.Runtime, services.Connector, redactor, services.EngineName, services.Clock)
+            { Progress = progress, PublishWait = context.Settings.PublishWait, OpenBackup = services.OpenRead };
+        ImageBuildResult Run(CancellationToken token) =>
+            builder.BuildAsync(context.Pool, context.Settings.Port, request, replace, token).GetAwaiter().GetResult();
+
+        // A build from scripts alone waits for nothing, so Ctrl+C ends the process as before.
+        if (fromBak is null)
+        {
+            return Describe(Run(CancellationToken.None));
+        }
+
+        using var cancel = new CancellationTokenSource();
+        var presses = 0;
+        void OnCancel(object? sender, ConsoleCancelEventArgs e)
+        {
+            // The first Ctrl+C ends a wait at once and lets the build undo what it made; a second one ends the process.
+            if (Interlocked.Increment(ref presses) == 1)
             {
-                var built = new ImageBuilder(services.Runtime, services.Connector, redactor, services.EngineName, services.Clock)
-                    { Progress = progress, PublishWait = context.Settings.PublishWait }
-                    .BuildAsync(context.Pool, context.Settings.Port, urlRequest, replace, cancel.Token).GetAwaiter().GetResult();
-                return Describe(built);
-            }
-            catch (OperationCanceledException)
-            {
-                throw new SqlBranchException(ErrorCodes.OperationFailed, "The build was cancelled. What it created was removed; press Ctrl+C again to stop at once.");
-            }
-            finally
-            {
-                Console.CancelKeyPress -= OnCancel;
+                e.Cancel = true;
+                cancel.Cancel();
             }
         }
 
-        var (path, bytes) = fromBak is null ? (string.Empty, 0L) : checkedBackup ?? CheckBackup(fromBak);
-        var request = new ImageBuildRequest(name, path, bytes, fromBak is null ? null : ImagePaths.ImportPathOf(path, context.Pool.Location), backupSet, keepRecoveryModel)
-        { SourceScripts = scripts, PostScripts = post, ScriptTimeout = limit };
-        var result = new ImageBuilder(services.Runtime, services.Connector, redactor, services.EngineName, services.Clock)
-            { Progress = progress, PublishWait = context.Settings.PublishWait }
-            .BuildAsync(context.Pool, context.Settings.Port, request, replace, CancellationToken.None).GetAwaiter().GetResult();
-        return Describe(result);
+        Console.CancelKeyPress += OnCancel;
+        try
+        {
+            return Describe(Run(cancel.Token));
+        }
+        catch (BuildCancelledException cancelled)
+        {
+            throw new SqlBranchException(ErrorCodes.OperationFailed, cancelled.Message);
+        }
+        catch (OperationCanceledException)
+        {
+            throw new SqlBranchException(ErrorCodes.OperationFailed, "The build was cancelled. What it created was removed; press Ctrl+C again to stop at once.");
+        }
+        finally
+        {
+            Console.CancelKeyPress -= OnCancel;
+        }
     }
 
     internal static CommandResult Describe(ImageBuildResult result, BacpacBuildProgress? progress = null)

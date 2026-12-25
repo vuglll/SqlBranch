@@ -118,6 +118,21 @@ See [docs/engine.md](docs/engine.md#sqlbranch-pool-upgrade---yes) and
 
 ### Changed
 
+- **The pool no longer needs room for the backup while an image builds.**
+  `image build --from-bak` copies the backup to the engine container's own disk
+  when that has room, and deletes the copy right after the restore. Docker's
+  disk then needs room for the backup.
+- A build whose restored files do not fit the pool now fails with `pool_full`
+  before the backup is copied. That message says that the backup itself was not
+  checked yet, because a differential backup or one from a newer SQL Server
+  only shows after the copy.
+- Ctrl+C now cancels a `--from-bak` build and removes what it made; a second
+  Ctrl+C stops at once. When something cannot be removed, the message names it.
+- `status` lists a copy of a backup that a killed build left on the engine's own
+  disk as `staged_backup`, and the next `image build` removes it.
+- One build copies its backup at a time; a second one waits.
+- When the restored files of a backup do not fit a `loop-xfs` pool, the
+  `pool_full` message names a `poolSize` that would fit them.
 - Library: `ImageCatalog.ListAsync` in SqlBranch.Core, which ships inside
   SqlBranch.Testing, now needs the pool location when no parsed credentials
   are passed, and throws `ArgumentNullException` without it.
