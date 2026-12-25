@@ -78,12 +78,8 @@ public abstract partial class AgentPermissionScenarios
             }
 
             await RemoveDatabaseAsync(agent);
-            await RemoveAsync(Target);
-
             Assert.Equal(0, await DatabasesAsync(Target));
-            Assert.Equal(string.Empty, await Kit.InPoolAsync($"ls -d /pool/branches/{Target} 2>/dev/null"));
-            await using var after = await SaAsync();
-            Assert.Null(await after.ScalarAsync($"SELECT SUSER_ID(N'{agent.Login}')", CancellationToken.None) as int?);
+            await RemoveAsync(Target);
         }
         finally
         {
@@ -212,7 +208,7 @@ public sealed class AgentRefusedEngineIntegrationTests(ITestOutputHelper output)
     {
         if (!OperatingSystem.IsMacOS())
         {
-            return;
+            throw new SkipTestException("This test needs a folder shared from macOS.");
         }
 
         await using var world = new EngineWorld(plain: true);

@@ -409,6 +409,14 @@ public abstract partial class AgentPermissionScenarios
                         await tries;
                     }
 
+                    Assert.True(entered > 0, $"{image} round {round}: neither intruder ('{other.Login}', '{second.Login}') entered.");
+                    if (image == "guestowner")
+                    {
+                        var cause = refusal?.Refusal?.Cause;
+                        Assert.True(cause is AgentRefusalCause.ImageAccess or AgentRefusalCause.Interrupted,
+                            $"{image} round {round}: expected ImageAccess or Interrupted, got {cause}. {outcome}");
+                    }
+
                     if (refusal is null)
                     {
                         var after = await CatalogAsync(Target, agent.User);
@@ -443,7 +451,6 @@ public abstract partial class AgentPermissionScenarios
             output.WriteLine("rounds: " + string.Join(" / ", outcomes));
             output.WriteLine("statements that succeeded: " + string.Join("; ", done.Select(d => $"{d.Key} x {d.Value}")));
             Assert.Empty(changed);
-            Assert.DoesNotContain(outcomes, o => o.StartsWith("guestowner", StringComparison.Ordinal) && o.Contains(": finished", StringComparison.Ordinal));
             Assert.All(outcomes.Where(o => o.StartsWith("connectguest", StringComparison.Ordinal)), o => Assert.Contains(": finished", o, StringComparison.Ordinal));
             Assert.DoesNotContain(done.Keys, k => k.Contains(": CREATE", StringComparison.Ordinal) || k.Contains(": GRANT", StringComparison.Ordinal) ||
                 k.Contains(": EXEC", StringComparison.Ordinal) || k.Contains(": INSERT", StringComparison.Ordinal) || k.Contains(": ALTER ROLE", StringComparison.Ordinal) ||
@@ -1063,7 +1070,7 @@ public abstract partial class AgentPermissionScenarios
         }
     }
 
-    /// <summary>A large open transaction rolls back longer than the time allowed; the removal fails and works when run again.</summary>
+    /// <summary>A large open transaction outlasts the limit, shortened to 500 ms for this test. The next removal works.</summary>
     [IntegrationFact]
     public async Task A_large_rollback_outlasts_the_limit_and_the_next_removal_finishes()
     {
@@ -1077,7 +1084,15 @@ public abstract partial class AgentPermissionScenarios
                 "CREATE TABLE dbo.Big (Id int IDENTITY PRIMARY KEY, Filler char(2000) NOT NULL); BEGIN TRANSACTION; " +
                 "INSERT dbo.Big (Filler) SELECT TOP (300000) 'x' FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b;");
 
+            var holder = own.ServerProcessId;
+            await using var sa = await SaAsync();
             var failure = await Assert.ThrowsAsync<SqlBranchException>(() => RemoveDatabaseAsync(agent, TimeSpan.FromMilliseconds(500)));
+            var rollingBack = Convert.ToInt32(await sa.ScalarAsync(
+                "SELECT COUNT(*) FROM sys.dm_exec_requests " +
+                $"WHERE session_id = {holder.ToString(CultureInfo.InvariantCulture)} " +
+                "AND (command IN (N'KILLED/ROLLBACK', N'ROLLBACK TRANSACTION') OR status = N'rollback')",
+                CancellationToken.None), CultureInfo.InvariantCulture);
+            Assert.True(rollingBack > 0, $"Expected session {holder} to still be rolling back. {failure.Message}");
             output.WriteLine(failure.Message);
             Assert.Equal(1, await DatabasesAsync(Target));
 
