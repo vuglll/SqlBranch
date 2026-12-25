@@ -312,7 +312,94 @@ runs as `mssql` (10001).
 - `sa`: `SINGLE_USER` from inside, `chmod 640`, `SET READ_WRITE` works on one
   connection. `sa` stays in the database, another login gets 924.
 
-Not run: the tests in `AgentPermissionIntegrationTests.ReadOnly.cs` (built
-only), a clone without a log file, files of an older version, an image set
-`READ_ONLY`, a copy-mode pool, pool formats 1 and 2, a lost `sa` connection,
-an image's own code, cost, and whether changed settings survive `READ_WRITE`.
+The tests of this probe ran afterwards, see the next section.
+
+## Gate of the read-only setup, second run: holds on a pool that honours mode bits (checked 2026-12-25)
+
+The accepted risk: in an image with `guest` in `db_owner`, another agent may
+read the new branch, change its database settings, take it offline or delete it
+before the check. It must not change data, schema or permissions, gain rights
+or hide the membership. Tests: `AgentPermissionIntegrationTests.ReadOnly.cs`
+and `.Limits.cs`, 16.0.4325.4 and 17.0.5065.9.
+
+### The steps that held
+
+1. Probe the pool with a file of its own (mode 440, try to append as the
+   engine's user). If the write succeeds, do not attach.
+2. Clone, set every file of the branch to mode 440, attach with
+   `RESTRICTED_USER`.
+3. Note `recovery_model_desc`, `page_verify_option_desc` and, from
+   `sys.database_query_store_options`, `desired_state_desc`. Require
+   `is_read_only = 1`.
+4. `sa`, one unpooled connection: `USE` the branch,
+   `SET SINGLE_USER WITH ROLLBACK IMMEDIATE`, keep the connection.
+5. Check the owners, and refuse `guest` in any role or with any permission
+   beyond `CONNECT`.
+6. Set the files to 640, `ALTER DATABASE CURRENT SET READ_WRITE`.
+7. Require the same database and `SINGLE_USER`, check again, set the noted
+   options back.
+8. Disable triggers, create the user, roles and grants, enable triggers, in one
+   transaction. `SET MULTI_USER`, `USE master`.
+9. On any refusal or error, drop the branch: from the same session when it
+   still holds the database, else by killing the sessions that hold it and
+   dropping in one batch, repeated.
+
+### Results
+
+- A `guest` member of `db_owner` could write nothing while the database was
+  read-only (3906, 262, 2104, 15247, 4613, 15151; `READ_WRITE` 5120), alone and
+  with two logins in a loop from before the attach until `MULTI_USER`. The only
+  statements of the loop that succeeded were `ENABLE_BROKER` and `MULTI_USER`.
+- A login with `guest` `CONNECT` only changed no setting (5011). The loop left
+  the same catalog and rows as a branch made as today.
+- A `guest` owner can set the broker, the recovery model, `AUTO_CLOSE`,
+  `AUTO_SHRINK`, `PAGE_VERIFY` and several more, and they survive
+  `READ_WRITE`. No finished branch carries them, because such an image is
+  refused. An image's event notification, with the broker enabled, ran after
+  `MULTI_USER` as the database owner inside the database, not as a sysadmin.
+- The check refused `guest` in `db_securityadmin`, in `db_datawriter`, with
+  `INSERT`, nested in `db_owner`, and `public` with `CONTROL`.
+- `sa` connection lost when attached, in single user, after `chmod`, after
+  `READ_WRITE` and halfway through the setup: a `CONNECT` only guest had the
+  rights of `public`. A `guest` owner could only be there before `READ_WRITE`,
+  with files at 440.
+- **`branch rm` fails on a `SINGLE_USER` database that another login holds**,
+  also an idle one. So do single user or offline followed by drop, in one batch
+  or two. Killing the sessions and dropping in one batch, repeated, removed it
+  every time. Offline, emergency, renamed and dropped databases were removed by
+  `branch rm`.
+- A failed `READ_WRITE` throws `sa` out to `master` and releases the database.
+- No database trigger fired during the setup.
+- Data file 640 with log file 440 attaches writable or not at all, so every file
+  must be 440. Without a log file the attach fails.
+- Thin pool, formats 1 and 2: the same. End state equal to today's in every
+  column of `sys.databases`. 0.65 to 1.1 s for the setup, against about 0.06 s
+  for today's attach.
+- **Copy pool on a macOS shared folder, formats 1 and 2: mode bits are ignored,
+  the attach is writable and a `guest` owner wrote a table, a trigger, a queue
+  and users before the check.** The probe of step 1 reports it.
+- **2022 files on a 2025 engine cannot be attached read only** (3415, the
+  upgrade must write). With writable files they upgrade from 957 to 998.
+
+### The login in the finished branch
+
+- Schema and data work succeeded; the image's `DENY` stayed (229).
+- Backup, restore, add file, `OPENROWSET(BULK)`, database, principal, key,
+  certificate and assembly statements failed, and no file under `/pool` outside
+  the branch changed, the engine's log aside. `CERTENCODED` on the image's
+  certificate returned `NULL`.
+- Database permissions: the list in `.Limits.cs`; 2025 adds
+  `ALTER ANY EXTERNAL MODEL` and `CREATE EXTERNAL MODEL`. Server:
+  `CONNECT SQL`, `VIEW ANY DATABASE`.
+- Both documented limits are real: an owner-run module of the image ran the
+  agent's code as `dbo`, and a `dbo` procedure of the agent read the denied
+  table.
+- A failure inside the setup rolled back the user. `HAS_DBACCESS` is false for a
+  restricted database and for `DENY CONNECT`, true for a disabled login.
+  `branch.json` is 644.
+- A clean engine of 2022 CU14, 2022 latest and 2025 latest has the same login
+  names, and contained database authentication is off. 2025 RTM does not start
+  under this emulation (exit 133), so it is not checked.
+
+Not run: a copy pool on Linux or on a filesystem that honours mode bits, a
+native amd64 host, 2025 RTM.
