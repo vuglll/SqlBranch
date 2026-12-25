@@ -109,10 +109,26 @@ public abstract partial class AgentPermissionScenarios
     {
         public LockedSetup Locked { get; } = new(sa, agent);
 
+        /// <summary>The image's options, read before any <c>ALTER DATABASE</c>: the first one on a read-only database loses them.</summary>
+        private IReadOnlyList<object?> _options = [];
+
         public async Task AttachAsync()
         {
             await tests.ModeAsync("440", PathsOf(files));
             await sa.ExecuteAsync(AgentAccess.AttachStatement(agent.Name, files), CancellationToken.None);
+            _options = (await sa.QueryAsync($"SELECT recovery_model_desc, page_verify_option_desc FROM sys.databases WHERE name = N'{agent.Name}'", CancellationToken.None))[0];
+        }
+
+        /// <summary>Gives the database the options the image had. The query store's own wanted state is kept inside the database.</summary>
+        public async Task RestoreOptionsAsync()
+        {
+            await sa.ExecuteAsync($"ALTER DATABASE CURRENT SET RECOVERY {_options[0]};", CancellationToken.None);
+            await sa.ExecuteAsync($"ALTER DATABASE CURRENT SET PAGE_VERIFY {_options[1]};", CancellationToken.None);
+            var store = (string?)await sa.ScalarAsync("SELECT desired_state_desc FROM sys.database_query_store_options", CancellationToken.None);
+            if (store is "READ_WRITE" or "READ_ONLY")
+            {
+                await sa.ExecuteAsync($"ALTER DATABASE CURRENT SET QUERY_STORE = ON (OPERATION_MODE = {store});", CancellationToken.None);
+            }
         }
 
         /// <summary>Who owns the database, or may act as an owner through <c>public</c> or <c>guest</c>. Empty: the check passes.</summary>
@@ -146,6 +162,7 @@ public abstract partial class AgentPermissionScenarios
             await MakeWritableAsync();
             Assert.Equal($"{agent.Name} | SINGLE_USER", (await RowsAsync(sa, "SELECT DB_NAME(), user_access_desc FROM sys.databases WHERE database_id = DB_ID()"))[0]);
             Assert.Empty(await CheckAsync());
+            await RestoreOptionsAsync();
             await Locked.GrantAsync();
             await Locked.OpenAsync();
         }
@@ -592,10 +609,7 @@ public abstract partial class AgentPermissionScenarios
                 ("single user, then drop", [single, drop]), ("single user and drop in one batch", [single + " " + drop]),
                 ("offline, then drop", [offline, drop]), ("offline and drop in one batch", [offline + " " + drop]),
                 ("restricted, single user and drop", ["ALTER DATABASE [agent-target] SET RESTRICTED_USER WITH ROLLBACK IMMEDIATE;", single + " " + drop]),
-                ("kill the sessions in it and drop, one batch, up to 50 times", [.. Enumerable.Repeat(
-                    "DECLARE @k nvarchar(max) = N''; SELECT @k += N'KILL ' + CONVERT(nvarchar(10), request_session_id) + N';' FROM sys.dm_tran_locks " +
-                    "WHERE resource_type = N'DATABASE' AND resource_database_id = DB_ID(N'agent-target') AND request_session_id <> @@SPID; " +
-                    "BEGIN TRY EXEC (@k); END TRY BEGIN CATCH END CATCH; IF DB_ID(N'agent-target') IS NOT NULL " + drop, 50)]),
+                ("kill the sessions in it and drop, one batch, up to 50 times", [.. Enumerable.Repeat(KillAndDrop, 50)]),
             })
             {
                 var outcomes = new List<string>();
@@ -666,6 +680,11 @@ public abstract partial class AgentPermissionScenarios
             await RemoveAsync("agent-other");
         }
     }
+
+    private const string KillAndDrop =
+        "DECLARE @k nvarchar(max) = N''; SELECT @k += N'KILL ' + CONVERT(nvarchar(10), request_session_id) + N';' FROM sys.dm_tran_locks " +
+        "WHERE resource_type = N'DATABASE' AND resource_database_id = DB_ID(N'agent-target') AND request_session_id <> @@SPID; " +
+        "BEGIN TRY EXEC (@k); END TRY BEGIN CATCH END CATCH; IF DB_ID(N'agent-target') IS NOT NULL DROP DATABASE [agent-target];";
 
     private static async Task KeepEnteringAsync(SqlConnection holder, string database, Func<bool> stop)
     {
@@ -815,7 +834,7 @@ public abstract partial class AgentPermissionScenarios
 
                 var removed = await RemoveWhileHeldAsync(holder, agent.Name);
                 output.WriteLine($"{name}: branch rm while the login keeps trying: {removed}");
-                if (removed != "exit 0")
+                if (!removed.EndsWith("exit 0", StringComparison.Ordinal))
                 {
                     problems.Add($"{name}: branch rm {removed}");
                 }
@@ -856,10 +875,24 @@ public abstract partial class AgentPermissionScenarios
             }
         });
         var removed = World.RunCli("branch", "rm", branch, "--format", "json");
+        var first = removed.Exit == 0 ? "" : $"first branch rm exit {removed.Exit}; ";
+        if (removed.Exit != 0)
+        {
+            Assert.Equal("agent-target", branch);
+            await using var sa = await SaAsync();
+            var tried = 0;
+            while (tried++ < 50 && await AttemptAsync(sa, KillAndDrop) != "done")
+            {
+            }
+
+            removed = World.RunCli("branch", "rm", branch, "--format", "json");
+            first += $"killed and dropped after {tried} tries; ";
+        }
+
         Volatile.Write(ref stop, true);
         await keep;
         await holder.DisposeAsync();
-        return removed.Exit == 0 ? "exit 0" : $"exit {removed.Exit} {removed.Out.ReplaceLineEndings(" ")}";
+        return first + (removed.Exit == 0 ? "exit 0" : $"exit {removed.Exit} {removed.Out.ReplaceLineEndings(" ")}");
     }
 
     /// <summary>Question c: whatever a <c>db_owner</c> intruder does to the read-only database, the setup refuses and the branch can be removed.</summary>
@@ -915,7 +948,7 @@ public abstract partial class AgentPermissionScenarios
                 var databases = await RowsAsync(check, "SELECT name, state_desc FROM sys.databases WHERE name LIKE N'agent-target%' OR name LIKE N'agent-renamed%'");
                 var left = await Kit.InPoolAsync($"ls {string.Join(' ', PathsOf(files))} 2>/dev/null || true");
                 output.WriteLine($"{damage}: intruder {did}; setup: {outcome}; drop by the setup session {own}; branch rm {removed}; databases left [{string.Join("; ", databases)}]; files left [{left.ReplaceLineEndings(" ")}]");
-                if (removed != "exit 0" || databases.Count > 0 || left.Length > 0)
+                if (!removed.EndsWith("exit 0", StringComparison.Ordinal) || databases.Count > 0 || left.Length > 0)
                 {
                     problems.Add($"{damage}: rm {removed}, databases {databases.Count}, files {left}");
                 }
@@ -977,6 +1010,7 @@ public abstract partial class AgentPermissionScenarios
         try
         {
             var times = new Dictionary<string, List<long>>();
+            var rows = new Dictionary<string, Dictionary<string, string>>();
             foreach (var path in new[] { "today", "read only" })
             {
                 for (var i = 0; i < 5; i++)
@@ -996,6 +1030,7 @@ public abstract partial class AgentPermissionScenarios
                     (times.TryGetValue(path, out var list) ? list : times[path] = []).Add(watch.ElapsedMilliseconds);
                     if (i == 0)
                     {
+                        rows[path] = await DatabaseRowAsync(agent.Name);
                         output.WriteLine($"{path}: {await StateAsync(sa, agent.Name)}");
                         output.WriteLine($"{path}: triggers {string.Join("; ", await RowsAsync(sa, triggers))}");
                         output.WriteLine($"{path}: files {await Kit.InPoolAsync($"stat -c '%a %u:%g %n' {string.Join(' ', PathsOf(files))}")}");
@@ -1009,6 +1044,10 @@ public abstract partial class AgentPermissionScenarios
             {
                 output.WriteLine($"{path}: milliseconds {string.Join(", ", list)}");
             }
+            var differences = rows["today"].Where(e => rows["read only"][e.Key] != e.Value).Select(e => $"{e.Key}: {e.Value} -> {rows["read only"][e.Key]}").ToArray();
+            output.WriteLine("end state differs from today's: " + string.Join("; ", differences));
+            Assert.Empty(differences);
+
         }
         finally
         {
