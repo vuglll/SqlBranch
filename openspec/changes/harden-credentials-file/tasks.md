@@ -22,11 +22,11 @@ By hand, on throwaway containers with the SqlBranch label. Two pools: `loop-xfs`
 
 ## 3. Protect the folders in init and upgrade
 
-- [ ] 3.1 Add the `Harden` script and the check of design D2 and D4 as one small class that uses no format-2 types. Verify: unit tests run the real script in a temporary folder with `chown` replaced, as `EngineCredentialsTests` does: step order, stop at each step and rerun, link refused with the target unchanged, refused `chown` reported without an error.
-- [ ] 3.2 Replace `chown -R` in `DirectoryPool` with a `find` that skips the paths in design D3. Verify: `DirectoryPoolTests:58` updated; `DirectoryPoolIntegrationTests:67` still passes unchanged, because the marker keeps its owner.
-- [ ] 3.3 Call them from first `init` (repair before the engine starts, check after the password file is written), repeat `init`, and `pool upgrade` before its first write. Show the warning through the existing `init` notes. Verify: unit tests for the order of calls and for the scenarios "Plain pool that ignores ownership", "No fallback to copy mode", "Symbolic link instead of the password file" and "Damaged password file".
-- [ ] 3.4 Add integration tests for "Owner and rights after init", "Normal work after init" and "Init repairs a pool made by 0.2.2", on a thin and a copy pool. Verify: green with `SQLBRANCH_IT=1`, once with `SQLBRANCH_IT_POOL_BACKEND=loop-xfs` and once with `plain` on Linux.
-- [ ] 3.5 Update `docs/engine.md`: line 41 (`init` makes the engine's user the owner), the `credentials.json` item in the same list, the warning and what to do about it, and the note about creating `<pool>/import` on Linux. Verify: the warning text is the same as in the code.
+- [x] 3.1 Add the `Harden` script and the check of design D2 and D4 as one small class that uses no format-2 types. Verify: unit tests run the real script in a temporary folder with `chown` replaced, as `EngineCredentialsTests` does: step order, stop at each step and rerun, link refused with the target unchanged, refused `chown` reported without an error.
+- [x] 3.2 Replace `chown -R` in `DirectoryPool` with a `find` that skips the paths in design D3. Verify: `DirectoryPoolTests:58` updated; `DirectoryPoolIntegrationTests:67` still passes unchanged, because the marker keeps its owner.
+- [x] 3.3 Call them from first `init` (repair before the engine starts, check after the password file is written), repeat `init`, and `pool upgrade` before its first write. Show the warning through the existing `init` notes. Verify: unit tests for the order of calls and for the scenarios "Plain pool that ignores ownership", "No fallback to copy mode", "Symbolic link instead of the password file" and "Damaged password file".
+- [x] 3.4 Add integration tests for "Owner and rights after init", "Normal work after init" and "Init repairs a pool made by 0.2.2", on a thin and a copy pool. Verify: green with `SQLBRANCH_IT=1`, once with `SQLBRANCH_IT_POOL_BACKEND=loop-xfs` and once with `plain` on Linux.
+- [x] 3.5 Update `docs/engine.md`: line 41 (`init` makes the engine's user the owner), the `credentials.json` item in the same list, the warning and what to do about it, and the note about creating `<pool>/import` on Linux. Verify: the warning text is the same as in the code.
 
 ## 4. Repair before builds that run SQL
 
