@@ -521,12 +521,6 @@ public class BranchPauseTests
     {
         // Either the session is still there when asked again, or the KILL cannot be sent at all.
         var world = new PauseWorld { OnRelease = null, KillSends = stillThere, KillFails = !stillThere };
-        if (stillThere)
-        {
-            world.KillAnswers.Enqueue(1);
-            world.KillAnswers.Enqueue(1);
-        }
-
         world.Copy.OnRun = () =>
         {
             world.Answer(null);
@@ -537,6 +531,43 @@ public class BranchPauseTests
 
         Assert.Contains("could not be confirmed", error.Message, StringComparison.Ordinal);
         Assert.Contains("sqlbranch engine stop", error.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(3, true)]
+    [InlineData(100, false)]
+    public async Task A_killed_session_is_asked_for_until_it_is_gone_for_at_most_1_s(int stillThere, bool gone)
+    {
+        var world = new PauseWorld { OnRelease = null, KillSends = true };
+        for (var i = 0; i < stillThere; i++)
+        {
+            world.KillAnswers.Enqueue(1);
+        }
+
+        if (gone)
+        {
+            world.KillAnswers.Enqueue(0);
+        }
+
+        world.Copy.OnRun = () =>
+        {
+            world.Answer(null);
+            world.Cancellation.Cancel();
+            return world.Copy.UntilStopped();
+        };
+
+        var error = await Assert.ThrowsAsync<OperationCanceledException>(world.RunAsync);
+
+        if (gone)
+        {
+            Assert.Equal(stillThere + 1, world.Kills.Count);
+            Assert.Contains("Writes to branch dev1 go on.", error.Message, StringComparison.Ordinal);
+        }
+        else
+        {
+            Assert.Equal(TimeSpan.FromSeconds(1), world.KilledAt[^1] - world.KilledAt[0]);
+            Assert.Contains("sqlbranch engine stop", error.Message, StringComparison.Ordinal);
+        }
     }
 
     [Theory]

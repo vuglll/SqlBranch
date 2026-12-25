@@ -385,6 +385,8 @@ public abstract class BranchPauseIntegrationTests(PauseFixture fixture, ITestOut
     public async Task An_event_notification_to_a_copy_with_the_same_broker_id_is_not_this_databases()
     {
         await using var holder = await Database.CreateAsync(this);
+        // The queue and its service come before the copy, so the copy holds them too.
+        await using var notification = await EventNotification.CreateAsync(this, holder, byGuid: true);
         await using var copy = new Database(this, $"pause_{Guid.NewGuid().ToString("N")[..8]}");
         await using var master = await ConnectAsync("master");
         var file = $"/var/opt/mssql/data/{copy.Name}";
@@ -393,9 +395,9 @@ public abstract class BranchPauseIntegrationTests(PauseFixture fixture, ITestOut
             $"RESTORE DATABASE [{copy.Name}] FROM DISK = N'{file}.bak' WITH MOVE N'{holder.Name}' TO N'{file}.mdf', " +
             $"MOVE N'{holder.Name}_log' TO N'{file}_log.ldf'");
         await ExecuteAsync(master, $"ALTER DATABASE [{copy.Name}] SET DISABLE_BROKER WITH ROLLBACK IMMEDIATE");
-        await using var notification = await EventNotification.CreateAsync(this, holder, byGuid: true);
         Assert.Equal(2, await CountAsync(
             $"SELECT COUNT(*) FROM sys.databases WHERE service_broker_guid = (SELECT service_broker_guid FROM sys.databases WHERE name = N'{holder.Name}')"));
+        Assert.Equal(1, await CountAsync($"SELECT COUNT(*) FROM [{copy.Name}].sys.service_queues WHERE name = N'events'"));
         await using var session = await new SqlClientEngineConnector().ConnectAsync(World.Endpoint, World.Password, CancellationToken.None);
 
         await Assert.ThrowsAsync<SqlBranchException>(() => PauseTriggers.RefuseAsync(session, holder.Name, CancellationToken.None));
@@ -436,6 +438,7 @@ public abstract class BranchPauseIntegrationTests(PauseFixture fixture, ITestOut
                 new PauseRequest(database.Name, Guid.NewGuid().ToString("N")[..8], 0, CloneMode.Thin, TimeSpan.FromSeconds(60)),
                 copy, _ => Task.FromResult(false), CancellationToken.None)).WaitAsync(Patience);
 
+        Assert.Contains("Run the command again.", error.Message, StringComparison.Ordinal);
         await write.WaitAsync(Patience);
         output.WriteLine($"{error.Message} The write finished {clock.Elapsed.TotalSeconds:0.00} s after the cut.");
         Assert.True(clock.Elapsed < TimeSpan.FromSeconds(30), $"{clock.Elapsed}");

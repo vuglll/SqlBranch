@@ -323,7 +323,8 @@ while either exists, also through an event group such as
 or for another event, is allowed.
 
 **The one case no limit covers.** If such a trigger that writes to the paused
-database is enabled, or such a notification is created, between that check and
+database is enabled, such a notification is created, or Service Broker is
+switched on in the branch for one that was allowed, between that check and
 the pause, **and** the client is stopped, killed or cut off at the same time,
 then writes to the branch stay blocked until the client goes on, or until you
 act. Ending the client is not enough, and

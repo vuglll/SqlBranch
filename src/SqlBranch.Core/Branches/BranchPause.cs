@@ -36,6 +36,7 @@ internal sealed class BranchPause(IEngineConnector connector, TimeProvider clock
     private const string FailedPrefix = "failed ";
 
     private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(50);
+    private static readonly TimeSpan ConfirmLimit = TimeSpan.FromSeconds(1);
 
     /// <summary>How long after the release, or after the limit, the batch may take to answer before its session is killed.</summary>
     internal static readonly TimeSpan StallGrace = TimeSpan.FromSeconds(10);
@@ -482,13 +483,29 @@ internal sealed class BranchPause(IEngineConnector connector, TimeProvider clock
             _kill = await SendKillAsync().ConfigureAwait(false);
             if (KillSent && !Stalled)
             {
-                // The batch failed before the KILL, so it cannot show its effect: ask once more, for the same session.
+                await ConfirmGoneAsync().ConfigureAwait(false);
+            }
+        }
+
+        /// <summary>
+        /// The batch failed before the <c>KILL</c>, so it cannot show its effect. <c>KILL</c> is asynchronous: this asks
+        /// for the same session until it is gone, for at most 1 s. A cancel does not stop it, because the outcome
+        /// decides what the user is told to do.
+        /// </summary>
+        private async Task ConfirmGoneAsync()
+        {
+            var asked = clock.GetTimestamp();
+            do
+            {
                 await Task.Delay(PollInterval, clock).ConfigureAwait(false);
-                if (await SendKillAsync().ConfigureAwait(false) == Kill.Gone)
+                var answer = await SendKillAsync().ConfigureAwait(false);
+                if (answer != Kill.Sent)
                 {
-                    _kill = Kill.Gone;
+                    _kill = answer == Kill.Gone ? Kill.Gone : _kill;
+                    return;
                 }
             }
+            while (clock.GetElapsedTime(asked) < ConfirmLimit);
         }
 
         /// <summary>Waits for the batch to answer, and ends its session when it has stalled or failed.</summary>

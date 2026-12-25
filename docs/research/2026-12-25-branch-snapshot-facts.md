@@ -227,6 +227,21 @@ notification whose queue is in the branch.
 A test process that stops one of its own child processes with SIGSTOP spins on
 macOS in .NET's child reaping, so the tests start such a client through a shell.
 
+## Copies with the same broker id
+
+Measured on 2022 (16.0.4325.4) and 2025 (17.0.5065.9): one database detached
+and its files attached twice, as `b1` and `b2`. The event notification for
+`ALTER_DATABASE` names the shared `service_broker_guid`; its queue is in `b1`.
+
+| Case | Result, same on both |
+|---|---|
+| After `FOR ATTACH` | Same GUID, broker off in both |
+| Broker on in `b1`, then in `b2` | Error 9772 for `b2`: only one can have it on |
+| Broker on in `b1`, pause `b2` | Returns; the message arrives in `b1` |
+| Broker on in `b1`, pause `b1` | `ALTER DATABASE` waits on `WRITELOG`; `KILL` ends it |
+| Broker off in both, pause `b2` | Returns; the message waits in the transmission queue of `msdb` |
+| Broker off in both, pause `b1`, which holds the queue | Returns; the message waits in the same way |
+
 ## Not verified
 
 | Fact | Settled by |
