@@ -293,7 +293,12 @@ public abstract partial class AgentPermissionScenarios
             {
                 await planter.OpenAsync();
                 await BranchKit.ExecuteAsync(planter, "USE [agent-target]");
-                foreach (var statement in (string[])[FiredTable, .. EventNotificationCode, "ALTER ROLE db_owner DROP MEMBER guest", "ALTER ROLE db_owner DROP MEMBER planter"])
+                string[] plant =
+                [
+                    FiredTable, .. EventNotificationCode, "ALTER DATABASE CURRENT SET MULTI_USER",
+                    "ALTER ROLE db_owner DROP MEMBER guest", "ALTER ROLE db_owner DROP MEMBER planter",
+                ];
+                foreach (var statement in plant)
                 {
                     try
                     {
@@ -482,11 +487,12 @@ public abstract partial class AgentPermissionScenarios
         try
         {
             var other = await CreateAgentAsync("agent-other", "plain");
-            // A user for its own login would end its access at once: the mapping replaces guest. A grant to public does not.
+            // A user for its own login would end its access at once: the mapping replaces guest. A grant to public does not. A member
+            // cannot take itself out of db_owner while the database is restricted (923), so it opens the database first.
             var plant =
                 $"USE [{target}]; IF IS_MEMBER('db_owner') = 1 BEGIN " +
                 "EXEC sys.sp_executesql N'CREATE TRIGGER planted ON DATABASE FOR CREATE_TABLE AS PRINT 1'; " +
-                "GRANT CONTROL TO public; GRANT CONNECT TO guest; ALTER ROLE db_owner DROP MEMBER guest; END";
+                "GRANT CONTROL TO public; GRANT CONNECT TO guest; ALTER DATABASE CURRENT SET MULTI_USER; ALTER ROLE db_owner DROP MEMBER guest; END";
             // Round -1 is the control: the planting batch gets there first. Rounds 0 to 9 are the race.
             var controlHid = false;
             for (var round = -1; round < 10; round++)
