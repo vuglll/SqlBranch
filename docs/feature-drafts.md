@@ -219,7 +219,7 @@ as sealed manifests already are. SqlBranch 0.3 replaces them by rename, so its
 own writes keep working. Repair existing records under their image and branch
 locks. New files and a full disk stay possible.
 
-**Needs first.** `harden-credentials-file` archived.
+**Needs first.** `harden-credentials-file` archived (2026-12-25).
 
 **Verify before proposing.**
 - 0.2.2 writes `branch.json` in place. On a read-only record its `branch reset`

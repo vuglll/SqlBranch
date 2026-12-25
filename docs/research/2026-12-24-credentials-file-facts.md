@@ -151,5 +151,20 @@ an append to it and `mv` of `/pool/engine` were all refused.
 
 `init` with a `plain` pool in a folder shared from macOS exits 0 and prints the
 warning of design D4, on the first and on a repeated `init`
-(`Init_on_a_folder_shared_into_Docker_Desktop_warns_and_succeeds`). The hosted
-Linux run of 5.2 is still to come.
+(`Init_on_a_folder_shared_into_Docker_Desktop_warns_and_succeeds`).
+
+## Full suite on native Linux (task 5.2, 2026-12-25)
+
+GitHub-hosted `ubuntu-latest`, commit b2771df,
+[run 51736851817](https://github.com/vuglll/SqlBranch/actions/runs/51736851817), 219 tests:
+
+| Pool | Passed | Failed | Skipped |
+|---|---|---|---|
+| `loop-xfs` | 207 | 0 | 12 |
+| `plain` | 180 | 0 | 39 |
+
+Skipped on both: 4 tests that need a cloud account, 5 that need
+`SQLBRANCH_IT_POOL_FORMAT=2`, and 1 that needs a folder shared into Docker
+Desktop. `loop-xfs` also skips 1 test of Docker Desktop's disk and 1 thin-mode
+test on its copy pool; `plain` skips 16 tests of the managed pool and 13 of thin
+mode.
