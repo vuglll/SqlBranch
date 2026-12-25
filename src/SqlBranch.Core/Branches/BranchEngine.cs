@@ -112,11 +112,13 @@ internal sealed class BranchEngine : IAsyncDisposable
     /// opens a session. The name has been checked by the caller already, so nothing here runs for a bad name.
     /// </summary>
     public static Task<BranchEngine> OpenAsync(
-        IContainerRuntime runtime, IEngineConnector connector, SecretRedactor redactor, string engineName, FoundPool pool, int fallbackPort, CancellationToken cancellationToken) =>
-        OpenAsync(runtime, connector, redactor, engineName, pool, fallbackPort, requireFormat2: false, cancellationToken);
+        IContainerRuntime runtime, IEngineConnector connector, SecretRedactor redactor, string engineName, FoundPool pool, int fallbackPort,
+        CancellationToken cancellationToken, bool keepSession = true) =>
+        OpenAsync(runtime, connector, redactor, engineName, pool, fallbackPort, requireFormat2: false, cancellationToken, keepSession);
 
     internal static async Task<BranchEngine> OpenAsync(
-        IContainerRuntime runtime, IEngineConnector connector, SecretRedactor redactor, string engineName, FoundPool pool, int fallbackPort, bool requireFormat2, CancellationToken cancellationToken)
+        IContainerRuntime runtime, IEngineConnector connector, SecretRedactor redactor, string engineName, FoundPool pool, int fallbackPort,
+        bool requireFormat2, CancellationToken cancellationToken, bool keepSession = true)
     {
         ArgumentNullException.ThrowIfNull(pool);
         var engine = ImageCatalog.RequireRunningEngine(pool);
@@ -130,7 +132,8 @@ internal sealed class BranchEngine : IAsyncDisposable
         redactor.Register(password);
 
         var endpoint = EngineEndpoint.Loopback(EngineStarter.PortOf(engine, fallbackPort));
-        var session = await connector.ConnectAsync(endpoint, password, cancellationToken).ConfigureAwait(false);
+        var session = await (keepSession ? connector.ConnectKeptAsync(endpoint, password, cancellationToken)
+            : connector.ConnectAsync(endpoint, password, cancellationToken)).ConfigureAwait(false);
         return new BranchEngine(runtime, engineName, engine.Image, pool.Location, password, endpoint, session) { PoolFormat = credentials.Format, Credentials = credentials };
     }
 

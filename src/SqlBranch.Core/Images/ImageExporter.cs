@@ -175,7 +175,7 @@ public sealed class ImageExporter
 
         _redactor.Register(credentials!.Password);
         var endpoint = EngineEndpoint.Loopback(EngineStarter.PortOf(engine, fallbackPort));
-        var session = await _connector.ConnectAsync(endpoint, credentials.Password, cancellationToken).ConfigureAwait(false);
+        var session = await _connector.ConnectKeptAsync(endpoint, credentials.Password, cancellationToken).ConfigureAwait(false);
         try
         {
             await new CatalogLocks(Clock).TakeSharedAsync(session, name, cancellationToken).ConfigureAwait(false);

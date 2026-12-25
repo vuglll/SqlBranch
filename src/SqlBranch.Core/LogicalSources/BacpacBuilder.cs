@@ -108,7 +108,7 @@ public sealed partial class BacpacBuilder(
         var password = credentials.Password;
         redactor.Register(password);
         var endpoint = EngineEndpoint.Loopback(port);
-        await using var session = await connector.ConnectAsync(endpoint, password, token).ConfigureAwait(false);
+        await using var session = await connector.ConnectKeptAsync(endpoint, password, token).ConfigureAwait(false);
         await PoolUpgradeGuard.RequireWritableAsync(credentials, session, token).ConfigureAwait(false);
         var ownership = new BacpacOwnership(runtime, engine, session);
         await ownership.VerifyEngineAsync(token).ConfigureAwait(false);

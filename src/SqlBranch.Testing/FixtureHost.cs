@@ -37,7 +37,8 @@ internal sealed class FixtureHost(IContainerRuntime runtime, IEngineConnector co
         try
         {
             var (pool, settings) = await DiscoverAsync(null, ct).ConfigureAwait(false);
-            await using var engine = await BranchEngine.OpenAsync(runtime, connector, redactor, engineName, pool, settings.Port, ct).ConfigureAwait(false);
+            await using var engine = await BranchEngine.OpenAsync(runtime, connector, redactor, engineName, pool, settings.Port,
+                ct, keepSession: false).ConfigureAwait(false);
             await engine.RequireWritableAsync(ct).ConfigureAwait(false);
             return true;
         }

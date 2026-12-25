@@ -97,6 +97,8 @@ internal sealed partial class FakeEngineConnector : IEngineConnector
     /// <summary>Runs on every statement without parameters, before the fake's own handling; it may throw.</summary>
     public Action<string>? ExecuteHandler { get; set; }
 
+    public Action<string, CancellationToken>? BeforeExecute { get; set; }
+
     /// <summary>Answers a scalar query without parameters; null means the fake's default.</summary>
     public Func<string, object?>? ScalarHandler { get; set; }
 
@@ -277,6 +279,7 @@ internal sealed partial class FakeEngineConnector : IEngineConnector
         public Task ExecuteAsync(string sql, CancellationToken cancellationToken)
         {
             owner.Statements.Add(sql);
+            owner.BeforeExecute?.Invoke(sql, cancellationToken);
             owner.ExecuteHandler?.Invoke(sql);
             if (owner.FailAlterLogin)
             {

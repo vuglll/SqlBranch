@@ -27,7 +27,8 @@ public sealed class BranchConnector(IContainerRuntime runtime, IEngineConnector 
         // Before any SQL runs and before any file is touched.
         NameRules.ValidateBranch(name);
 
-        await using var engine = await BranchEngine.OpenAsync(runtime, connector, redactor, engineName, pool, fallbackPort, cancellationToken).ConfigureAwait(false);
+        await using var engine = await BranchEngine.OpenAsync(runtime, connector, redactor, engineName, pool, fallbackPort,
+            cancellationToken, keepSession: false).ConfigureAwait(false);
         var (exists, _) = await engine.ReadRecordAsync(name, cancellationToken).ConfigureAwait(false);
         if (!exists)
         {

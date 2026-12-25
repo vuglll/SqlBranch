@@ -101,6 +101,13 @@ public interface IEngineConnector
     Task<IEngineSession> ConnectAsync(EngineEndpoint endpoint, string password, CancellationToken cancellationToken);
 
     Task<IEngineSession> ConnectLoginAsync(EngineEndpoint endpoint, string login, string password, string database, CancellationToken cancellationToken);
+
+    /// <summary>Opens a session whose connection cannot be replaced while it owns locks or other session state.</summary>
+    internal Task<IEngineSession> ConnectKeptAsync(EngineEndpoint endpoint, string password, CancellationToken cancellationToken) =>
+        ConnectAsync(endpoint, password, cancellationToken);
+
+    internal Task<IEngineSession> ConnectKeptLoginAsync(EngineEndpoint endpoint, string login, string password, string database, CancellationToken cancellationToken) =>
+        ConnectLoginAsync(endpoint, login, password, database, cancellationToken);
 }
 
 /// <summary>The connector over Microsoft.Data.SqlClient. The password goes into the connection, never onto a command line.</summary>
@@ -111,7 +118,17 @@ public sealed class SqlClientEngineConnector : IEngineConnector
     public Task<IEngineSession> ConnectAsync(EngineEndpoint endpoint, string password, CancellationToken cancellationToken) =>
         ConnectLoginAsync(endpoint, "sa", password, "master", cancellationToken);
 
-    public async Task<IEngineSession> ConnectLoginAsync(EngineEndpoint endpoint, string login, string password, string database, CancellationToken cancellationToken)
+    public Task<IEngineSession> ConnectLoginAsync(EngineEndpoint endpoint, string login, string password, string database, CancellationToken cancellationToken) =>
+        OpenAsync(ConnectionSettings(endpoint, login, password, database, keepSession: false), cancellationToken);
+
+    Task<IEngineSession> IEngineConnector.ConnectKeptAsync(EngineEndpoint endpoint, string password, CancellationToken cancellationToken) =>
+        OpenAsync(ConnectionSettings(endpoint, "sa", password, "master", keepSession: true), cancellationToken);
+
+    Task<IEngineSession> IEngineConnector.ConnectKeptLoginAsync(
+        EngineEndpoint endpoint, string login, string password, string database, CancellationToken cancellationToken) =>
+        OpenAsync(ConnectionSettings(endpoint, login, password, database, keepSession: true), cancellationToken);
+
+    internal static SqlConnectionStringBuilder ConnectionSettings(EngineEndpoint endpoint, string login, string password, string database, bool keepSession)
     {
         ArgumentNullException.ThrowIfNull(endpoint);
         var builder = new SqlConnectionStringBuilder
@@ -122,13 +139,21 @@ public sealed class SqlClientEngineConnector : IEngineConnector
             Password = password,
             TrustServerCertificate = true,
             Pooling = false,
-            // A connection that is lost stays lost. SqlClient would otherwise reconnect an idle one without saying so, and the new
-            // session holds none of the application locks or the single-user database that the old one held.
-            ConnectRetryCount = 0,
             ConnectTimeout = ConnectTimeoutSeconds,
             ApplicationName = "sqlbranch",
         };
 
+        if (keepSession)
+        {
+            // A recovered connection would have none of the old session's locks or single-user access.
+            builder.ConnectRetryCount = 0;
+        }
+
+        return builder;
+    }
+
+    private static async Task<IEngineSession> OpenAsync(SqlConnectionStringBuilder builder, CancellationToken cancellationToken)
+    {
         var connection = new SqlConnection(builder.ConnectionString);
         try
         {

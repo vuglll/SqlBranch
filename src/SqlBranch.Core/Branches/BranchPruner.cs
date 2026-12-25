@@ -16,7 +16,8 @@ public sealed class BranchPruner(IContainerRuntime runtime, IEngineConnector con
     public async Task<PruneResult> PruneAsync(FoundPool pool, int fallbackPort, CancellationToken cancellationToken,
         string? owner = null)
     {
-        await using (var guard = await BranchEngine.OpenAsync(runtime, connector, redactor, engineName, pool, fallbackPort, cancellationToken).ConfigureAwait(false))
+        await using (var guard = await BranchEngine.OpenAsync(runtime, connector, redactor, engineName, pool, fallbackPort,
+            cancellationToken, keepSession: false).ConfigureAwait(false))
         {
             await guard.RequireWritableAsync(cancellationToken).ConfigureAwait(false);
         }

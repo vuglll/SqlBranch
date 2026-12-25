@@ -67,7 +67,7 @@ public sealed class ImageRemover
         var password = credentials.Password;
         _redactor.Register(password);
 
-        await using var session = await _connector.ConnectAsync(EngineEndpoint.Loopback(EngineStarter.PortOf(engine, fallbackPort)), password, cancellationToken).ConfigureAwait(false);
+        await using var session = await _connector.ConnectKeptAsync(EngineEndpoint.Loopback(EngineStarter.PortOf(engine, fallbackPort)), password, cancellationToken).ConfigureAwait(false);
 
         // The same lock a build of this name holds, so a removal and a build of one name cannot overlap.
         if (!await EngineLocks.TryTakeAsync(session, EngineLocks.Image(name), cancellationToken).ConfigureAwait(false))

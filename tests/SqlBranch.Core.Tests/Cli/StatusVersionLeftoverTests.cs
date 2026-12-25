@@ -53,6 +53,8 @@ public sealed class StatusVersionLeftoverTests
         var json = Status(out var exit);
 
         Assert.Equal(1, exit);
+        Assert.Equal(1, _world.Connector.SessionsOpened);
+        Assert.Equal(0, _world.Connector.KeptSessions);
         Assert.Equal([("pruned_version", "crm"), ("unpublished_version", "shop")], Mismatches(json));
         var shop = json.GetProperty("mismatches").EnumerateArray().Last().GetProperty("message").GetString();
         Assert.Contains($"/pool/images/shop/versions/{Second}", shop, StringComparison.Ordinal);

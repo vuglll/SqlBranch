@@ -39,6 +39,7 @@ public sealed class BranchConnTests
         var run = _world.Run("branch", "conn", "pr-142");
 
         Assert.Equal(0, run.Exit);
+        Assert.Equal(0, _world.Connector.KeptSessions);
         var line = run.Out.TrimEnd('\n');
         Assert.DoesNotContain("\n", line, StringComparison.Ordinal);
         var parsed = Parsed(line);

@@ -116,7 +116,7 @@ public sealed partial class ImageBuilder
 
     private async Task RunScriptsAsync(State state, CancellationToken token)
     {
-        await using var restricted = await _connector.ConnectLoginAsync(state.Endpoint, state.Database, state.LoginPassword!, state.Database, token).ConfigureAwait(false);
+        await using var restricted = await _connector.ConnectKeptLoginAsync(state.Endpoint, state.Database, state.LoginPassword!, state.Database, token).ConfigureAwait(false);
         async Task RunAsync(ImageScript script)
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);

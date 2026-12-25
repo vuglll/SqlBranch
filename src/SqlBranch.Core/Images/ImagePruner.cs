@@ -45,7 +45,7 @@ public sealed class ImagePruner(
     public async Task CheckPrerequisitesAsync(FoundPool pool, int fallbackPort, CancellationToken cancellationToken)
     {
         await using var engine = await BranchEngine.OpenAsync(runtime, connector, redactor, engineName, pool, fallbackPort,
-            requireFormat2: true, cancellationToken).ConfigureAwait(false);
+            requireFormat2: true, cancellationToken, keepSession: false).ConfigureAwait(false);
         await engine.RequireWritableAsync(cancellationToken).ConfigureAwait(false);
     }
 
