@@ -60,8 +60,12 @@ public sealed class PoolUpgradeTemporaryTests
                 if (script.StartsWith(UpgradeTemporaryFiles.CleanupPrefix, StringComparison.Ordinal))
                 {
                     Shell(Local(script));
-                    Assert.False(File.Exists(Local(temporary)));
-                    Assert.Equal(before.Keys.Order(StringComparer.Ordinal), Directory.GetFiles(root, "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal));
+                    // The cleanup runs as the engine's user and leaves root's temporary credentials file to the write that follows.
+                    var isCredentials = temporary == UpgradeTemporaryFiles.Credentials;
+                    Assert.DoesNotContain(UpgradeTemporaryFiles.Credentials, script, StringComparison.Ordinal);
+                    Assert.Equal(isCredentials, File.Exists(Local(temporary)));
+                    Assert.Equal(before.Keys.Concat(isCredentials ? [Local(temporary)] : []).Order(StringComparer.Ordinal),
+                        Directory.GetFiles(root, "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal));
                     foreach (var (path, hash) in before)
                     {
                         Assert.Equal(hash, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))));
@@ -80,7 +84,9 @@ public sealed class PoolUpgradeTemporaryTests
             pool.World.Connector.HeldLocks.Clear();
             Assert.Equal(0, pool.Run("pool", "upgrade", "--yes").Exit);
             Assert.Equal([temporary], pool.DeletedFiles);
-            Assert.False(File.Exists(Local(temporary)));
+            Assert.Empty(pool.TemporaryFiles);
+            // The fake models the write that deletes the credentials leftover; only the other three leave the local folder here.
+            Assert.Equal(temporary == UpgradeTemporaryFiles.Credentials, File.Exists(Local(temporary)));
             foreach (var (path, hash) in before)
             {
                 Assert.Equal(hash, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))));

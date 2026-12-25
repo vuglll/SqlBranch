@@ -66,7 +66,7 @@ public sealed class EngineInitIntegrationTests(EngineFixture fixture, ITestOutpu
 
         var credentials = await PoolWork.RunAsync(World.Runtime, DockerHost.Image, World.Location,
             "stat -c '%a %u' /pool/engine/credentials.json", readOnly: true, CancellationToken.None);
-        Assert.Equal("600 10001", credentials.LastLine);
+        Assert.Equal("600 0", credentials.LastLine);
     }
 
     [IntegrationThinFact]

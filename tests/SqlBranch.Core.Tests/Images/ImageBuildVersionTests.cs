@@ -122,8 +122,7 @@ public sealed partial class ImageBuildTests
             var script = command.Count >= 3 ? command[2] : "";
             if (script is ImageCatalog.ListingScript or ImageCatalog.ListingWithBranchBatchScript)
             {
-                return FakeContainerRuntime.Ok(_catalogFile == "none" ? "SQLBRANCH_POOLCRED|2"
-                    : $"SQLBRANCH_POOLCRED|2\nSQLBRANCH_CATALOG|shop|{_catalogFile}");
+                return FakeContainerRuntime.Ok(_catalogFile == "none" ? string.Empty : $"SQLBRANCH_CATALOG|shop|{_catalogFile}");
             }
             if (script.Contains("mv -T '/pool/images/shop'", StringComparison.Ordinal))
             {

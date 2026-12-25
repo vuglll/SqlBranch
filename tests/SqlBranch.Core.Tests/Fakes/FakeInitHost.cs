@@ -53,9 +53,25 @@ internal sealed class FakeInitHost
     /// <summary>What the clone probe reports inside the engine.</summary>
     public string EngineProbe { get; set; } = "thin";
 
+    /// <summary>What the check of the credentials file finds: false for storage that ignores owners.</summary>
+    public bool CredentialsProtected { get; set; } = true;
+
+    /// <summary>A path the repair script reports as a link, or null.</summary>
+    public string? LinkedPath { get; set; }
+
     private ContainerResult Exec(IReadOnlyList<string> command)
     {
         var script = command.Count >= 3 ? command[2] : string.Empty;
+        if (script.Contains("SQLBRANCH_HARDEN_LINK=", StringComparison.Ordinal))
+        {
+            return HardenReply();
+        }
+
+        if (script.Contains("SQLBRANCH_PROTECTED=", StringComparison.Ordinal))
+        {
+            return FakeContainerRuntime.Ok(CredentialsProtected ? "SQLBRANCH_PROTECTED=yes" : string.Empty);
+        }
+
         if (script == SqlBranch.Core.Engine.StatusReporter.ListingScript)
         {
             var lines = new List<string>();
@@ -201,7 +217,8 @@ internal sealed class FakeInitHost
 
             var existed = EngineDirExists;
             EngineDirExists = true;
-            return FakeContainerRuntime.Ok("SQLBRANCH_ENGINEDIR=" + (existed ? "existing" : "new"));
+            var harden = HardenReply();
+            return harden with { StdOut = "SQLBRANCH_ENGINEDIR=" + (existed ? "existing" : "new") + "\n" + harden.StdOut };
         }
 
         if (script.Contains("SQLBRANCH_CREDENTIALS=", StringComparison.Ordinal))
@@ -209,26 +226,25 @@ internal sealed class FakeInitHost
             return CredentialsReply();
         }
 
-        if (spec.Stdin is { } rewritten && script.Contains("credentials.json.new", StringComparison.Ordinal) && script.Contains("mv -f", StringComparison.Ordinal))
+        // Both formats are written by one script (a temporary file, then a rename), so the content tells them apart: init
+        // writes format 1 and the pool upgrade writes format 2.
+        if (spec.Stdin is { } json && script.Contains("credentials.json.new", StringComparison.Ordinal) && script.Contains("mv -f", StringComparison.Ordinal))
         {
-            // The format-2 write (design D2): the old file stays when a step before the rename fails.
-            CredentialsRewrites.Add(rewritten);
-            if (CredentialsRewriteFailure is { } failure)
+            var upgradeWrite = json.Contains("\"format\":2", StringComparison.Ordinal);
+            if (upgradeWrite)
             {
-                return FakeContainerRuntime.Fail(1, failure);
+                CredentialsRewrites.Add(json);
+                if (CredentialsRewriteFailure is { } failure)
+                {
+                    return FakeContainerRuntime.Fail(1, failure);
+                }
             }
-
-            CredentialsJson = rewritten;
-            return FakeContainerRuntime.Ok();
-        }
-
-        if (spec.Stdin is { } json && script.Contains("cat > /pool/engine/credentials.json", StringComparison.Ordinal))
-        {
-            if (FailStep == "credentials")
+            else if (FailStep == "credentials")
             {
                 return FakeContainerRuntime.Fail(1, "no space left on device");
             }
 
+            // The old file stays when a step before the rename fails.
             CredentialsJson = json;
             return FakeContainerRuntime.Ok();
         }
@@ -256,6 +272,13 @@ internal sealed class FakeInitHost
 
         return FakeContainerRuntime.Ok();
     }
+
+    /// <summary>The repair script says the storage refused a change.</summary>
+    public bool HardenRefused { get; set; }
+
+    private ContainerResult HardenReply() => LinkedPath is null
+        ? FakeContainerRuntime.Ok(HardenRefused ? "SQLBRANCH_HARDEN=refused\n" : string.Empty)
+        : new ContainerResult(3, "SQLBRANCH_HARDEN_LINK=" + LinkedPath + "\n", string.Empty);
 
     /// <summary>What the read script prints: the file as base64, or <c>none</c>.</summary>
     public ContainerResult CredentialsReply() =>

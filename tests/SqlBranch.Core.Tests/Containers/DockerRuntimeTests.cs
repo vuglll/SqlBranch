@@ -59,7 +59,7 @@ public sealed class DockerRuntimeTests
         Assert.Equal(["--platform", "linux/amd64"], args.Skip(args.ToList().IndexOf("--platform")).Take(2));
         Assert.Equal(["--entrypoint", string.Empty], args.Skip(args.ToList().IndexOf("--entrypoint")).Take(2));
         Assert.Contains("/var/lib/sqlbranch/mnt/engine:/var/opt/mssql", args);
-        Assert.Contains("type=volume,src=sqlbranch-pool,dst=/var/opt/mssql,volume-subpath=engine", args);
+        Assert.Contains("type=volume,src=sqlbranch-pool,dst=/var/opt/mssql,volume-subpath=engine,volume-nocopy", args);
     }
 
     [Fact]
@@ -172,8 +172,23 @@ public sealed class DockerRuntimeTests
         await Assert.ThrowsAsync<SqlBranchException>(() => runtime.StopAsync("other", CancellationToken.None));
         await Assert.ThrowsAsync<SqlBranchException>(() => runtime.RemoveAsync("other", CancellationToken.None));
         await Assert.ThrowsAsync<SqlBranchException>(() => runtime.LogsAsync("other", 20, CancellationToken.None));
+        await Assert.ThrowsAsync<SqlBranchException>(() => runtime.ExecAsRootAsync("other", ["ls", "/pool"], CancellationToken.None));
 
         Assert.All(_runner.Lines, l => Assert.StartsWith("inspect", l, StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_root_exec_checks_the_label_and_runs_as_user_0()
+    {
+        _runner.Handler = a => a[0] == "inspect"
+            ? new ProcessOutput(0, FakeProcessRunner.InspectJson("sqlbranch-engine", managed: true), string.Empty)
+            : new ProcessOutput(0, "ok", string.Empty);
+
+        var result = await Runtime().ExecAsRootAsync("sqlbranch-engine", ["ls", "/pool"], CancellationToken.None);
+
+        Assert.True(result.Succeeded);
+        Assert.Equal(["exec", "--user", "0", "sqlbranch-engine", "ls", "/pool"], _runner.Calls[^1].Args);
+        Assert.StartsWith("inspect", _runner.Lines.First(), StringComparison.Ordinal);
     }
 
     [Fact]

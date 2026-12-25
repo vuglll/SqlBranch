@@ -152,16 +152,19 @@ public sealed class EngineInitializer
             _redactor.Register(password);
             _redactor.Register(bootstrap);
 
+            // The folder is protected before the engine starts. SQL Server still creates its own files in it.
             var engineDirScript =
                 $"if [ -d {EngineCredentials.Directory} ]; then echo SQLBRANCH_ENGINEDIR=existing; " +
-                $"else mkdir -p {EngineCredentials.Directory} && chown {DirectoryPool.EngineOwner} {EngineCredentials.Directory} && echo SQLBRANCH_ENGINEDIR=new; fi";
+                $"else mkdir -p {EngineCredentials.Directory} && chown {DirectoryPool.EngineOwner} {EngineCredentials.Directory} && echo SQLBRANCH_ENGINEDIR=new; fi || exit 1; " +
+                CredentialsProtection.HardenScript();
             var dir = await PoolWork.RunAsync(_runtime, image, pool.Location, engineDirScript, readOnly: false, cancellationToken).ConfigureAwait(false);
-            if (!dir.Succeeded)
+            created.EngineDir = dir.StdOut.Contains("SQLBRANCH_ENGINEDIR=new", StringComparison.Ordinal);
+            if (!dir.StdOut.Contains("SQLBRANCH_ENGINEDIR=", StringComparison.Ordinal))
             {
                 throw new SqlBranchException(ErrorCodes.OperationFailed, $"Could not create the engine folder in {pool.Location} (exit code {dir.ExitCode}).");
             }
 
-            created.EngineDir = dir.StdOut.Contains("SQLBRANCH_ENGINEDIR=new", StringComparison.Ordinal);
+            CredentialsProtection.RequireRepaired(dir, pool.Location);
 
             // Design D14: the 8 KiB copy-on-write hint only means something where clones share blocks.
             if (pool.Mode == CloneMode.Thin)
@@ -212,8 +215,9 @@ public sealed class EngineInitializer
                 await ChangePasswordAsync(endpoint, worked, stored, cancellationToken).ConfigureAwait(false);
             }
 
+            var warning = await CredentialsProtection.CheckAsync(_runtime, _engineName, pool.Location, cancellationToken).ConfigureAwait(false);
             var (version, edition) = await EngineStarter.ReadVersionAsync(_connector, endpoint, password, settings.EngineEdition, image, cancellationToken).ConfigureAwait(false);
-            return new InitOutcome(false, version, edition, settings.Port, pool.Location, pool.Backend, pool.Mode, CreatedLines(pool, created), NotesOf(pool, hintNote), _engineName, _hostArchitecture);
+            return new InitOutcome(false, version, edition, settings.Port, pool.Location, pool.Backend, pool.Mode, CreatedLines(pool, created), NotesOf(pool, hintNote, warning), _engineName, _hostArchitecture);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -242,9 +246,13 @@ public sealed class EngineInitializer
         var starter = new EngineStarter(_runtime, _connector, _redactor, _paths, _timings, _engineName);
         var access = await starter.StartAsync(engine, found, settings.Port, givenPassword, PasswordChanged, cancellationToken).ConfigureAwait(false);
 
+        // Repairs a pool that an older release made or gave back to the engine's user.
+        await CredentialsProtection.RepairThroughEngineAsync(_runtime, _engineName, location, cancellationToken).ConfigureAwait(false);
+        var warning = await CredentialsProtection.CheckAsync(_runtime, _engineName, location, cancellationToken).ConfigureAwait(false);
+
         var (version, edition) = await EngineStarter.ReadVersionAsync(_connector, access.Endpoint, access.Password, settings.EngineEdition, engine.Image, cancellationToken).ConfigureAwait(false);
         var mode = await CloneProbe.ProbeInEngineAsync(_runtime, cancellationToken, _engineName).ConfigureAwait(false);
-        return new InitOutcome(true, version, edition, settings.Port, location, backend, mode, [], null, _engineName, _hostArchitecture);
+        return new InitOutcome(true, version, edition, settings.Port, location, backend, mode, [], warning is null ? null : [warning], _engineName, _hostArchitecture);
     }
 
     /// <summary>Exit 2 when a setting that is fixed at the first init has changed.</summary>
@@ -351,8 +359,8 @@ public sealed class EngineInitializer
 
     private static bool IsNotice(string line) => line.StartsWith("Falling back", StringComparison.Ordinal);
 
-    private static List<string> NotesOf(ProvisionedPool pool, string? hintNote) =>
-        [.. pool.Lines.Where(IsNotice), .. hintNote is null ? [] : new[] { hintNote }];
+    private static List<string> NotesOf(ProvisionedPool pool, string? hintNote, string? warning) =>
+        [.. pool.Lines.Where(IsNotice), .. new[] { hintNote, warning }.OfType<string>()];
 
     /// <summary>
     /// Removes what the run created: the engine, the credentials and engine
@@ -393,7 +401,7 @@ public sealed class EngineInitializer
                 var removals = new List<string>();
                 if (created.Credentials)
                 {
-                    removals.Add($"rm -f {EngineCredentials.Path}");
+                    removals.Add($"rm -f {EngineCredentials.Path} {EngineCredentials.TemporaryPath}");
                 }
 
                 if (created.EngineDir)

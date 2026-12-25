@@ -147,19 +147,21 @@ public sealed class EngineCredentialsTests
         Assert.Contains(Password, runner.Inputs[index]!, StringComparison.Ordinal);
         var script = call.Args[^1];
         Assert.Contains("credentials.json.new", script, StringComparison.Ordinal);
-        Assert.Contains("chown 10001:0", script, StringComparison.Ordinal);
+        Assert.Contains("chown 0:0", script, StringComparison.Ordinal);
         Assert.Contains("mv -f", script, StringComparison.Ordinal);
     }
 
     [Fact]
-    public async Task A_format_1_write_is_still_the_0_2_2_write_with_no_temporary_file()
+    public async Task A_format_1_write_goes_through_the_temporary_file_and_gives_it_to_root()
     {
         var runner = new FakeProcessRunner { Handler = args => args[0] == "run" ? new ProcessOutput(0, string.Empty, string.Empty) : NoSuchContainer };
 
         await EngineCredentials.WriteAsync(new DockerRuntime(runner, new SecretRedactor()), "img", Pool, Password, CancellationToken.None);
 
         var call = runner.Calls.First(c => c.Args[0] == "run");
-        Assert.DoesNotContain("credentials.json.new", call.Args[^1], StringComparison.Ordinal);
+        Assert.Equal(EngineCredentials.RewriteScript(), call.Args[^1]);
+        Assert.Contains("chown 0:0 '/pool/engine/credentials.json.new'", call.Args[^1], StringComparison.Ordinal);
+        Assert.Equal("0", call.Args[call.Args.ToList().IndexOf("--user") + 1]);
         Assert.Contains("\"user\":\"sa\"", runner.Inputs[runner.Calls.IndexOf(call)]!, StringComparison.Ordinal);
     }
 
@@ -182,7 +184,7 @@ public sealed class EngineCredentialsTests
 
     /// <summary>Runs the real rewrite script in a temporary folder, with one command replaced by a shim that fails.</summary>
     [System.Runtime.Versioning.UnsupportedOSPlatform("windows")]
-    private static (int Exit, string Directory, string[] Files) RunRewrite(string? failing)
+    private static (int Exit, string Directory, string[] Files) RunRewrite(string? failing, Action<string>? arrange = null, string? input = null)
     {
         var root = Directory.CreateTempSubdirectory("sqlbranch-creds-").FullName;
         var engine = Path.Combine(root, "engine");
@@ -190,9 +192,10 @@ public sealed class EngineCredentialsTests
         Directory.CreateDirectory(engine);
         Directory.CreateDirectory(shims);
         File.WriteAllText(Path.Combine(engine, "credentials.json"), OldContent);
+        arrange?.Invoke(engine);
 
         // chown to 10001 needs root; sync of a path is not needed for the test. Every shim succeeds unless it is the failing one.
-        foreach (var command in new[] { "chown", "sync", "chmod", "mv", "cat" })
+        foreach (var command in new[] { "chown", "sync", "chmod", "mv", "cat", "rm" })
         {
             var real = command is "chown" or "sync" ? string.Empty : $"exec /bin/{command} \"$@\"";
             var body = command == failing ? "exit 1" : command is "chown" or "sync" ? "exit 0" : real;
@@ -207,7 +210,7 @@ public sealed class EngineCredentialsTests
         start.ArgumentList.Add(script);
         start.Environment["PATH"] = shims + ":/bin:/usr/bin";
         using var process = Process.Start(start)!;
-        process.StandardInput.Write(CredentialsFile.Format2("New#Secret2", new UpgradeRecord(DateTimeOffset.UnixEpoch, UpgradeRecord.Running)).ToJson());
+        process.StandardInput.Write(input ?? CredentialsFile.Format2("New#Secret2", new UpgradeRecord(DateTimeOffset.UnixEpoch, UpgradeRecord.Running)).ToJson());
         process.StandardInput.Close();
         process.StandardOutput.ReadToEnd();
         process.StandardError.ReadToEnd();
@@ -229,6 +232,68 @@ public sealed class EngineCredentialsTests
         {
             Assert.Equal(1, exit);
             Assert.Equal(["credentials.json"], files);
+            Assert.Equal(OldContent, File.ReadAllText(Path.Combine(directory, "credentials.json")));
+        }
+        finally
+        {
+            Directory.Delete(Path.GetDirectoryName(directory)!, recursive: true);
+        }
+    }
+
+    [UnixFact]
+    [System.Runtime.Versioning.UnsupportedOSPlatform("windows")]
+    public void An_empty_input_leaves_the_old_file_and_no_temporary_file()
+    {
+        var (exit, directory, files) = RunRewrite(null, input: string.Empty);
+        try
+        {
+            Assert.Equal(1, exit);
+            Assert.Equal(["credentials.json"], files);
+            Assert.Equal(OldContent, File.ReadAllText(Path.Combine(directory, "credentials.json")));
+        }
+        finally
+        {
+            Directory.Delete(Path.GetDirectoryName(directory)!, recursive: true);
+        }
+    }
+
+    [UnixFact]
+    [System.Runtime.Versioning.UnsupportedOSPlatform("windows")]
+    public void An_existing_temporary_file_is_deleted_and_never_written_into()
+    {
+        // SQL Server's user can make a file of this name; a hard link shows whether root wrote into it.
+        var (exit, directory, files) = RunRewrite(null, engine =>
+        {
+            var planted = Path.Combine(engine, "credentials.json.new");
+            File.WriteAllText(planted, "planted");
+            File.SetUnixFileMode(planted, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.OtherRead | UnixFileMode.OtherWrite);
+            using var link = Process.Start("/bin/ln", [planted, Path.Combine(engine, "planted-link")]);
+            link.WaitForExit();
+        });
+        try
+        {
+            Assert.Equal(0, exit);
+            Assert.Equal(["credentials.json", "planted-link"], files);
+            Assert.Equal("planted", File.ReadAllText(Path.Combine(directory, "planted-link")));
+            Assert.Contains("New#Secret2", File.ReadAllText(Path.Combine(directory, "credentials.json")), StringComparison.Ordinal);
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(Path.Combine(directory, "credentials.json")));
+        }
+        finally
+        {
+            Directory.Delete(Path.GetDirectoryName(directory)!, recursive: true);
+        }
+    }
+
+    [UnixFact]
+    [System.Runtime.Versioning.UnsupportedOSPlatform("windows")]
+    public void A_temporary_file_that_cannot_be_deleted_is_not_overwritten_and_the_write_fails()
+    {
+        // As if someone made the file again right after the delete: set -C must refuse to write into it.
+        var (exit, directory, _) = RunRewrite("rm", engine => File.WriteAllText(Path.Combine(engine, "credentials.json.new"), "planted"));
+        try
+        {
+            Assert.Equal(1, exit);
+            Assert.Equal("planted", File.ReadAllText(Path.Combine(directory, "credentials.json.new")));
             Assert.Equal(OldContent, File.ReadAllText(Path.Combine(directory, "credentials.json")));
         }
         finally
