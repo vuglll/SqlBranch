@@ -201,12 +201,37 @@ the branch would be closed for the same time.
 - `ImageImporter` stops a worker in the container by its process id, and waits for it.
 - `ImageCommands.Describe` has no text for a source type other than scripts, BACPAC or backup.
 
+## The pause as built
+
+Tasks 1.5 to 1.7: `BranchPause` against real engines, 2022 (16.0.4325.4) and
+2025, on the same Mac, on a `loop-xfs` pool, 2026-12-25. The databases are
+small ones made by the tests. A time "after the pause was seen" starts when the
+test first saw the row in `sys.dm_server_suspend_status`.
+
+| Case | 2022 | 2025 |
+|---|---|---|
+| A pause with a plain `cp`, whole call | 0.09 s | 0.63 s |
+| SIGSTOP of the client, limit 20 s, a waiting write finished | 19.97 s after the pause was seen | 19.86 s |
+| `kill -9` of the client, a waiting write finished | 0.02 s after the kill | 0.03 s |
+| Blocking trigger, client runs, limit 10 s, a waiting write finished | 9.97 s after the pause was seen | 10.00 s |
+| Blocking trigger, client stopped for 30 s and continued, a waiting write finished | 30.22 s after the pause was seen | 30.35 s |
+| Blocking trigger, client stays stopped: `engine stop` and `engine start` | Took 11.4 s; the database is online, not paused and writable | 11.8 s, same |
+| Event notification for `ALTER_DATABASE`, queue in another database | The pause works and the message arrives | Same |
+| Event notification for `ALTER_DATABASE`, queue in the paused database | **`ALTER DATABASE` waits on `WRITELOG` and does not return**; the client's `KILL` ends it | Same |
+
+The last row differs from the earlier rounds and from design D2, which say
+that event notifications run outside the statement: that holds only when
+delivery does not have to write to the paused database.
+
+A test process that stops one of its own child processes with SIGSTOP spins on
+macOS in .NET's child reaping, so the tests start such a client through a shell.
+
 ## Not verified
 
 | Fact | Settled by |
 |---|---|
 | Times and behavior on native x86-64 Linux, and with a 50 GB branch | Tasks 4.1, 4.2 |
-| SIGSTOP during a real copy; `plain` pool | Tasks 1.7, 2.6 |
+| SIGSTOP during a real copy of a large branch; `plain` pool | Tasks 2.6, 4.1 |
 | Full disk during the attach of a clone | Task 2.7 |
 | Change data capture, full-text indexes | Not tested, not claimed |
 | Loss of commits with delayed durability in a copy | Not tested; the change does not promise them |

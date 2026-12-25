@@ -336,6 +336,13 @@ enough, and
   A SqlBranch session has `program_name` `sqlbranch`. A backup tool can hold a
   pause too.
 
+The same happens with a server event notification for `ALTER_DATABASE` whose
+queue is in the database that is being paused: delivering the message has to
+write there. SqlBranch does not refuse event notifications, so here the client
+ends its pausing session after the times above, the snapshot fails, and a
+stopped or killed client leaves the two ways out. Keep such a queue outside the
+branches.
+
 ## How later commands find the pool
 
 In order: the engine container's labels, `/var/lib/sqlbranch/pool.xfs`, the
