@@ -131,7 +131,7 @@ public sealed class ImageRefreshExhaust11IntegrationTests(ITestOutputHelper outp
         SkipTestException.UnlessManagedRequested();
         // The pool file lives on a small ext4 file mounted at the world's managed folder, so "the disk under the pool file" is small and
         // can be filled without touching the host disk.
-        await using var world = new EngineWorld("800MB", plain: false);
+        await using var world = new EngineWorld("1600MB", plain: false);
         var k = new SpikeKit(world, output);
         var paths = world.Paths;
         var image = $"{ManagedPaths.DefaultRoot}/outer-{world.Id}.img";
@@ -141,12 +141,12 @@ public sealed class ImageRefreshExhaust11IntegrationTests(ITestOutputHelper outp
             "-v", $"{ManagedPaths.DefaultRoot}:{ManagedPaths.DefaultRoot}", ManagedPool.HelperImage, "sh", "-ec", script)).ExitCode);
         try
         {
-            await HelperAsync($"truncate -s 1200M '{image}' && mkfs.ext4 -q -m 0 '{image}' && mkdir -p '{paths.Root}' && nsenter -t 1 -m -- mount -o loop '{image}' '{paths.Root}'");
+            await HelperAsync($"truncate -s 2000M '{image}' && mkfs.ext4 -q -m 0 '{image}' && mkdir -p '{paths.Root}' && nsenter -t 1 -m -- mount -o loop '{image}' '{paths.Root}'");
             mounted = true;
             var init = world.RunCli("init");
             Assert.True(init.Exit == 0, init.Out + init.Err);
             var mode = BranchKit.Parse(world.RunCli("status", "--format", "json").Out).GetProperty("pool").GetProperty("cloneMode").GetString();
-            k.Log($"=== spike 1.1 outer disk: loop-xfs pool file 800 MiB (sparse) on a 1200 MiB ext4 file, clone mode {mode}");
+            k.Log($"=== spike 1.1 outer disk: loop-xfs pool file 1600 MiB (sparse) on a 2000 MiB ext4 file, clone mode {mode}");
             SkipTestException.ThinRequired(mode!);
             var shop = await MakeShopBackupAsync(k, folder.FullName);
             var med = await MakeMedBackupAsync(k, folder.FullName);
@@ -154,6 +154,8 @@ public sealed class ImageRefreshExhaust11IntegrationTests(ITestOutputHelper outp
             Assert.Equal(0, world.RunCli("branch", "create", "b2", "--from", "shop").Exit);
             var rows = await k.CountAsync("b2", "SELECT COUNT(*) FROM dbo.Item");
             var hashes = await k.HashesAsync("/pool/images/shop");
+            // Give the space of the dropped setup databases back to the outer disk, so that the build below cannot reuse it.
+            await HelperAsync($"nsenter -t 1 -m -- fstrim '{paths.MountPoint}'");
             var outerFree = long.Parse((await EngineWorld.DockerAsync("run", "--rm", "-v", $"{paths.Root}:{paths.Root}", ManagedPool.HelperImage, "sh", "-c",
                 $"df -B1 --output=avail '{paths.Root}' | tail -n 1")).StdOut.Trim(), CultureInfo.InvariantCulture);
             var poolFree = await k.FreeAsync();

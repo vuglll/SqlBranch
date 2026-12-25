@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using SqlBranch.Core.Configuration;
 using SqlBranch.Core.Containers;
 using SqlBranch.Core.Output;
@@ -43,6 +44,14 @@ public sealed class TeardownRunner
 
     /// <summary>Databases that belong to SQL Server itself.</summary>
     public const string UserDatabasesSql = "SELECT name FROM sys.databases WHERE database_id > 4 ORDER BY name";
+
+    /// <summary>
+    /// User databases that are still starting. The engine accepts logins before they finish recovery, and a drop fails
+    /// until then. An online database without a collation is not ready yet either, unless AUTO_CLOSE has closed it.
+    /// </summary>
+    public const string StartingDatabasesSql =
+        "SELECT name FROM sys.databases WHERE database_id > 4 AND " +
+        "(state IN (2, 3) OR (state = 0 AND collation_name IS NULL AND is_auto_close_on = 0))";
 
     /// <summary>The engine's database files that are not user databases.</summary>
     private static readonly HashSet<string> SystemFiles = new(StringComparer.OrdinalIgnoreCase)
@@ -257,6 +266,7 @@ public sealed class TeardownRunner
         {
             var access = await starter.StartAsync(pool.Engine!, pool, settings.Port, null, null, cancellationToken).ConfigureAwait(false);
             await using var session = await _connector.ConnectAsync(access.Endpoint, access.Password, cancellationToken).ConfigureAwait(false);
+            await WaitForRecoveryAsync(session, cancellationToken).ConfigureAwait(false);
             var rows = await session.QueryAsync(UserDatabasesSql, cancellationToken).ConfigureAwait(false);
             foreach (var name in rows.Select(r => Convert.ToString(r[0], System.Globalization.CultureInfo.InvariantCulture)).OfType<string>())
             {
@@ -281,6 +291,17 @@ public sealed class TeardownRunner
         {
             notes.Add($"The engine could not be used to list the databases ({_redactor.Redact(ex.Message)}). The database files in the pool are listed instead.");
             return false;
+        }
+    }
+
+    /// <summary>Waits a limited time for recovery. A database that is not ready by then is still tried, and a failure is reported.</summary>
+    private async Task WaitForRecoveryAsync(IEngineSession session, CancellationToken cancellationToken)
+    {
+        var clock = Stopwatch.StartNew();
+        while ((await session.QueryAsync(StartingDatabasesSql, cancellationToken).ConfigureAwait(false)).Count > 0 &&
+            clock.Elapsed < _timings.RecoveryTimeout)
+        {
+            await Task.Delay(_timings.PollInterval, cancellationToken).ConfigureAwait(false);
         }
     }
 
