@@ -72,6 +72,12 @@ public abstract class BranchPauseIntegrationTests(PauseFixture fixture, ITestOut
         output.WriteLine($"held after {clock.Elapsed.TotalSeconds:0.00} s");
         Assert.Equal(0, await PausedAsync(database));
         await database.WriteAsync();
+
+        // The lines each snapshot leaves in the engine's error log, as docs/engine.md shows them.
+        var lines = (await World.Runtime.ExecAsync(World.EngineName,
+            ["sh", "-c", "grep -B1 'sqlbranch pause held' /var/opt/mssql/log/errorlog | tail -2"], CancellationToken.None)).StdOut;
+        output.WriteLine(lines);
+        Assert.Contains("Error: 50000, Severity: 20, State: 1.", lines, StringComparison.Ordinal);
     }
 
     [IntegrationFact]
@@ -169,7 +175,7 @@ public abstract class BranchPauseIntegrationTests(PauseFixture fixture, ITestOut
     {
         const int limit = 20;
         await using var database = await Database.CreateAsync(this);
-        using var client = World.StartCli("pause-probe", database.Name, limit.ToString(CultureInfo.InvariantCulture), "600");
+        using var client = World.StartCliStoppable("pause-probe", database.Name, limit.ToString(CultureInfo.InvariantCulture), "600");
         await UntilPausedAsync(database, client);
         var clock = Stopwatch.StartNew();
         client.Signal("STOP");
@@ -235,7 +241,7 @@ public abstract class BranchPauseIntegrationTests(PauseFixture fixture, ITestOut
         const int limit = 10;
         await using var database = await Database.CreateAsync(this);
         await using var trigger = await ServerTrigger.CreateBlockingAsync(this, database);
-        using var client = World.StartCli("pause-probe", database.Name, limit.ToString(CultureInfo.InvariantCulture), "600");
+        using var client = World.StartCliStoppable("pause-probe", database.Name, limit.ToString(CultureInfo.InvariantCulture), "600");
         await UntilPausedAsync(database, client);
         var clock = Stopwatch.StartNew();
         client.Signal("STOP");
@@ -267,7 +273,7 @@ public abstract class BranchPauseIntegrationTests(PauseFixture fixture, ITestOut
     {
         await using var database = await Database.CreateAsync(this);
         await using var trigger = await ServerTrigger.CreateBlockingAsync(this, database);
-        using var client = World.StartCli("pause-probe", database.Name, "10", "600");
+        using var client = World.StartCliStoppable("pause-probe", database.Name, "10", "600");
         await UntilPausedAsync(database, client);
         client.Signal("STOP");
         try
