@@ -110,7 +110,7 @@ public abstract partial class AgentPermissionScenarios
         public LockedSetup Locked { get; } = new(sa, agent);
 
         /// <summary>The image's options, read before any <c>ALTER DATABASE</c>: the first one on a read-only database loses them.</summary>
-        private IReadOnlyList<object?> _options = [];
+        private object?[] _options = [];
 
         public async Task AttachAsync()
         {
