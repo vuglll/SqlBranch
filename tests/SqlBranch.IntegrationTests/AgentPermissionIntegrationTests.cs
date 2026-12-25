@@ -111,10 +111,7 @@ public abstract partial class AgentPermissionScenarios(ImageEngineFixture fixtur
     {
         var (agent, files) = await DetachedBranchAsync(name, image);
         await using var sa = await SaAsync();
-        var setup = await LockedSetup.AttachAsync(sa, agent, files);
-        Assert.Empty(await setup.UnexpectedOwnersAsync());
-        await setup.GrantAsync();
-        await setup.OpenAsync();
+        await new ReadOnlySetup(this, sa, agent, files).RunAsync();
         Assert.True(await AgentAccess.HasAccessAsync(sa, name, agent.Login, CancellationToken.None));
         return agent;
     }

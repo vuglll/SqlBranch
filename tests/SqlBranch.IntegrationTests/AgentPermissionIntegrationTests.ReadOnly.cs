@@ -999,6 +999,32 @@ public abstract partial class AgentPermissionScenarios
         }
     }
 
+    /// <summary>
+    /// Question a: a pool where the mode bits do not stop the engine is found with a file of its own, before any database is attached.
+    /// </summary>
+    [IntegrationFact]
+    public async Task ReadOnly_a_pool_that_ignores_mode_bits_is_seen_before_any_attach()
+    {
+        await EnsureImageAsync("plain", "CREATE TABLE dbo.Item (Id int NOT NULL)");
+        var probe = await Kit.InPoolAsync(
+            "mkdir -p /pool/branches; f=/pool/branches/.modeprobe; : > $f && chmod 440 $f && if (echo x >> $f) 2>/dev/null; then echo ignored; else echo honoured; fi; rm -f $f");
+        output.WriteLine("probe: " + probe);
+        try
+        {
+            var (agent, files) = await DetachedBranchAsync("agent-target", "plain");
+            await using var sa = await SaAsync();
+            await ModeAsync("440", PathsOf(files));
+            await sa.ExecuteAsync(AgentAccess.AttachStatement(agent.Name, files), CancellationToken.None);
+            var readOnly = Convert.ToBoolean(await sa.ScalarAsync($"SELECT is_read_only FROM sys.databases WHERE name = N'{agent.Name}'", CancellationToken.None), CultureInfo.InvariantCulture);
+            output.WriteLine("attached read only: " + readOnly);
+            Assert.Equal(probe == "honoured", readOnly);
+        }
+        finally
+        {
+            await RemoveAsync("agent-target");
+        }
+    }
+
     /// <summary>Question e: the time the read-only steps add, and how the branch compares with today's.</summary>
     [IntegrationFact]
     public async Task ReadOnly_setup_cost_and_end_state()
