@@ -146,3 +146,10 @@ volume pool, the layout set by `init` itself with the `volume-nocopy` mount.
 As SQL Server's user (`uid=10001 gid=10001`), `rm` of the file through both mounts,
 an append to it and `mv` of `/pool/engine` were all refused.
 
+
+## Docker Desktop for macOS shows the warning (local part of task 5.2, 2026-12-25)
+
+`init` with a `plain` pool in a folder shared from macOS exits 0 and prints the
+warning of design D4, on the first and on a repeated `init`
+(`Init_on_a_folder_shared_into_Docker_Desktop_warns_and_succeeds`). The hosted
+Linux run of 5.2 is still to come.
