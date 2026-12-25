@@ -219,9 +219,10 @@ test first saw the row in `sys.dm_server_suspend_status`.
 | Event notification for `ALTER_DATABASE`, queue in another database | The pause works and the message arrives | Same |
 | Event notification for `ALTER_DATABASE`, queue in the paused database | **`ALTER DATABASE` waits on `WRITELOG` and does not return**; the client's `KILL` ends it | Same |
 
-The last row differs from the earlier rounds and from design D2, which say
-that event notifications run outside the statement: that holds only when
-delivery does not have to write to the paused database.
+The last row differs from the earlier rounds, which found that event
+notifications run outside the statement: that holds only when delivery does not
+have to write to the paused database. Design D2 therefore refuses a
+notification whose queue is in the branch.
 
 A test process that stops one of its own child processes with SIGSTOP spins on
 macOS in .NET's child reaping, so the tests start such a client through a shell.

@@ -44,7 +44,7 @@ A snapshot SHALL hold every transaction of the branch whose commit was durable b
 - **THEN** `msdb.dbo.backupset` has no new row for `dev1`, `dev1` is still in FULL recovery, and a differential backup made afterwards restores on top of the full backup
 
 ### Requirement: The pause has a limit
-Without help from the client, the engine SHALL end the pause when it has lasted the limit after `ALTER DATABASE` returned: 30 s for a `thin` clone; in `copy` mode the file size at 10 MiB/s, at least 60 s. A trigger enabled after the check can delay that statement, so this is no absolute maximum. At the limit the command MUST discard the copy and exit 1 with "operation_failed". The message SHALL name size and limit, and in `copy` mode the thin pool as a way out.
+Without help from the client, the engine SHALL end the pause when it has lasted the limit after `ALTER DATABASE` returned: 30 s for a `thin` clone; in `copy` mode the file size at 10 MiB/s, at least 60 s. A trigger enabled, or a notification created, after the check can delay that statement, so this is no absolute maximum. At the limit the command MUST discard the copy and exit 1 with "operation_failed". The message SHALL name size and limit, and in `copy` mode the thin pool as a way out.
 
 #### Scenario: Client stopped
 - **WHEN** the clone mode is `copy`, the files of `dev1` are 100 MiB, and the client of `sqlbranch branch snapshot dev1 --as base1` is stopped with SIGSTOP during the pause while a write waits
@@ -136,7 +136,7 @@ When `branch snapshot` fails or is cancelled after it began to create the image,
 - **THEN** the command exits with code 1, the message names the first failure and `/pool/build/7f3a`, and `sqlbranch status` exits with code 1 and lists it as `build_folder`
 
 ### Requirement: A killed client or engine needs no repair of the branch
-When the client of `branch snapshot` is killed, or the engine is stopped or killed, the branch SHALL be online and writable without a repair command, in the second case after `engine start`, and SHALL keep its durable commits. The one exception is a server trigger enabled after the check that blocks the pause: then the engine has to be stopped and started, or the pausing session ended with `KILL`. `status` SHALL list what the command left, as for a killed build.
+When the client of `branch snapshot` is killed, or the engine is stopped or killed, the branch SHALL be online and writable with no repair command (after `engine start` in the second case) and SHALL keep its durable commits. The one exception is a pause blocked by a server trigger or event notification that appeared after the check: then the engine has to be stopped and started, or the pausing session ended with `KILL`. `status` SHALL list what the command left, as for a killed build.
 
 #### Scenario: Client killed during the copy
 - **WHEN** the clone mode is `copy` and the client is killed while the files of `dev1` are copied
@@ -174,15 +174,19 @@ Before pausing any writes, `branch snapshot` MUST exit 1 with `error.code` "unsu
 - **THEN** the command exits with code 1, `error.code` is "unsupported_feature", the message names `/var/opt/mssql/data/more.ndf`, and `/pool/build` has no new folder
 
 ### Requirement: Server triggers on ALTER DATABASE are refused
-Before pausing any writes, `branch snapshot` MUST exit 1 with `error.code` "unsupported_feature" and name the trigger when the engine has an enabled server-level DDL trigger for `ALTER_DATABASE`, also through an event group. Such a trigger runs during the pause and can block it. Event notifications for `ALTER_DATABASE` MUST NOT be refused.
+Before pausing any writes, `branch snapshot` MUST exit 1 with `error.code` "unsupported_feature" and name it when the engine has an enabled server-level DDL trigger for `ALTER_DATABASE`, or a server event notification for it whose queue is in the branch, each also through an event group. Both can block the pause. Notifications with their queue elsewhere, or for other events, MUST NOT be refused.
 
 #### Scenario: Audit trigger on the server
 - **WHEN** a user created server trigger `audit_ddl` for `DDL_SERVER_LEVEL_EVENTS` and runs `sqlbranch branch snapshot dev1 --as base1`
 - **THEN** the command exits with code 1, `error.code` is "unsupported_feature", the message names `audit_ddl`, and `dev1` was not paused
 - **AND** after `DISABLE TRIGGER audit_ddl ON ALL SERVER` the same command exits with code 0
 
-#### Scenario: Event notification on the server
-- **WHEN** the server has an event notification for `ALTER_DATABASE` and no such trigger, and the user runs `sqlbranch branch snapshot dev1 --as base1`
+#### Scenario: Event notification with its queue in the branch
+- **WHEN** server event notification `audit_events` for `DDL_SERVER_LEVEL_EVENTS` sends to a queue in `dev1`, named by the broker GUID of `dev1` or as `current database`, and the user runs `sqlbranch branch snapshot dev1 --as base1`
+- **THEN** the command exits with code 1, `error.code` is "unsupported_feature", the message names `audit_events`, and `dev1` was not paused
+
+#### Scenario: Event notification elsewhere
+- **WHEN** the server has an event notification for `ALTER_DATABASE` with its queue in another database, or one for another event with its queue in `dev1`, and no trigger as above, and the user runs `sqlbranch branch snapshot dev1 --as base1`
 - **THEN** the command exits with code 0
 
 ### Requirement: Snapshot input is checked first

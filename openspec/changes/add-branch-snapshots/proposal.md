@@ -8,7 +8,7 @@ A branch can only start from an image today. A developer who has prepared data i
 
 - `sqlbranch branch snapshot <branch> --as <image>` seals the current state of a branch as a new image.
 - The source branch stays online. Its connections and open transactions survive the command itself. Its writes pause while the files are cloned: under a second in our runs on a thin pool, and for the whole copy in copy mode.
-- The engine ends the pause itself after a limit, also when the client hangs or loses its network. One rare case remains, with a DDL trigger that someone enables at that very moment while the client hangs or dies: then someone has to stop and start the engine or end the pause with `KILL`. See design D2.
+- The engine ends the pause itself after a limit, also when the client hangs or loses its network. One rare case remains, with a DDL trigger or event notification that someone adds at that very moment while the client hangs or dies: then someone has to stop and start the engine or end the pause with `KILL`. See design D2.
 - The manifest of a snapshot records its parent: the branch, and the image and version that branch came from. `image list`, `image export` and `image import` carry it.
 
 What a pause can still do to a client of the branch:

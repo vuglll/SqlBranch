@@ -313,13 +313,19 @@ own.
 They are expected. The second line says `limit`, `lost` or `failed ...` when
 the copy was discarded.
 
-**The one case no limit covers.** A server trigger on `ALTER DATABASE` runs
-inside the statement that pauses the database. SqlBranch refuses a snapshot
-while such a trigger is enabled. If a trigger that writes to the paused
-database is enabled between that check and the pause, **and** the client is
-stopped, killed or cut off at the same time, then writes to the branch stay
-blocked until the client goes on, or until you act. Ending the client is not
-enough, and
+**What a snapshot is refused for.** A server trigger on `ALTER DATABASE` runs
+inside the statement that pauses the database. A server event notification for
+`ALTER_DATABASE` whose queue is in the branch holds that statement back too,
+because delivering the message has to write there. SqlBranch refuses a snapshot
+while either exists, also through an event group such as
+`DDL_SERVER_LEVEL_EVENTS`. A notification with its queue in another database,
+or for another event, is allowed.
+
+**The one case no limit covers.** If such a trigger that writes to the paused
+database is enabled, or such a notification is created, between that check and
+the pause, **and** the client is stopped, killed or cut off at the same time,
+then writes to the branch stay blocked until the client goes on, or until you
+act. Ending the client is not enough, and
 **disabling the trigger does not free the branch**. There are two ways out:
 
 - `sqlbranch engine stop`, then `sqlbranch engine start`. All branches are
@@ -335,13 +341,6 @@ enough, and
 
   A SqlBranch session has `program_name` `sqlbranch`. A backup tool can hold a
   pause too.
-
-The same happens with a server event notification for `ALTER_DATABASE` whose
-queue is in the database that is being paused: delivering the message has to
-write there. SqlBranch does not refuse event notifications, so here the client
-ends its pausing session after the times above, the snapshot fails, and a
-stopped or killed client leaves the two ways out. Keep such a queue outside the
-branches.
 
 ## How later commands find the pool
 
