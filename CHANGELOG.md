@@ -116,6 +116,10 @@ See [docs/engine.md](docs/engine.md#sqlbranch-pool-upgrade---yes) and
 - A BACPAC build that fails before reading the package, for example because
   the image name already exists, no longer reports "Detached database users:
   none" and zero counts. The detach results appear only once they are known.
+- `teardown` waits up to 30 seconds for user databases to finish recovery before
+  it drops them. Before, a teardown that had to start the engine could warn
+  "Could not drop the database" and leave the database out of its list. The
+  files were deleted either way.
 
 ## 0.2.3 (2026-12-24)
 
