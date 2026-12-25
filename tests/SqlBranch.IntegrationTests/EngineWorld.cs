@@ -344,6 +344,13 @@ public sealed class CliProcess : IDisposable
         kill!.WaitForExit();
     }
 
+    /// <summary>Sends a signal by name, such as <c>STOP</c> or <c>CONT</c> (Linux and macOS).</summary>
+    public void Signal(string name)
+    {
+        using var kill = Process.Start(new ProcessStartInfo("kill") { ArgumentList = { "-" + name, _process.Id.ToString(System.Globalization.CultureInfo.InvariantCulture) }, UseShellExecute = false });
+        kill!.WaitForExit();
+    }
+
     /// <summary>Ends the process at once, as a crash or a closed terminal would.</summary>
     public void Kill() => _process.Kill(entireProcessTree: true);
 

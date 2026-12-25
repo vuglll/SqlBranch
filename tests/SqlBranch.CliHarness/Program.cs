@@ -1,5 +1,8 @@
 using System.Globalization;
 using SqlBranch.Cli;
+using SqlBranch.Core;
+using SqlBranch.Core.Branches;
+using SqlBranch.Core.Engine;
 using SqlBranch.Core.Configuration;
 using SqlBranch.Testing;
 using SqlBranch.Core.Pools;
@@ -38,6 +41,29 @@ if (Environment.GetEnvironmentVariable("SQLBRANCH_HARNESS_PUBLISH_READY") is { L
     services = services with { Runtime = new DockerRuntime(new PausedPublicationRunner(publishReady), redactor) };
 }
 
+// The pause of a snapshot (design D2) with a plain cp, for a client that a test stops or kills: no command takes a
+// snapshot yet. After the copy the program keeps the pause for the given seconds, so the test can act during it.
+if (args is ["pause-probe", var database, var limitSeconds, var holdSeconds])
+{
+    var endpoint = EngineEndpoint.Loopback(int.Parse(Required("SQLBRANCH_PORT"), CultureInfo.InvariantCulture));
+    var password = Required("SQLBRANCH_SA_PASSWORD");
+    await using var main = await services.Connector.ConnectAsync(endpoint, password, CancellationToken.None);
+    var request = new PauseRequest(database, Guid.NewGuid().ToString("N")[..8], 0, CloneMode.Thin,
+        TimeSpan.FromSeconds(int.Parse(limitSeconds, CultureInfo.InvariantCulture)));
+    var copy = new ProbeCopy(services.Runtime, engine, database, TimeSpan.FromSeconds(int.Parse(holdSeconds, CultureInfo.InvariantCulture)));
+    try
+    {
+        await new BranchPause(services.Connector, TimeProvider.System)
+            .RunAsync(main, endpoint, password, request, copy, _ => Task.FromResult(false), CancellationToken.None);
+        Console.WriteLine("held");
+        return 0;
+    }
+    catch (SqlBranchException ex)
+    {
+        Console.WriteLine(ex.Message);
+        return 1;
+    }
+}
 if (args is ["fixture-create", var image])
 {
     var sources = new SettingsSources { WorkingDirectory = services.WorkingDirectory, HomeDirectory = home, Environment = services.Environment };
@@ -113,6 +139,19 @@ sealed class PausedDownloadSource(IBacpacReadSource inner, string ready) : IBacp
         public override void SetLength(long value) => throw new NotSupportedException();
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
+}
+
+sealed class ProbeCopy(IContainerRuntime runtime, string engine, string database, TimeSpan hold) : IPauseCopy
+{
+    public async Task<int> RunAsync(CancellationToken cancellationToken)
+    {
+        var result = await runtime.ExecAsync(engine,
+            ["sh", "-c", "mkdir -p \"/tmp/probe-$1\" && cp /var/opt/mssql/data/\"$1\"* \"/tmp/probe-$1/\"", "sh", database], cancellationToken);
+        await Task.Delay(hold, cancellationToken);
+        return result.ExitCode;
+    }
+
+    public Task StopAsync() => Task.CompletedTask;
 }
 
 sealed class PausedPublicationRunner(string ready) : IProcessRunner
