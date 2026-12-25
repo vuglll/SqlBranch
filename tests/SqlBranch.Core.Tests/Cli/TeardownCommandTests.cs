@@ -276,6 +276,35 @@ public sealed class TeardownCommandTests
     }
 
     [Fact]
+    public void Databases_are_dropped_only_after_their_recovery_has_finished()
+    {
+        PlainPool();
+        _world.Connector.RecoveryPolls = 2;
+
+        var run = Teardown();
+
+        Assert.Equal(0, run.Exit);
+        var statements = _world.Connector.Statements;
+        Assert.Equal(3, statements.Count(s => s == TeardownRunner.StartingDatabasesSql));
+        Assert.True(statements.FindIndex(s => s.Contains("DROP DATABASE", StringComparison.Ordinal)) >
+            statements.FindLastIndex(s => s == TeardownRunner.StartingDatabasesSql));
+    }
+
+    [Fact]
+    public void A_database_that_never_finishes_recovery_does_not_block_the_teardown()
+    {
+        PlainPool();
+        _world.Connector.RecoveryPolls = int.MaxValue;
+        _world.Connector.FailDrop.Add("scratch");
+
+        var run = Teardown();
+
+        Assert.Equal(0, run.Exit);
+        Assert.Contains("Could not drop the database scratch", run.Err, StringComparison.Ordinal);
+        Assert.Empty(_world.Runtime.Containers);
+    }
+
+    [Fact]
     public void A_database_name_with_a_bracket_is_quoted()
     {
         Assert.Equal("ALTER DATABASE [a]]b] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [a]]b];", TeardownRunner.DropSql("a]b"));
