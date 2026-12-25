@@ -30,20 +30,32 @@ internal sealed class RemovalDeadline(TimeProvider time, TimeSpan limit)
     public bool Expired => Remaining == TimeSpan.Zero;
 
     /// <summary>A token for one statement, so that none runs past the limit.</summary>
-    public CancellationTokenSource Token(CancellationToken cancellationToken)
+    public StatementLimit Token(CancellationToken cancellationToken) => new(time, Remaining, cancellationToken);
+
+    /// <summary>Cancels with its caller's token or when the time is up. Disposing it also stops the timer.</summary>
+    internal sealed class StatementLimit : IDisposable
     {
-        var remaining = Remaining;
-        var source = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        if (remaining == TimeSpan.Zero)
+        private readonly CancellationTokenSource _timer;
+        private readonly CancellationTokenSource _linked;
+
+        public StatementLimit(TimeProvider time, TimeSpan remaining, CancellationToken cancellationToken)
         {
-            source.Cancel();
-            return source;
+            _timer = remaining == TimeSpan.Zero ? new CancellationTokenSource() : new CancellationTokenSource(remaining, time);
+            if (remaining == TimeSpan.Zero)
+            {
+                _timer.Cancel();
+            }
+
+            _linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _timer.Token);
         }
 
-        var timer = new CancellationTokenSource(remaining, time);
-        source.Token.Register(timer.Dispose);
-        timer.Token.Register(source.Cancel);
-        return source;
+        public CancellationToken Token => _linked.Token;
+
+        public void Dispose()
+        {
+            _linked.Dispose();
+            _timer.Dispose();
+        }
     }
 }
 
