@@ -489,10 +489,16 @@ public abstract partial class AgentPermissionScenarios
             var other = await CreateAgentAsync("agent-other", "plain");
             // A user for its own login would end its access at once: the mapping replaces guest. A grant to public does not. A member
             // cannot take itself out of db_owner while the database is restricted (923), so it opens the database first.
-            var plant =
-                $"USE [{target}]; IF IS_MEMBER('db_owner') = 1 BEGIN " +
-                "EXEC sys.sp_executesql N'CREATE TRIGGER planted ON DATABASE FOR CREATE_TABLE AS PRINT 1'; " +
-                "GRANT CONTROL TO public; GRANT CONNECT TO guest; ALTER DATABASE CURRENT SET MULTI_USER; ALTER ROLE db_owner DROP MEMBER guest; END";
+            // The restriction is lifted first; everything after it is then an ordinary db_owner's statement.
+            string[] steps =
+            [
+                "ALTER DATABASE CURRENT SET MULTI_USER",
+                "EXEC sys.sp_executesql N'CREATE TRIGGER planted ON DATABASE FOR CREATE_TABLE AS PRINT 1'",
+                "GRANT CONTROL TO public",
+                "GRANT CONNECT TO guest",
+                "ALTER ROLE db_owner DROP MEMBER guest",
+            ];
+            var plant = $"USE [{target}]; IF IS_MEMBER('db_owner') = 1 BEGIN {string.Join("; ", steps)}; END";
             // Round -1 is the control: the planting batch gets there first. Rounds 0 to 9 are the race.
             var controlHid = false;
             for (var round = -1; round < 10; round++)
@@ -508,13 +514,18 @@ public abstract partial class AgentPermissionScenarios
                     await using (var first = new SqlConnection(ConnectionString(other, "master")))
                     {
                         await first.OpenAsync();
-                        try
+                        await BranchKit.ExecuteAsync(first, $"USE [{target}]");
+                        foreach (var step in steps)
                         {
-                            await BranchKit.ExecuteAsync(first, plant);
-                        }
-                        catch (SqlException ex)
-                        {
-                            output.WriteLine($"control: the planting batch ended with {string.Join(",", ex.Errors.Cast<SqlError>().Select(e => $"{e.Number} at line {e.LineNumber}"))}");
+                            try
+                            {
+                                await BranchKit.ExecuteAsync(first, step);
+                                output.WriteLine($"control: done: {step[..Math.Min(50, step.Length)]}");
+                            }
+                            catch (SqlException ex)
+                            {
+                                output.WriteLine($"control: {ex.Number} from: {step[..Math.Min(50, step.Length)]}");
+                            }
                         }
                     }
 
