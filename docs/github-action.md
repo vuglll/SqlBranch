@@ -214,7 +214,7 @@ hold a line break, and no input takes a secret.
 | `branch-name` | | Name of the branch. Without it, `pr-<number>` for a pull request and `run-<run id>` otherwise |
 | `require-thin` | `false` | `true` fails the step when the pool cannot make thin clones; no other value than `true` or `false` is accepted |
 | `pool-size` | | Size of the managed pool, for example `10GB`. Without it the tool's own setting applies |
-| `version` | `0.2.2` | Exact version of the `sqlbranch` tool, 0.2.2 or later |
+| `version` | `0.2.3` | Exact version of the `sqlbranch` tool, 0.2.2 or later |
 
 `image-name` and `branch-name` follow the SqlBranch naming rules: 1 to 63
 characters, lowercase letters, digits, hyphen and underscore, starting with a
@@ -270,7 +270,7 @@ jobs:
 
       - name: Install sqlbranch
         run: |
-          dotnet tool update SqlBranch --version 0.2.2 --tool-path "$HOME/.sqlbranch-tool"
+          dotnet tool update SqlBranch --version 0.2.3 --tool-path "$HOME/.sqlbranch-tool"
           echo "$HOME/.sqlbranch-tool" >> "$GITHUB_PATH"
 
       - name: Prepare the engine and the image
