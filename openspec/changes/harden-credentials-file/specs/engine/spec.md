@@ -79,11 +79,15 @@ On storage that enforces file ownership, after `sqlbranch init` exits 0 and whil
 - **AND** the file still holds `not json`
 
 ### Requirement: Warn when the storage cannot protect the password file
-When the engine's user can still write to the credentials file after the repair, `sqlbranch init` and an `image build` that runs scripts, post-scripts or a BACPAC import SHALL print a warning on standard error and go on. `sqlbranch pool upgrade` SHALL print the same warning and go on when the storage refuses the repair. The warning SHALL name the pool, say that a build script could destroy the engine password file, and name `poolBackend: loop-xfs`. It MUST NOT change the exit code, the JSON output or the choice of clone mode.
+When the engine's user can still write to the credentials file after the repair, `sqlbranch init` and an `image build` that runs scripts, post-scripts or a BACPAC import SHALL print a warning on standard error and go on. The warning SHALL name the pool, say that a build script could destroy the engine password file, and name `poolBackend: loop-xfs`. It MUST NOT change the exit code, the JSON output or the choice of clone mode.
 
 #### Scenario: Plain pool that ignores ownership
 - **WHEN** `poolBackend` is `plain`, the storage accepts changes of owner but the engine's user can still open the credentials file for writing (tested with a fake runtime), and the user runs `sqlbranch init --format json`, then runs it again
 - **THEN** both exit with code 0, standard error of each contains "engine password file" and `poolBackend: loop-xfs`, and standard output parses as JSON
+
+#### Scenario: Pool upgrade on storage that refuses the repair
+- **WHEN** the storage refuses the change of owner or mode (tested with a fake runtime) and the user runs `sqlbranch pool upgrade --yes`
+- **THEN** the command exits with code 0, standard error contains "engine password file" and `poolBackend: loop-xfs`, and the pool is upgraded
 
 #### Scenario: No fallback to copy mode
 - **WHEN** `poolBackend` is `auto`, the managed pool was created, and the check on the credentials file says the engine's user can still write it (tested with a fake runtime)
