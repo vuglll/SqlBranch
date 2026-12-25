@@ -147,7 +147,7 @@ public sealed class ImageCatalog
     /// The images of the pool. On a format-2 pool each name is read from its catalog (design D3); on format 1 the code path is
     /// the one of 0.2.2. A caller that already holds the parsed credentials passes them in, so the file is read once per command.
     /// Otherwise the format comes from <see cref="EngineCredentials.ReadThroughEngineAsync"/>, which needs <paramref name="pool"/>. A format above 2 is refused with
-    /// <c>operation_failed</c>. A file that cannot be read counts as format 1 while the pool holds no format-2 content.
+    /// <c>operation_failed</c>. A file that is missing or cannot be read counts as format 1 while the pool holds no format-2 content.
     /// </summary>
     public Task<ImageListing> ListAsync(CancellationToken cancellationToken, PoolLocation? pool = null, CredentialsFile? credentials = null) =>
         ListAsync(pool, credentials, batchBranches: false, cancellationToken);
@@ -164,6 +164,12 @@ public sealed class ImageCatalog
         PoolLocation? pool, CredentialsFile? credentials, bool batchBranches, CancellationToken cancellationToken,
         bool versionWarnings = false, SqlBranchException? credentialsReadError = null)
     {
+        // Without a parsed file the format is read from the pool, so a missing location fails before anything runs.
+        if (credentials is null && pool is null)
+        {
+            throw new ArgumentNullException(nameof(pool), "The pool location is needed when no parsed credentials are passed.");
+        }
+
         var script = batchBranches ? ListingWithBranchBatchScript : ListingScript;
         var result = await _runtime.ExecAsync(_engineName, ["sh", "-c", script], cancellationToken).ConfigureAwait(false);
         if (!result.Succeeded)
@@ -313,7 +319,7 @@ public sealed class ImageCatalog
     /// <summary>
     /// The pool format for a listing whose caller has no parsed credentials file. A format this release does not know always
     /// fails. Any other read error counts as format 1, as 0.2.2 never needed the file here, unless the pool holds format-2
-    /// content: damaged credentials must not expose a format-1 view of it.
+    /// content: damaged or missing credentials must not expose a format-1 view of it.
     /// </summary>
     private async Task<int> ReadFormatAsync(
         PoolLocation? pool, bool hasFormat2Content, SqlBranchException? earlierError, CancellationToken cancellationToken)
@@ -328,12 +334,17 @@ public sealed class ImageCatalog
             return 1;
         }
 
-        ArgumentNullException.ThrowIfNull(pool);
+        var location = pool!;
         var engine = await _runtime.InspectAsync(_engineName, cancellationToken).ConfigureAwait(false)
             ?? throw new SqlBranchException(ErrorCodes.OperationFailed, "The engine container could not be found.");
         try
         {
-            var read = await EngineCredentials.ReadThroughEngineAsync(_runtime, _engineName, engine.Image, pool, cancellationToken).ConfigureAwait(false);
+            var read = await EngineCredentials.ReadThroughEngineAsync(_runtime, _engineName, engine.Image, location, cancellationToken).ConfigureAwait(false);
+            if (read is null && hasFormat2Content)
+            {
+                throw EngineCredentials.MissingFile(location);
+            }
+
             return read?.Format ?? 1;
         }
         catch (SqlBranchException ex) when (!hasFormat2Content && ex.Code == ErrorCodes.OperationFailed && !ex.IsUnsupportedPoolFormat)

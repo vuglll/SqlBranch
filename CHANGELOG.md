@@ -98,6 +98,9 @@ See [docs/engine.md](docs/engine.md#sqlbranch-pool-upgrade---yes) and
 
 ### Changed
 
+- Library: `ImageCatalog.ListAsync` in SqlBranch.Core, which ships inside
+  SqlBranch.Testing, now needs the pool location when no parsed credentials
+  are passed, and throws `ArgumentNullException` without it.
 - On a finished format-2 pool, `branch create` and `branch reset` move from
   the shared image lock to a shared catalog lock held from version selection
   through the branch record write. They can proceed during replacement staging

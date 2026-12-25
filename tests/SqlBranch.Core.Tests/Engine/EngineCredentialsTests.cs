@@ -184,7 +184,7 @@ public sealed class EngineCredentialsTests
 
     /// <summary>Runs the real rewrite script in a temporary folder, with one command replaced by a shim that fails.</summary>
     [System.Runtime.Versioning.UnsupportedOSPlatform("windows")]
-    private static (int Exit, string Directory, string[] Files) RunRewrite(string? failing, Action<string>? arrange = null)
+    private static (int Exit, string Directory, string[] Files) RunRewrite(string? failing, Action<string>? arrange = null, string? input = null)
     {
         var root = Directory.CreateTempSubdirectory("sqlbranch-creds-").FullName;
         var engine = Path.Combine(root, "engine");
@@ -210,7 +210,7 @@ public sealed class EngineCredentialsTests
         start.ArgumentList.Add(script);
         start.Environment["PATH"] = shims + ":/bin:/usr/bin";
         using var process = Process.Start(start)!;
-        process.StandardInput.Write(CredentialsFile.Format2("New#Secret2", new UpgradeRecord(DateTimeOffset.UnixEpoch, UpgradeRecord.Running)).ToJson());
+        process.StandardInput.Write(input ?? CredentialsFile.Format2("New#Secret2", new UpgradeRecord(DateTimeOffset.UnixEpoch, UpgradeRecord.Running)).ToJson());
         process.StandardInput.Close();
         process.StandardOutput.ReadToEnd();
         process.StandardError.ReadToEnd();
@@ -228,6 +228,23 @@ public sealed class EngineCredentialsTests
     public void A_fault_at_each_step_before_the_rename_leaves_the_old_file_byte_equal_and_no_temporary_file(string failing)
     {
         var (exit, directory, files) = RunRewrite(failing);
+        try
+        {
+            Assert.Equal(1, exit);
+            Assert.Equal(["credentials.json"], files);
+            Assert.Equal(OldContent, File.ReadAllText(Path.Combine(directory, "credentials.json")));
+        }
+        finally
+        {
+            Directory.Delete(Path.GetDirectoryName(directory)!, recursive: true);
+        }
+    }
+
+    [UnixFact]
+    [System.Runtime.Versioning.UnsupportedOSPlatform("windows")]
+    public void An_empty_input_leaves_the_old_file_and_no_temporary_file()
+    {
+        var (exit, directory, files) = RunRewrite(null, input: string.Empty);
         try
         {
             Assert.Equal(1, exit);

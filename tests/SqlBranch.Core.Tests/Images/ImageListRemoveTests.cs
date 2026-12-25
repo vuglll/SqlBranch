@@ -587,6 +587,35 @@ public sealed class ImageListRemoveTests
         Assert.False(json.Json.GetProperty("images")[1].GetProperty("catalogReadable").GetBoolean());
     }
 
+    [Theory]
+    [InlineData(false, 0)]
+    [InlineData(true, 1)]
+    public void A_missing_credentials_file_counts_as_format_1_only_without_format_2_content(bool ids, int exit)
+    {
+        _world.Host.CredentialsJson = null;
+        _hasIds = ids;
+        AddImage("shop", "Shop");
+
+        var list = Json("image", "list");
+
+        Assert.Equal(exit, list.Exit);
+        if (exit == 1)
+        {
+            Assert.Equal("operation_failed", Code(list.Json));
+            Assert.Contains("credentials are missing", Message(list.Json), StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async Task Listing_without_a_pool_location_or_parsed_credentials_fails_before_any_exec()
+    {
+        var catalog = new ImageCatalog(_world.Runtime);
+
+        await Assert.ThrowsAsync<ArgumentNullException>(() => catalog.ListAsync(CancellationToken.None));
+
+        Assert.Empty(_scripts);
+    }
+
     [Fact]
     public void A_pool_format_above_2_makes_the_list_exit_1_with_operation_failed()
     {

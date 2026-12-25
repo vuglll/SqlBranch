@@ -174,7 +174,8 @@ public static class EngineCredentials
     /// rename over <c>credentials.json</c> and a flush of the directory. It reads the JSON from standard input, so the
     /// password is never in an argument or the environment. An old temporary file is deleted first, and the new one is
     /// created with <c>set -C</c>, which fails when the file exists: SQL Server's user can make a file of that name, and
-    /// root must not write into it. When a step before the rename fails it deletes the temporary file, leaves the old
+    /// root must not write into it. An empty input is a failure, so it never replaces the file with nothing. When a step
+    /// before the rename fails it deletes the temporary file, leaves the old
     /// file as it was and exits 1. It runs as root, because the engine image's own user cannot change ownership.
     /// <paramref name="directory"/> is the pool's engine folder; tests pass a temporary one.
     /// </summary>
@@ -184,7 +185,7 @@ public static class EngineCredentials
         var temp = Quoting.Shell(directory + "/" + TemporaryName);
         return
             $"umask 077; rm -f {temp}; set -C; " +
-            $"if cat > {temp} && chown {owner} {temp} && chmod 600 {temp} && sync {temp} && mv -f {temp} {target}; " +
+            $"if cat > {temp} && [ -s {temp} ] && chown {owner} {temp} && chmod 600 {temp} && sync {temp} && mv -f {temp} {target}; " +
             $"then sync {Quoting.Shell(directory)} || true; else rm -f {temp}; exit 1; fi";
     }
 

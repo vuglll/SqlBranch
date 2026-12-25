@@ -415,6 +415,20 @@ public sealed class EngineInitializerTests
     }
 
     [Fact]
+    public async Task A_failed_credentials_write_into_an_existing_engine_folder_deletes_the_file_and_the_temporary_file()
+    {
+        _host.MarkerExists = true;
+        _host.EngineDirExists = true;
+        _host.FailStep = "credentials";
+
+        await Assert.ThrowsAsync<SqlBranchException>(() => InitAsync(PlainPool));
+
+        var cleanup = Assert.Single(_runtime.Runs.Select(FakeContainerRuntime.ScriptOf), s => s.StartsWith("rm -f ", StringComparison.Ordinal));
+        Assert.Equal("rm -f /pool/engine/credentials.json /pool/engine/credentials.json.new", cleanup.Split(';')[0]);
+        Assert.True(_host.EngineDirExists);
+    }
+
+    [Fact]
     public async Task Undo_leaves_a_marker_and_engine_folder_that_existed_before()
     {
         _host.MarkerExists = true;
