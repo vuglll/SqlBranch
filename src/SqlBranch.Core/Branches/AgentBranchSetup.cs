@@ -25,6 +25,11 @@ internal sealed class AgentBranchSetup(
     /// <summary>How long <c>MULTI_USER</c> is repeated while another login holds the single slot.</summary>
     public static readonly TimeSpan OpenLimit = TimeSpan.FromSeconds(10);
 
+    /// <summary>
+    /// How long the take may run. A login that keeps re-entering the database makes SQL Server wait for it, not fail.
+    /// </summary>
+    public static readonly TimeSpan TakeLimit = TimeSpan.FromSeconds(10);
+
     private const string ModesTag = "SQLBRANCH_MODES=";
 
     private readonly TimeProvider _time = time ?? TimeProvider.System;
@@ -165,7 +170,7 @@ internal sealed class AgentBranchSetup(
         await DoneAsync("attach", session, cancellationToken).ConfigureAwait(false);
 
         // 4. Take the database. This connection is not left until the database is open.
-        await session.ExecuteAsync($"USE {database}; ALTER DATABASE CURRENT SET SINGLE_USER WITH ROLLBACK IMMEDIATE;", cancellationToken).ConfigureAwait(false);
+        await TakeAsync(session, database, cancellationToken).ConfigureAwait(false);
         await DoneAsync("take", session, cancellationToken).ConfigureAwait(false);
 
         // 5. Check.
@@ -238,6 +243,27 @@ internal sealed class AgentBranchSetup(
         return user;
     }
 
+    private async Task TakeAsync(IEngineSession session, string database, CancellationToken cancellationToken)
+    {
+        using var limit = new CancellationTokenSource(TakeLimit, _time);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, limit.Token);
+        try
+        {
+            await session.ExecuteAsync($"USE {database}; ALTER DATABASE CURRENT SET SINGLE_USER WITH ROLLBACK IMMEDIATE;", linked.Token).ConfigureAwait(false);
+        }
+#pragma warning disable CA1031 // SqlClient reports a cancelled statement in more than one way.
+        catch (Exception ex) when (limit.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+#pragma warning restore CA1031
+        {
+            throw new SqlBranchException(ErrorCodes.OperationFailed,
+                $"SqlBranch could not take the new database for itself within {TakeLimit.TotalSeconds.ToString(CultureInfo.InvariantCulture)} seconds, " +
+                "as happens when a program keeps connecting to it.", ex)
+            {
+                Refusal = new AgentRefusal(AgentRefusalCause.Interrupted, []),
+            };
+        }
+    }
+
     private async Task OpenAsync(IEngineSession session, CancellationToken cancellationToken)
     {
         var started = _time.GetTimestamp();
@@ -306,7 +332,8 @@ internal sealed class AgentBranchSetup(
         {
             try
             {
-                using var source = cleanup.Token(CancellationToken.None);
+                // Bounded: a database that others are in is not dropped from here, and the removal needs the rest of the time.
+                using var source = cleanup.Token(AgentDatabaseRemover.StatementWait, CancellationToken.None);
                 var held = await run.Session.QueryAsync("SELECT DB_ID(), DB_NAME();", source.Token).ConfigureAwait(false);
                 if (held.Count == 1 && run.DatabaseId is { } id && Convert.ToInt32(held[0][0], CultureInfo.InvariantCulture) == id &&
                     (string?)held[0][1] == run.Branch)

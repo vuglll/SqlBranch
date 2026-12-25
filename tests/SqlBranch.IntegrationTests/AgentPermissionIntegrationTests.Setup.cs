@@ -829,73 +829,202 @@ public abstract partial class AgentPermissionScenarios
 
     // ---- removal of a database that someone holds ----
 
-    /// <summary>Whatever another login or an administrator did to the database, the removal drops it while that login keeps trying to get in.</summary>
+    /// <summary>
+    /// A login that reconnects without a pause to a database that is not single-user blocks its removal: it gives up in
+    /// time, names the login and leaves everything, and works once the program has stopped.
+    /// </summary>
     [IntegrationFact]
-    public async Task The_database_is_removed_while_another_login_holds_it_and_whatever_was_done_to_it()
+    public async Task A_login_that_keeps_reconnecting_blocks_the_removal_until_it_stops()
+    {
+        await EnsureImageAsync("connectguest", "CREATE TABLE dbo.Item (Id int NOT NULL)", "GRANT CONNECT TO guest");
+        await EnsureImageAsync("plain", "CREATE TABLE dbo.Item (Id int NOT NULL)");
+        try
+        {
+            var other = await CreateAgentAsync("agent-other", "plain");
+            var agent = await CreateAgentAsync(Target, "connectguest");
+            var files = await Kit.InPoolAsync($"cd /pool/branches/{Target} && find . -type f | sort");
+            await using var holder = await LoginAsync(other);
+            var stop = false;
+            var keep = KeepEnteringAsync(holder, Target, () => Volatile.Read(ref stop));
+            SqlBranchException failure;
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                await Task.Delay(500);
+                watch.Restart();
+                failure = await Assert.ThrowsAsync<SqlBranchException>(() => RemoveDatabaseAsync(agent));
+                watch.Stop();
+            }
+            finally
+            {
+                Volatile.Write(ref stop, true);
+                await keep;
+            }
+
+            output.WriteLine($"gave up after {watch.ElapsedMilliseconds} ms: {failure.Message}");
+            Assert.InRange(watch.Elapsed, TimeSpan.FromSeconds(29), TimeSpan.FromSeconds(40));
+            Assert.Contains($"'{other.Login}'", failure.Message, StringComparison.Ordinal);
+            await using (var sa = await SaAsync())
+            {
+                Assert.StartsWith("ONLINE | MULTI_USER", await StateAsync(sa, Target), StringComparison.Ordinal);
+            }
+
+            Assert.Equal(files, await Kit.InPoolAsync($"cd /pool/branches/{Target} && find . -type f | sort"));
+
+            // The program has stopped, and its connection is closed.
+            await holder.CloseAsync();
+            await RemoveDatabaseAsync(agent);
+            Assert.Equal(0, await DatabasesAsync(Target));
+        }
+        finally
+        {
+            await RemoveAsync(Target);
+            await RemoveAsync("agent-other");
+        }
+    }
+
+    /// <summary>A holder, and whatever was done to the database, do not stop its removal.</summary>
+    [IntegrationTheory]
+    [InlineData("single-user holder")]
+    [InlineData("idle connection and open transaction")]
+    [InlineData("OFFLINE")]
+    [InlineData("EMERGENCY")]
+    [InlineData("renamed")]
+    [InlineData("dropped")]
+    public async Task The_database_is_removed_whatever_was_done_to_it(string damage)
+    {
+        await EnsureImageAsync("guestowner", "CREATE TABLE dbo.Item (Id int NOT NULL)", "ALTER ROLE db_owner ADD MEMBER guest");
+        await EnsureImageAsync("plain", "CREATE TABLE dbo.Item (Id int NOT NULL)");
+        const string Renamed = "agent-renamed";
+        try
+        {
+            var other = await CreateAgentAsync("agent-other", "plain");
+            var (agent, files) = await DetachedBranchAsync(Target, "guestowner");
+            await fixture.SqlAsync(AgentAccess.AttachStatement(Target, files));
+            await using var holder = await LoginAsync(other);
+            Assert.Equal("done", await AttemptAsync(holder, $"USE [{Target}]"));
+            var stop = false;
+            var keep = Task.CompletedTask;
+            switch (damage)
+            {
+                case "single-user holder":
+                    // Takes the single slot and takes it again whenever it is ended.
+                    Assert.Equal("done", await AttemptAsync(holder, $"ALTER DATABASE [{Target}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE"));
+                    keep = KeepEnteringAsync(holder, Target, () => Volatile.Read(ref stop));
+                    break;
+                case "idle connection and open transaction":
+                    Assert.Equal("done", await AttemptAsync(holder, "BEGIN TRANSACTION; INSERT dbo.Item VALUES (1)"));
+                    break;
+                case "OFFLINE":
+                    Assert.Equal("done", await AttemptAsync(holder, $"USE master; ALTER DATABASE [{Target}] SET OFFLINE WITH ROLLBACK IMMEDIATE"));
+                    break;
+                case "EMERGENCY":
+                    Assert.Equal("done", await AttemptAsync(holder, $"USE master; ALTER DATABASE [{Target}] SET EMERGENCY WITH ROLLBACK IMMEDIATE"));
+                    await holder.CloseAsync();
+                    await holder.OpenAsync();
+                    Assert.Equal("done", await AttemptAsync(holder, $"USE [{Target}]"));
+                    break;
+                case "renamed":
+                    await holder.CloseAsync();
+                    await fixture.SqlAsync($"ALTER DATABASE [{Target}] MODIFY NAME = [{Renamed}]");
+                    await holder.OpenAsync();
+                    Assert.Equal("done", await AttemptAsync(holder, $"USE [{Renamed}]"));
+                    break;
+                default:
+                    Assert.Equal("done", await AttemptAsync(holder, $"USE master; DROP DATABASE [{Target}]"));
+                    break;
+            }
+
+            try
+            {
+                await using (var sa = await SaAsync())
+                {
+                    output.WriteLine($"{damage}: {await StateAsync(sa, damage == "renamed" ? Renamed : Target)}");
+                }
+
+                await RemoveDatabaseAsync(agent);
+            }
+            finally
+            {
+                Volatile.Write(ref stop, true);
+                await keep;
+            }
+
+            Assert.Equal(0, await DatabasesAsync(Target));
+            Assert.Equal(0, await DatabasesAsync(Renamed));
+            // The other login's own branch still answers.
+            await using var own = new SqlConnection(ConnectionString(other, "agent-other"));
+            await own.OpenAsync();
+            Assert.Equal(0, await BranchKit.CountAsync(own, "SELECT COUNT(*) FROM dbo.Item"));
+        }
+        finally
+        {
+            await fixture.SqlAsync($"IF DB_ID(N'{Renamed}') IS NOT NULL DROP DATABASE [{Renamed}]");
+            await RemoveAsync(Target);
+            await RemoveAsync("agent-other");
+        }
+    }
+
+    /// <summary>
+    /// The take is cancelled at its limit on a real engine, and nothing is handed out. Four reconnecting logins with the
+    /// owner's rights make the take last about three seconds, and the clock of this test gives it one.
+    /// </summary>
+    [IntegrationFact]
+    public async Task A_take_that_outlasts_its_limit_is_given_up()
     {
         await EnsureImageAsync("guestowner", "CREATE TABLE dbo.Item (Id int NOT NULL)", "ALTER ROLE db_owner ADD MEMBER guest");
         await EnsureImageAsync("plain", "CREATE TABLE dbo.Item (Id int NOT NULL)");
         try
         {
             var other = await CreateAgentAsync("agent-other", "plain");
-            foreach (var (damage, bySa) in new (string, bool)[]
+            var (agent, _) = await DetachedBranchAsync(Target, "guestowner");
+            var stop = false;
+            var keep = Task.CompletedTask;
+            var setup = new AgentBranchSetup(new SqlClientEngineConnector(), World.Endpoint, World.Password, ScriptAsync, new ShortTake())
             {
-                ($"ALTER DATABASE [{Target}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE", false),
-                ($"ALTER DATABASE [{Target}] SET OFFLINE WITH ROLLBACK IMMEDIATE", false),
-                ($"ALTER DATABASE [{Target}] SET EMERGENCY WITH ROLLBACK IMMEDIATE", false),
-                ($"ALTER DATABASE [{Target}] MODIFY NAME = [agent-renamed]", true),
-                ($"DROP DATABASE [{Target}]", false),
-            })
+                AfterStep = async (step, _, _) =>
+                {
+                    if (step == "attach")
+                    {
+                        keep = Task.WhenAll(Enumerable.Range(0, 4).Select(async _ =>
+                        {
+                            await using var intruder = await LoginAsync(other);
+                            await KeepEnteringAsync(intruder, Target, () => Volatile.Read(ref stop));
+                        }));
+                        await Task.Delay(500, CancellationToken.None);
+                    }
+                },
+            };
+            SqlBranchException failure;
+            try
             {
-                var (agent, files) = await DetachedBranchAsync(Target, "guestowner");
-                await fixture.SqlAsync(AgentAccess.AttachStatement(Target, files));
-                await using var holder = await LoginAsync(other);
-                var single = damage.Contains("SINGLE_USER", StringComparison.Ordinal);
-                if (single)
-                {
-                    Assert.Equal("done", await AttemptAsync(holder, $"USE [{Target}]"));
-                }
-
-                string did;
-                if (bySa)
-                {
-                    await fixture.SqlAsync($"ALTER DATABASE [{Target}] SET MULTI_USER", damage);
-                    did = "done";
-                }
-                else
-                {
-                    did = await AttemptAsync(holder, damage);
-                }
-
-                var stop = false;
-                var keep = KeepEnteringAsync(holder, bySa ? "agent-renamed" : Target, () => Volatile.Read(ref stop));
-                try
-                {
-                    await Task.Delay(200);
-                    await RemoveDatabaseAsync(agent);
-                }
-                finally
-                {
-                    Volatile.Write(ref stop, true);
-                    await keep;
-                }
-
-                output.WriteLine($"{damage}: {did}");
-                Assert.Equal(0, await DatabasesAsync(Target));
-                Assert.Equal(0, await DatabasesAsync("agent-renamed"));
-                // The other login's own branch still answers.
-                await using var own = new SqlConnection(ConnectionString(other, "agent-other"));
-                await own.OpenAsync();
-                Assert.Equal(0, await BranchKit.CountAsync(own, "SELECT COUNT(*) FROM dbo.Item"));
-                await RemoveAsync(Target);
+                failure = await Assert.ThrowsAsync<SqlBranchException>(() => RunSetupAsync(setup, agent));
             }
+            finally
+            {
+                Volatile.Write(ref stop, true);
+                await keep;
+            }
+
+            output.WriteLine(failure.Message);
+            Assert.Contains("could not take the new database for itself", failure.Message, StringComparison.Ordinal);
+            Assert.Equal(AgentRefusalCause.Interrupted, failure.Refusal!.Cause);
+            // The cleanup may have been blocked by the same logins; now they are gone.
+            await RemoveDatabaseAsync(agent);
+            Assert.Equal(0, await DatabasesAsync(Target));
         }
         finally
         {
-            await fixture.SqlAsync("IF DB_ID(N'agent-renamed') IS NOT NULL DROP DATABASE [agent-renamed]");
             await RemoveAsync(Target);
             await RemoveAsync("agent-other");
         }
+    }
+
+    /// <summary>The system clock, except that a limit of <see cref="AgentBranchSetup.TakeLimit"/> ends after one second.</summary>
+    private sealed class ShortTake : TimeProvider
+    {
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) =>
+            System.CreateTimer(callback, state, dueTime == AgentBranchSetup.TakeLimit ? TimeSpan.FromSeconds(1) : dueTime, period);
     }
 
     /// <summary>A database that only has a file in the folder stops the removal: nothing is dropped.</summary>

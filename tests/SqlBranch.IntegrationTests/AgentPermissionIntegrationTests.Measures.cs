@@ -137,6 +137,26 @@ public abstract partial class AgentPermissionScenarios
         }
     }
 
+    [IntegrationFact]
+    public async Task An_image_from_a_backup_of_a_read_only_database_gives_a_writable_agent_branch_and_is_unchanged()
+    {
+        const string Checksum = "cd /pool/images/frozen && find . -type f | sort | xargs sha256sum";
+        await EnsureImageAsync("frozen", "CREATE TABLE dbo.Item (Id int NOT NULL)", "ALTER DATABASE CURRENT SET READ_ONLY");
+        var before = await Kit.InPoolAsync(Checksum);
+        try
+        {
+            var agent = await CreateAgentAsync(Target, "frozen");
+
+            await using var connection = await LoginAsync(agent);
+            Assert.Equal("done", await AttemptAsync(connection, $"USE [{Target}]; CREATE TABLE dbo.Added (Id int)"));
+            Assert.Equal(before, await Kit.InPoolAsync(Checksum));
+        }
+        finally
+        {
+            await RemoveAsync(Target);
+        }
+    }
+
     /// <summary>
     /// The logins of a clean engine that the check for added logins (design D3) would have to allow: none is left over
     /// after the members of <c>sysadmin</c>, the logins that cannot connect and the two disabled policy logins.

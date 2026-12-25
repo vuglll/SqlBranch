@@ -208,6 +208,27 @@ public sealed class AgentBranchSetupTests
         Assert.Contains("The database 'agent-0000000a' could not be removed within 30 seconds", failure.Message, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task A_take_that_does_not_end_is_given_up_after_10_seconds_and_the_branch_is_dropped()
+    {
+        _engine.Fail = sql =>
+        {
+            if (!sql.StartsWith("USE [agent-0000000a]; ALTER DATABASE CURRENT SET SINGLE_USER", StringComparison.Ordinal))
+            {
+                return null;
+            }
+
+            _engine.Clock.Expire(AgentBranchSetup.TakeLimit);
+            return new EngineSqlException("Operation cancelled by user.", [5069, 0], 16);
+        };
+
+        var failure = await RefusedAsync(AgentRefusalCause.Interrupted);
+
+        Assert.Contains("could not take the new database for itself within 10 seconds", failure.Message, StringComparison.Ordinal);
+        Assert.Equal(-1, _engine.IndexOf("N'UserOfLogin'"));
+        Assert.Equal(-1, _engine.IndexOf("chmod 640"));
+    }
+
     // ---- step 1 ----
 
     [Theory]

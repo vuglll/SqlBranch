@@ -39,6 +39,9 @@ internal sealed class AgentEngine
 
     public List<int> Holders { get; } = [];
 
+    /// <summary>The logins with a session in the database; null: reading them fails.</summary>
+    public List<string>? Logins { get; set; } = [];
+
     public List<string> Triggers { get; } = [];
 
     public bool Access { get; set; } = true;
@@ -134,6 +137,11 @@ internal sealed class AgentEngine
                 : [[(short)7, Branch, "SINGLE_USER", !_writable]];
         }
 
+        if (sql.Contains("original_login_name", StringComparison.Ordinal))
+        {
+            return Logins is null ? throw Refusal(300) : [.. Logins.Select(l => new object?[] { l })];
+        }
+
         if (sql.Contains("FROM sys.triggers", StringComparison.Ordinal))
         {
             return [.. Triggers.Select(t => new object?[] { t })];
@@ -146,6 +154,18 @@ internal sealed class AgentEngine
     internal sealed class PauseClock : TimeProvider
     {
         private TimeSpan _elapsed;
+        private readonly List<(TimeSpan Due, TimerCallback Callback, object? State)> _limits = [];
+
+        /// <summary>Lets the time of a limit of exactly <paramref name="limit"/> run out now.</summary>
+        public void Expire(TimeSpan limit)
+        {
+            Advance(limit);
+            foreach (var timer in _limits.Where(t => t.Due == limit).ToArray())
+            {
+                _limits.Remove(timer);
+                timer.Callback(timer.State);
+            }
+        }
 
         public override long TimestampFrequency => TimeSpan.TicksPerSecond;
 
@@ -159,6 +179,10 @@ internal sealed class AgentEngine
             {
                 Advance(dueTime);
                 callback(state);
+            }
+            else
+            {
+                _limits.Add((dueTime, callback, state));
             }
 
             return new NoTimer();

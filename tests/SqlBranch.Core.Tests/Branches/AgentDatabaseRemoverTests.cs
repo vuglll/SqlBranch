@@ -101,6 +101,37 @@ public sealed class AgentDatabaseRemoverTests
     }
 
     [Theory]
+    [InlineData(new[] { "sqlbranch_mcp_agent-0000000b", "reporting" }, "Sessions of these logins were in it: 'reporting', 'sqlbranch_mcp_agent-0000000b'.")]
+    [InlineData(new string[0], "No session of a login was seen in it.")]
+    [InlineData(null, "SqlBranch could not read which login is in it.")]
+    public async Task A_removal_that_a_returning_login_blocks_gives_up_in_time_and_says_who_was_in_it(string[]? logins, string said)
+    {
+        Add(AgentEngine.Branch, AgentEngine.Primary);
+        _engine.Logins = logins?.ToList();
+        // What the engine does while a login keeps coming back: the eviction only ends when it is cancelled.
+        _engine.Fail = sql =>
+        {
+            if (sql != Single)
+            {
+                return null;
+            }
+
+            _engine.Clock.Advance(AgentDatabaseRemover.StatementWait);
+            return AgentEngine.Refusal(5069);
+        };
+        var started = _engine.Clock.GetTimestamp();
+
+        var failure = await Assert.ThrowsAsync<SqlBranchException>(() => _engine.RemoveAsync());
+
+        Assert.Contains(said, failure.Message, StringComparison.Ordinal);
+        Assert.Contains("within 30 seconds and is left", failure.Message, StringComparison.Ordinal);
+        Assert.Contains("run the command again", failure.Message, StringComparison.Ordinal);
+        Assert.InRange(_engine.Clock.GetElapsedTime(started), TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(34));
+        Assert.Equal(-1, _engine.IndexOf("DROP DATABASE"));
+        Assert.Equal(-1, _engine.IndexOf("KILL"));
+    }
+
+    [Theory]
     [InlineData("OFFLINE")]
     [InlineData("RECOVERY_PENDING")]
     [InlineData("SUSPECT")]

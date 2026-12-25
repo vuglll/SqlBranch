@@ -135,6 +135,15 @@ internal sealed class AgentDatabaseRemover(IEngineConnector connector, EngineEnd
         $"WHERE l.resource_type = N'DATABASE' AND l.resource_database_id = {databaseId.ToString(CultureInfo.InvariantCulture)} " +
         "AND s.is_user_process = 1 AND l.request_session_id <> @@SPID;";
 
+    /// <summary>The logins of the user sessions, other than the asking one, that are in the database or hold a lock on it.</summary>
+    public static string LoginsStatement(int databaseId)
+    {
+        var id = databaseId.ToString(CultureInfo.InvariantCulture);
+        return "SELECT DISTINCT s.original_login_name FROM sys.dm_exec_sessions AS s WHERE s.is_user_process = 1 AND s.session_id <> @@SPID " +
+            $"AND (s.database_id = {id} OR EXISTS (SELECT 1 FROM sys.dm_tran_locks AS l WHERE l.request_session_id = s.session_id " +
+            $"AND l.resource_type = N'DATABASE' AND l.resource_database_id = {id}));";
+    }
+
     private readonly TimeProvider _time = time ?? TimeProvider.System;
 
     /// <summary>One batch: the check that the session still holds the single-user database, and the <c>KILL</c>.</summary>
@@ -158,6 +167,7 @@ internal sealed class AgentDatabaseRemover(IEngineConnector connector, EngineEnd
         var left = $"the database of the branch '{branch}'";
         Exception? last = null;
         var immediately = false;
+        var seen = new Seen();
         try
         {
             while (true)
@@ -167,7 +177,7 @@ internal sealed class AgentDatabaseRemover(IEngineConnector connector, EngineEnd
                 {
                     throw new SqlBranchException(ErrorCodes.OperationFailed,
                         $"{left} could not be removed within {deadline.Limit.TotalSeconds.ToString(CultureInfo.InvariantCulture)} seconds and is left. " +
-                        $"Run the command again.{(last is null ? string.Empty : " Last error: " + last.Message)}", last);
+                        $"{seen.Hint()}{(last is null ? string.Empty : " Last error: " + last.Message)}", last);
                 }
 
                 var afterKill = immediately;
@@ -213,7 +223,7 @@ internal sealed class AgentDatabaseRemover(IEngineConnector connector, EngineEnd
 
                     // A holder takes the single-user database again within milliseconds, so the eviction is tried again right
                     // after its session was ended. Only once, so that a round that ends one without success still pauses.
-                    (session, var ended) = await EndHoldersAsync(branch, primaryPath, deadline, cancellationToken).ConfigureAwait(false);
+                    (session, var ended) = await EndHoldersAsync(branch, primaryPath, seen, deadline, cancellationToken).ConfigureAwait(false);
                     immediately = ended && !afterKill;
                 }
 
@@ -247,10 +257,10 @@ internal sealed class AgentDatabaseRemover(IEngineConnector connector, EngineEnd
 
     /// <summary>
     /// After an eviction or a drop that failed: looks the database up again, on a new session, and ends each session that
-    /// still holds it while it is <c>SINGLE_USER</c>. Returns that session for the next try, and whether there was a holder.
+    /// still holds it while it is <c>SINGLE_USER</c>. Notes the logins that are in it. Returns that session for the next try, and whether there was a holder.
     /// </summary>
     private async Task<(IEngineSession? Session, bool Ended)> EndHoldersAsync(
-        string branch, string? primaryPath, RemovalDeadline deadline, CancellationToken cancellationToken)
+        string branch, string? primaryPath, Seen seen, RemovalDeadline deadline, CancellationToken cancellationToken)
     {
         IEngineSession? session = null;
         var ended = false;
@@ -272,6 +282,7 @@ internal sealed class AgentDatabaseRemover(IEngineConnector connector, EngineEnd
 
             foreach (var database in found)
             {
+                await NoteLoginsAsync(open, database.Id, seen, deadline, cancellationToken).ConfigureAwait(false);
                 var holders = await RunAsync(deadline, t => open.QueryAsync(HoldersStatement(database.Id), t), cancellationToken).ConfigureAwait(false);
                 foreach (var holder in holders)
                 {
@@ -304,6 +315,22 @@ internal sealed class AgentDatabaseRemover(IEngineConnector connector, EngineEnd
         }
     }
 
+    private static async Task NoteLoginsAsync(
+        IEngineSession session, int databaseId, Seen seen, RemovalDeadline deadline, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var rows = await RunAsync(deadline, t => session.QueryAsync(LoginsStatement(databaseId), t), cancellationToken).ConfigureAwait(false);
+            seen.Read = true;
+            seen.Logins.UnionWith(rows.Select(r => r[0]).OfType<string>());
+        }
+#pragma warning disable CA1031 // The names only help the message; the holders are ended with or without them.
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+#pragma warning restore CA1031
+        {
+        }
+    }
+
     private static async Task ExecuteAsync(IEngineSession session, string sql, RemovalDeadline deadline, CancellationToken cancellationToken)
     {
         using var source = deadline.Token(StatementWait, cancellationToken);
@@ -316,6 +343,26 @@ internal sealed class AgentDatabaseRemover(IEngineConnector connector, EngineEnd
         using var source = deadline.Token(cancellationToken);
         source.Token.ThrowIfCancellationRequested();
         return await run(source.Token).ConfigureAwait(false);
+    }
+
+    /// <summary>What one removal saw in the database, for the message when it gives up.</summary>
+    private sealed class Seen
+    {
+        public bool Read { get; set; }
+
+        public SortedSet<string> Logins { get; } = new(StringComparer.Ordinal);
+
+        public string Hint()
+        {
+            if (Logins.Count > 0)
+            {
+                return $"Sessions of these logins were in it: {string.Join(", ", Logins.Select(l => $"'{l}'"))}. " +
+                    "Stop the program that connects with such a login, then run the command again.";
+            }
+
+            return (Read ? "No session of a login was seen in it. " : "SqlBranch could not read which login is in it. ") +
+                "Stop any program that connects to this branch, then run the command again.";
+        }
     }
 
     private sealed class NotTheBranchsException(string message) : Exception(message);
