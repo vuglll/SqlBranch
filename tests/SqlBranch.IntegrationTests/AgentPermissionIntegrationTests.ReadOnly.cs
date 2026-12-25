@@ -250,10 +250,10 @@ public abstract partial class AgentPermissionScenarios
 
     /// <summary>Everything of a database that a login could have added to: objects, principals, members, permissions, triggers, notifications.</summary>
     private const string Catalog =
-        "SELECT CONCAT(N'object ', s.name, N'.', o.name, N' ', o.type) FROM sys.objects AS o JOIN sys.schemas AS s ON s.schema_id = o.schema_id WHERE o.is_ms_shipped = 0 " +
-        "UNION ALL SELECT CONCAT(N'principal ', name, N' ', type) FROM sys.database_principals WHERE is_fixed_role = 0 AND principal_id > 4 " +
+        "SELECT CONCAT(N'object ', s.name, N'.', o.name, N' ', o.type COLLATE DATABASE_DEFAULT) FROM sys.objects AS o JOIN sys.schemas AS s ON s.schema_id = o.schema_id WHERE o.is_ms_shipped = 0 " +
+        "UNION ALL SELECT CONCAT(N'principal ', name, N' ', type COLLATE DATABASE_DEFAULT) FROM sys.database_principals WHERE is_fixed_role = 0 AND principal_id > 4 " +
         "UNION ALL SELECT CONCAT(N'member ', USER_NAME(member_principal_id), N' of ', USER_NAME(role_principal_id)) FROM sys.database_role_members " +
-        "UNION ALL SELECT CONCAT(N'permission ', state, N' ', permission_name, N' ', class, N' ', USER_NAME(grantee_principal_id)) FROM sys.database_permissions WHERE class <> 1 OR major_id >= 0 " +
+        "UNION ALL SELECT CONCAT(N'permission ', state COLLATE DATABASE_DEFAULT, N' ', permission_name COLLATE DATABASE_DEFAULT, N' ', class, N' ', USER_NAME(grantee_principal_id)) FROM sys.database_permissions WHERE class <> 1 OR major_id >= 0 " +
         "UNION ALL SELECT CONCAT(N'trigger ', name, N' ', is_disabled) FROM sys.triggers " +
         "UNION ALL SELECT CONCAT(N'notification ', name) FROM sys.event_notifications";
 
@@ -487,6 +487,87 @@ public abstract partial class AgentPermissionScenarios
             await Kit.DropBranchAsync("agent-as-is");
             await RemoveAsync("agent-other");
         }
+    }
+
+    /// <summary>Who holds a refused database, which statements remove it, and where the image's database options are lost.</summary>
+    [IntegrationFact]
+    public async Task ReadOnly_probe_of_the_drop_and_of_the_database_options()
+    {
+        await EnsureImageAsync("ordinary2", "CREATE TABLE dbo.Item (Id int NOT NULL)");
+        const string options = "SELECT recovery_model_desc, page_verify_option_desc, is_query_store_on, snapshot_isolation_state, user_access_desc, is_read_only FROM sys.databases WHERE name = N'agent-target'";
+        const string holders =
+            "SELECT CONCAT(N'session ', s.session_id, N' ', s.program_name, N' user ', s.is_user_process, N' ', r.command) FROM sys.dm_exec_sessions AS s " +
+            "LEFT JOIN sys.dm_exec_requests AS r ON r.session_id = s.session_id WHERE s.database_id = DB_ID(N'agent-target') OR r.database_id = DB_ID(N'agent-target') " +
+            "UNION ALL SELECT CONCAT(N'lock ', request_session_id, N' ', resource_type, N' ', request_mode, N' ', request_status) FROM sys.dm_tran_locks WHERE resource_database_id = DB_ID(N'agent-target')";
+        try
+        {
+            await Kit.CreateAsync("agent-as-is", "ordinary2");
+            await using (var reader = await SaAsync())
+            {
+                output.WriteLine("today: " + (await RowsAsync(reader, options.Replace("agent-target", "agent-as-is", StringComparison.Ordinal)))[0]);
+            }
+
+            await Kit.DropBranchAsync("agent-as-is");
+            foreach (var (label, attach, enter) in new (string, string, bool)[]
+            {
+                ("restricted, single user", " WITH RESTRICTED_USER", true), ("restricted, no single user", " WITH RESTRICTED_USER", false),
+                ("plain attach, single user", "", true), ("plain attach, no single user", "", false),
+            })
+            {
+                var (agent, files) = await DetachedBranchAsync("agent-target", "ordinary2");
+                await using var sa = await SaAsync();
+                await ModeAsync("440", PathsOf(files));
+                await sa.ExecuteAsync($"CREATE DATABASE [agent-target] ON {files} FOR ATTACH{attach};", CancellationToken.None);
+                output.WriteLine($"{label}: attached {(await RowsAsync(sa, options))[0]}");
+                if (enter)
+                {
+                    await new LockedSetup(sa, agent).EnterAsync();
+                    output.WriteLine($"{label}: entered {(await RowsAsync(sa, options))[0]}");
+                }
+
+                await ModeAsync("640", PathsOf(files));
+                var write = await AttemptAsync(sa, "ALTER DATABASE [agent-target] SET READ_WRITE WITH ROLLBACK IMMEDIATE;");
+                output.WriteLine($"{label}: READ_WRITE {write}; {(await RowsAsync(sa, options))[0]}; sa is in {await sa.ScalarAsync("SELECT DB_NAME()", CancellationToken.None)}");
+                await AttemptAsync(sa, "USE master;");
+                await RemoveAsync("agent-target");
+            }
+
+            foreach (var drop in (string[][])
+            [
+                ["ALTER DATABASE [agent-target] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;", "DROP DATABASE [agent-target];"],
+                ["DROP DATABASE [agent-target];"],
+                ["ALTER DATABASE [agent-target] SET OFFLINE WITH ROLLBACK IMMEDIATE;", "DROP DATABASE [agent-target];"],
+            ])
+            {
+                var (agent, files) = await DetachedBranchAsync("agent-target", "ordinary2");
+                await using var sa = await SaAsync();
+                await ModeAsync("440", PathsOf(files));
+                await sa.ExecuteAsync(AgentAccess.AttachStatement(agent.Name, files), CancellationToken.None);
+                await new LockedSetup(sa, agent).EnterAsync();
+                await sa.ExecuteAsync("USE master;", CancellationToken.None);
+                await using var other = await SaAsync();
+                output.WriteLine("after sa left, holding: " + string.Join("; ", await RowsAsync(other, holders)));
+                var results = new List<string>();
+                foreach (var statement in drop)
+                {
+                    results.Add($"{statement} -> {await AttemptAsync(other, statement)}");
+                }
+
+                output.WriteLine(string.Join(" | ", results) + "; databases left " + await other.ScalarAsync("SELECT COUNT(*) FROM sys.databases WHERE name = N'agent-target'", CancellationToken.None));
+                await RemoveAsync("agent-target");
+            }
+        }
+        finally
+        {
+            await AttemptSqlAsync("IF DB_ID(N'agent-target') IS NOT NULL ALTER DATABASE [agent-target] SET OFFLINE WITH ROLLBACK IMMEDIATE");
+            await RemoveAsync("agent-target");
+        }
+    }
+
+    private async Task AttemptSqlAsync(string sql)
+    {
+        await using var sa = await SaAsync();
+        await AttemptAsync(sa, sql);
     }
 
     /// <summary>The check refuses every image in which a login that enters as <c>guest</c> would have more than <c>public</c>.</summary>
