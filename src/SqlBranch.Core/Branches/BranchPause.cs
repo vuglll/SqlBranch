@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.ExceptionServices;
 using SqlBranch.Core.Engine;
 using SqlBranch.Core.Output;
 using SqlBranch.Core.Pools;
@@ -53,7 +54,7 @@ internal sealed class BranchPause(IEngineConnector connector, TimeProvider clock
         var name = "[" + database.Replace("]", "]]", StringComparison.Ordinal) + "]";
         var literal = "N'" + database.Replace("'", "''", StringComparison.Ordinal) + "'";
         var resource = "N'" + Resource(buildId).Replace("'", "''", StringComparison.Ordinal) + "'";
-        var milliseconds = (int)Math.Min(limit.TotalMilliseconds, int.MaxValue);
+        var milliseconds = (int)limit.TotalMilliseconds;
         return string.Create(CultureInfo.InvariantCulture, $"""
             SET NOCOUNT ON; SET LOCK_TIMEOUT 10000;
             DECLARE @r int, @result nvarchar(2000) = N'failed';
@@ -94,8 +95,18 @@ internal sealed class BranchPause(IEngineConnector connector, TimeProvider clock
         cancellationToken.ThrowIfCancellationRequested();
         var limit = request.Limit ?? PauseLimit.For(request.Mode, request.TotalBytes);
         var resource = Resource(request.BuildId);
+        var cancelled = new TaskCompletionSource();
+        using var registration = cancellationToken.Register(() => cancelled.TrySetResult());
+        using var copyCancellation = new CancellationTokenSource();
+        Attempt? attempt = null;
+        Task<int>? copying = null;
+        var released = false;
+        var normal = false;
+        var tooLate = false;
+        ExceptionDispatchInfo? failure = null;
+
         var pause = await connector.ConnectPauseAsync(endpoint, password, cancellationToken).ConfigureAwait(false);
-        await using (pause.ConfigureAwait(false))
+        try
         {
             var identity = await pause.IdentifyAsync(cancellationToken).ConfigureAwait(false);
             if (!await EngineLocks.TryTakeAsync(main, resource, cancellationToken).ConfigureAwait(false))
@@ -103,108 +114,136 @@ internal sealed class BranchPause(IEngineConnector connector, TimeProvider clock
                 throw Failed($"Could not take the lock that keeps branch {request.Database} paused, so writes were not paused. Run the command again.");
             }
 
-            var cancelled = new TaskCompletionSource();
-            using var registration = cancellationToken.Register(() => cancelled.TrySetResult());
-            using var copyCancellation = new CancellationTokenSource();
-
-            var attempt = new Attempt(main, identity, limit, clock);
+            attempt = new Attempt(main, identity, limit, clock, token => connector.ConnectAsync(endpoint, password, token));
             attempt.Batch = pause.RunToEndAsync(Batch(request.Database, request.BuildId, limit));
-            Task<int>? copying = null;
-            var released = false;
-            var normal = false;
             try
             {
                 if (await WaitForPauseAsync(attempt, request.Database, cancelled.Task, cancellationToken).ConfigureAwait(false))
                 {
-                    copying = CopyAsync(copy, copyCancellation.Token);
-                    await attempt.WaitAsync(attempt.Remaining, copying, attempt.Batch, cancelled.Task).ConfigureAwait(false);
-                    if (!copying.IsCompleted && !attempt.Batch.IsCompleted && !cancellationToken.IsCancellationRequested)
+                    // A client that was stopped can see the pause in an answer that is older than the limit.
+                    tooLate = attempt.LimitReached;
+                    if (!tooLate)
                     {
-                        await attempt.KillAsync().ConfigureAwait(false);
+                        copying = CopyAsync(copy, copyCancellation.Token);
+                        Observe(copying);
+                        await attempt.WaitAsync(attempt.Remaining, copying, attempt.Batch, cancelled.Task).ConfigureAwait(false);
                     }
                 }
 
+                if (attempt.Remaining == TimeSpan.Zero)
+                {
+                    await attempt.KillAsync().ConfigureAwait(false);
+                }
+
                 normal = copying is { IsCompletedSuccessfully: true, Result: 0 } && !attempt.Batch.IsCompleted &&
-                    !attempt.KillSent && !cancellationToken.IsCancellationRequested;
+                    !attempt.KillAttempted && !cancellationToken.IsCancellationRequested;
             }
             finally
             {
                 // Writes resume first; only then is the copy stopped. The batch itself is never cancelled.
-                released = await ReleaseAsync(main, resource).ConfigureAwait(false);
-                attempt.Released();
+                released = await attempt.ReleaseAsync(resource).ConfigureAwait(false);
                 await attempt.EndBatchAsync().ConfigureAwait(false);
-                if (copying is not null && !(normal && released))
-                {
-                    await StopAsync(copy, copying, copyCancellation).ConfigureAwait(false);
-                }
             }
+        }
+        catch (Exception ex)
+        {
+            failure = ExceptionDispatchInfo.Capture(ex);
+        }
 
-            // A cancel is final: nothing after it turns the attempt into a success.
-            if (cancellationToken.IsCancellationRequested)
+        // A batch can fail, or stay unanswered, with its session still open. Closing the connection ends the pause, so
+        // it comes before any wait for the worker.
+        try
+        {
+            await pause.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            if (attempt is null)
             {
-                throw new OperationCanceledException(
-                    $"The snapshot was cancelled, so the copy was discarded. Writes to branch {request.Database} go on.", cancellationToken);
+                failure ??= ExceptionDispatchInfo.Capture(ex);
             }
+            else
+            {
+                attempt.ConnectionFailure ??= ex;
+            }
+        }
 
-            if (attempt.KillSent || !attempt.Batch.IsCompleted)
-            {
-                throw Failed(attempt.Batch.IsCompleted
-                    ? $"The pause of branch {request.Database} did not end in time, so sqlbranch ended its own pausing session and discarded the copy. " +
-                      $"Check that writes to {request.Database} work and run the command again."
-                    : $"The pause of branch {request.Database} did not end in time, and its session {identity.SessionId} could not be ended. " +
-                      "Writes may still wait. See sys.dm_server_suspend_status, then run 'sqlbranch engine stop' and 'sqlbranch engine start', " +
-                      "or KILL the session after you checked that it is this one.");
-            }
+        var held = normal && released && attempt!.ConnectionFailure is null && attempt.Reply == Prefix + "held" &&
+            !cancellationToken.IsCancellationRequested;
+        if (copying is not null && !held)
+        {
+            await StopAsync(copy, copying, copyCancellation).ConfigureAwait(false);
+        }
 
-            var reply = attempt.Batch.IsCompletedSuccessfully ? attempt.Batch.Result : null;
-            if (attempt.ConnectionFailure is not null || reply is null || !reply.StartsWith(Prefix, StringComparison.Ordinal))
-            {
-                throw new SqlBranchException(ErrorCodes.OperationFailed,
-                    $"A connection to the engine failed while branch {request.Database} was paused, so the copy was discarded. Run the command again.",
-                    attempt.ConnectionFailure ?? attempt.Batch.Exception?.InnerException);
-            }
+        // A cancel is final: nothing after it turns the attempt into a success.
+        if (cancellationToken.IsCancellationRequested)
+        {
+            var outcome = attempt is null ? "Writes were not paused."
+                : attempt.EndConfirmed ? $"Writes to branch {request.Database} go on."
+                : Recovery(attempt.Identity);
+            throw new OperationCanceledException($"The snapshot was cancelled, so the copy was discarded. {outcome}", cancellationToken);
+        }
 
-            var result = reply[Prefix.Length..];
-            if (result == "limit")
-            {
-                throw Failed(PauseLimit.Message(request.Mode, request.TotalBytes, limit, request.Database));
-            }
+        failure?.Throw();
+        if (attempt!.KillSent || !attempt.Batch.IsCompleted)
+        {
+            throw Failed(attempt.EndConfirmed
+                ? $"The pause of branch {request.Database} did not end in time, so sqlbranch ended its own pausing session and discarded the copy. " +
+                  $"Check that writes to {request.Database} work and run the command again."
+                : $"The pause of branch {request.Database} did not end in time, so the copy was discarded. {Recovery(attempt.Identity)}");
+        }
 
-            if (result == "lost")
-            {
-                throw Failed($"The pause of branch {request.Database} was ended by another session, so the copy was discarded. " +
-                    "The other session was left alone. Run the command again.");
-            }
+        var reply = attempt.Reply;
+        if (attempt.ConnectionFailure is not null || reply is null || !reply.StartsWith(Prefix, StringComparison.Ordinal))
+        {
+            throw new SqlBranchException(ErrorCodes.OperationFailed,
+                $"A connection to the engine failed while branch {request.Database} was paused, so the copy was discarded. Run the command again.",
+                attempt.ConnectionFailure ?? attempt.Batch.Exception?.InnerException);
+        }
 
-            if (result.StartsWith(FailedPrefix + "5069 ", StringComparison.Ordinal))
-            {
-                throw await RefusedAsync(main, request.Database, changedSinceFirstCheck).ConfigureAwait(false);
-            }
+        var result = reply[Prefix.Length..];
+        if (result == "limit" || (result == "held" && tooLate))
+        {
+            throw Failed(PauseLimit.Message(request.Mode, request.TotalBytes, limit, request.Database));
+        }
 
-            if (result != "held")
-            {
-                throw Failed($"SQL Server could not pause writes to branch {request.Database}: {result}");
-            }
+        if (result == "lost")
+        {
+            throw Failed($"The pause of branch {request.Database} was ended by another session, so the copy was discarded. " +
+                "The other session was left alone. Run the command again.");
+        }
 
-            if (copying is { IsFaulted: true } or { IsCanceled: true })
-            {
-                await copying.ConfigureAwait(false);
-            }
+        if (result.StartsWith(FailedPrefix + "5069 ", StringComparison.Ordinal))
+        {
+            throw await RefusedAsync(main, request.Database, changedSinceFirstCheck).ConfigureAwait(false);
+        }
 
-            if (copying is { IsCompletedSuccessfully: true } && copying.Result != 0)
-            {
-                throw Failed(string.Create(CultureInfo.InvariantCulture,
-                    $"Copying the files of branch {request.Database} failed with exit code {copying.Result}, so the copy was discarded. Writes go on."));
-            }
+        if (result != "held")
+        {
+            throw Failed($"SQL Server could not pause writes to branch {request.Database}: {result}");
+        }
 
-            if (!(normal && released))
-            {
-                throw Failed($"The pause of branch {request.Database} did not end as expected, so the copy was discarded. Run the command again.");
-            }
+        if (copying is { IsFaulted: true } or { IsCanceled: true })
+        {
+            await copying.ConfigureAwait(false);
+        }
+
+        if (copying is { IsCompletedSuccessfully: true } && copying.Result != 0)
+        {
+            throw Failed(string.Create(CultureInfo.InvariantCulture,
+                $"Copying the files of branch {request.Database} failed with exit code {copying.Result}, so the copy was discarded. Writes go on."));
+        }
+
+        if (!held)
+        {
+            throw Failed($"The pause of branch {request.Database} did not end as expected, so the copy was discarded. Run the command again.");
         }
     }
 
     private static SqlBranchException Failed(string message) => new(ErrorCodes.OperationFailed, message);
+
+    private static string Recovery(PauseSessionId identity) => string.Create(CultureInfo.InvariantCulture,
+        $"That its session {identity.SessionId} ended could not be confirmed, so writes may still wait. See sys.dm_server_suspend_status, then run 'sqlbranch engine stop' and 'sqlbranch engine start', or KILL the session after you checked that it is this one.");
 
     /// <summary>
     /// Polls until the pause session holds the pause. It stops, and returns false, when the batch ends, the main session
@@ -213,33 +252,20 @@ internal sealed class BranchPause(IEngineConnector connector, TimeProvider clock
     private static async Task<bool> WaitForPauseAsync(Attempt attempt, string database, Task cancelled, CancellationToken cancellationToken)
     {
         var parameters = new Dictionary<string, object?> { ["database"] = database, ["session"] = attempt.Identity.SessionId };
-        while (!attempt.Batch.IsCompleted && !cancellationToken.IsCancellationRequested)
+        while (!attempt.Batch.IsCompleted && !cancellationToken.IsCancellationRequested && attempt.Remaining > TimeSpan.Zero)
         {
-            bool held;
-            try
+            var held = await attempt.HoldsAsync(parameters).ConfigureAwait(false);
+            if (held is null)
             {
-                held = Convert.ToInt32(
-                    await attempt.Main.ScalarAsync(HoldsSql, parameters, CancellationToken.None).ConfigureAwait(false),
-                    CultureInfo.InvariantCulture) > 0;
-            }
-            catch (Exception ex)
-            {
-                attempt.ConnectionFailure = ex;
                 return false;
             }
 
-            if (held)
+            if (held.Value)
             {
                 return !attempt.Batch.IsCompleted && !cancellationToken.IsCancellationRequested;
             }
 
             var remaining = attempt.Remaining;
-            if (remaining <= TimeSpan.Zero && !attempt.Batch.IsCompleted)
-            {
-                await attempt.KillAsync().ConfigureAwait(false);
-                return false;
-            }
-
             await attempt.WaitAsync(remaining < PollInterval ? remaining : PollInterval, attempt.Batch, cancelled).ConfigureAwait(false);
         }
 
@@ -249,34 +275,28 @@ internal sealed class BranchPause(IEngineConnector connector, TimeProvider clock
     private static async Task<int> CopyAsync(IPauseCopy copy, CancellationToken cancellationToken) =>
         await copy.RunAsync(cancellationToken).ConfigureAwait(false);
 
-    private static async Task<bool> ReleaseAsync(IEngineSession main, string resource)
+    /// <summary>Stops the worker, and waits for it for at most <see cref="StallGrace"/>.</summary>
+    private async Task StopAsync(IPauseCopy copy, Task<int> copying, CancellationTokenSource copyCancellation)
     {
+        // Each part runs whatever the others do: a callback of the cancel or the stop that throws skips none of them.
+        var shutdown = Task.WhenAll(copyCancellation.CancelAsync(), StopWorkerAsync(copy), copying);
+        Observe(shutdown);
         try
         {
-            var result = await main.ScalarAsync(EngineLocks.ReleaseSql,
-                new Dictionary<string, object?> { [EngineLocks.ResourceParameter] = resource }, CancellationToken.None).ConfigureAwait(false);
-            return Convert.ToInt32(result, CultureInfo.InvariantCulture) == 0;
-        }
-        catch (Exception)
-        {
-            // A main session that failed has lost the lock anyway; the batch then ends without a normal release.
-            return false;
-        }
-    }
-
-    private static async Task StopAsync(IPauseCopy copy, Task<int> copying, CancellationTokenSource copyCancellation)
-    {
-        await copyCancellation.CancelAsync().ConfigureAwait(false);
-        try
-        {
-            await copy.StopAsync().ConfigureAwait(false);
-            await copying.ConfigureAwait(false);
+            await shutdown.WaitAsync(StallGrace, clock).ConfigureAwait(false);
         }
         catch (Exception)
         {
             // The reason the copy is discarded is reported; the copy keeps its own record of what it could not remove.
         }
     }
+
+    private static async Task StopWorkerAsync(IPauseCopy copy) => await copy.StopAsync().ConfigureAwait(false);
+
+    /// <summary>A task that is given up on may fail later; its failure has been reported already, or says nothing new.</summary>
+    private static void Observe(Task task) =>
+        _ = task.ContinueWith(static failed => _ = failed.Exception, CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
 
     /// <summary>
     /// 5069 is a general failure of <c>ALTER DATABASE</c>, so the client looks once before it words the message.
@@ -298,19 +318,34 @@ internal sealed class BranchPause(IEngineConnector connector, TimeProvider clock
             : $"SQL Server refused to pause branch {database} (error 5069). A backup or another ALTER DATABASE of it is probably running.");
     }
 
-    /// <summary>The state of one pause: the running batch, and when it counts as stalled.</summary>
-    private sealed class Attempt(IEngineSession main, PauseSessionId identity, TimeSpan limit, TimeProvider clock)
+    /// <summary>
+    /// The state of one pause: the running batch, when it counts as stalled, and the commands that watch and end it.
+    /// Every command has a time limit of its own, so none can hold the watchdog back.
+    /// </summary>
+    private sealed class Attempt(IEngineSession main, PauseSessionId identity, TimeSpan limit, TimeProvider clock,
+        Func<CancellationToken, Task<IEngineSession>> connectControl)
     {
         private readonly long _started = clock.GetTimestamp();
         private TimeSpan? _released;
 
-        public IEngineSession Main { get; } = main;
+        /// <summary>A command on the main session was given up on: the session may still be running it.</summary>
+        private bool _mainLost;
 
         public PauseSessionId Identity { get; } = identity;
 
         public Task<string?> Batch { get; set; } = null!;
 
+        public string? Reply => Batch.IsCompletedSuccessfully ? Batch.Result : null;
+
+        public bool KillAttempted { get; private set; }
+
         public bool KillSent { get; private set; }
+
+        /// <summary>True when the pause session is known to be gone: it answered, or it ended after our <c>KILL</c>.</summary>
+        public bool EndConfirmed =>
+            Reply?.StartsWith(Prefix, StringComparison.Ordinal) == true || (KillSent && Batch.IsCompleted);
+
+        public bool LimitReached => Elapsed >= limit;
 
         public Exception? ConnectionFailure { get; set; }
 
@@ -335,8 +370,6 @@ internal sealed class BranchPause(IEngineConnector connector, TimeProvider clock
             }
         }
 
-        public void Released() => _released = Elapsed;
-
         /// <summary>Waits for one of the tasks for at most <paramref name="wait"/>.</summary>
         public async Task WaitAsync(TimeSpan wait, params Task[] tasks)
         {
@@ -351,20 +384,90 @@ internal sealed class BranchPause(IEngineConnector connector, TimeProvider clock
             await timer.CancelAsync().ConfigureAwait(false);
         }
 
-        /// <summary>
-        /// Ends the pause session with <c>KILL</c> from the main session, when session id and login time are still its own.
-        /// </summary>
-        public async Task KillAsync()
+        /// <summary>Asks whether the pause session holds the pause; null when the main session did not answer.</summary>
+        public async Task<bool?> HoldsAsync(IReadOnlyDictionary<string, object?> parameters)
         {
             try
             {
-                var sent = await Main.ScalarAsync(KillSql(Identity.SessionId),
-                    new Dictionary<string, object?> { ["login"] = Identity.LoginTime }, CancellationToken.None).ConfigureAwait(false);
-                KillSent |= Convert.ToInt32(sent, CultureInfo.InvariantCulture) == 1;
+                var remaining = Remaining;
+                var count = await OnMainAsync(token => main.ScalarAsync(HoldsSql, parameters, token),
+                    remaining < StallGrace ? remaining : StallGrace).ConfigureAwait(false);
+                return Convert.ToInt32(count, CultureInfo.InvariantCulture) > 0;
             }
             catch (Exception ex)
             {
-                // The session can end by itself just before; a main session that failed cannot end it.
+                ConnectionFailure ??= ex;
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Releases the lock the batch waits for, and returns true when the engine acknowledged it. The 10 s after the
+        /// release count from before it is sent.
+        /// </summary>
+        public async Task<bool> ReleaseAsync(string resource)
+        {
+            _released = Elapsed;
+            if (_mainLost)
+            {
+                return false;
+            }
+
+            try
+            {
+                var result = await OnMainAsync(token => main.ScalarAsync(EngineLocks.ReleaseSql,
+                    new Dictionary<string, object?> { [EngineLocks.ResourceParameter] = resource }, token),
+                    // Past the deadline the KILL has been sent already, and the release still gets its turn.
+                    Remaining > TimeSpan.Zero ? Remaining : StallGrace).ConfigureAwait(false);
+                return Convert.ToInt32(result, CultureInfo.InvariantCulture) == 0;
+            }
+            catch (Exception ex)
+            {
+                // A main session that failed has lost the lock anyway; the batch then ends without a normal release.
+                ConnectionFailure ??= ex;
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Ends the pause session with <c>KILL</c> when session id and login time are still its own: from the main session,
+        /// or from a new connection when the main session cannot be used. Once, and only while the batch has not answered.
+        /// </summary>
+        public async Task KillAsync()
+        {
+            if (KillAttempted || Batch.IsCompleted)
+            {
+                return;
+            }
+
+            KillAttempted = true;
+            if (!_mainLost)
+            {
+                try
+                {
+                    KillSent = Killed(await OnMainAsync(token => KillOnAsync(main, token), StallGrace).ConfigureAwait(false));
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    ConnectionFailure ??= ex;
+                }
+            }
+
+            try
+            {
+                KillSent = Killed(await BoundedAsync(async token =>
+                {
+                    var control = await connectControl(token).ConfigureAwait(false);
+                    await using (control.ConfigureAwait(false))
+                    {
+                        return await KillOnAsync(control, token).ConfigureAwait(false);
+                    }
+                }, StallGrace).ConfigureAwait(false));
+            }
+            catch (Exception ex)
+            {
+                // The session can end by itself just before; an engine that cannot be reached cannot end it.
                 ConnectionFailure ??= ex;
             }
         }
@@ -372,20 +475,49 @@ internal sealed class BranchPause(IEngineConnector connector, TimeProvider clock
         /// <summary>Waits for the batch to answer, and ends its session when it has stalled.</summary>
         public async Task EndBatchAsync()
         {
+            Observe(Batch);
             await WaitAsync(Remaining, Batch).ConfigureAwait(false);
             if (!Batch.IsCompleted)
             {
-                if (!KillSent)
-                {
-                    await KillAsync().ConfigureAwait(false);
-                }
-
+                await KillAsync().ConfigureAwait(false);
                 await WaitAsync(StallGrace, Batch).ConfigureAwait(false);
             }
+        }
 
-            // Whatever a batch that is still not answered ends with later has been reported already.
-            _ = Batch.ContinueWith(static task => _ = task.Exception, CancellationToken.None,
-                TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+        private static bool Killed(object? answer) => Convert.ToInt32(answer, CultureInfo.InvariantCulture) == 1;
+
+        private Task<object?> KillOnAsync(IEngineSession session, CancellationToken token) =>
+            session.ScalarAsync(KillSql(Identity.SessionId), new Dictionary<string, object?> { ["login"] = Identity.LoginTime }, token);
+
+        private async Task<object?> OnMainAsync(Func<CancellationToken, Task<object?>> run, TimeSpan timeout)
+        {
+            try
+            {
+                return await BoundedAsync(run, timeout).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                _mainLost = true;
+                throw;
+            }
+        }
+
+        /// <summary>Runs a command and gives it up after <paramref name="timeout"/>, also one that ignores its token.</summary>
+        private async Task<object?> BoundedAsync(Func<CancellationToken, Task<object?>> run, TimeSpan timeout)
+        {
+            using var cancellation = new CancellationTokenSource();
+            var command = run(cancellation.Token);
+            Observe(command);
+            try
+            {
+                return await command.WaitAsync(timeout, clock).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                // Not awaited: cancelling a command of a dead connection can block too.
+                Observe(cancellation.CancelAsync());
+                throw;
+            }
         }
     }
 }

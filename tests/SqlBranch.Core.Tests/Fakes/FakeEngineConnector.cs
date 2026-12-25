@@ -120,6 +120,14 @@ internal sealed partial class FakeEngineConnector : IEngineConnector
 
     public Func<string, IReadOnlyList<object?[]>>? QueryHandler { get; set; }
 
+    /// <summary>
+    /// A scalar query or lock release that does not answer at once: when it returns a task, the statement is that task.
+    /// </summary>
+    public Func<string, Task<object?>?>? Stall { get; set; }
+
+    /// <summary>Runs when a pause session is disposed.</summary>
+    public Func<ValueTask>? OnPauseDispose { get; set; }
+
     /// <summary>What <c>sp_releaseapplock</c> returns.</summary>
     public int ReleaseResult { get; set; }
 
@@ -156,7 +164,7 @@ internal sealed partial class FakeEngineConnector : IEngineConnector
         public ValueTask DisposeAsync()
         {
             owner.PauseSessionsDisposed++;
-            return ValueTask.CompletedTask;
+            return owner.OnPauseDispose?.Invoke() ?? ValueTask.CompletedTask;
         }
     }
 
@@ -189,6 +197,11 @@ internal sealed partial class FakeEngineConnector : IEngineConnector
         {
             owner.Statements.Add(sql);
             owner.Parameters.Add(new Dictionary<string, object?>(parameters));
+            if (owner.Stall?.Invoke(sql) is { } stalled)
+            {
+                return stalled;
+            }
+
             if (sql.Contains("APPLOCK_TEST", StringComparison.Ordinal))
             {
                 // Looks at the lock and never takes it: 1 when it could be granted, 0 when another session holds it.

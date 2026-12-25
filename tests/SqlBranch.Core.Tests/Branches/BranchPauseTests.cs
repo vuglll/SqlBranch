@@ -316,7 +316,8 @@ public class BranchPauseTests
 
         var error = await world.FailsAsync();
 
-        Assert.Equal(TimeSpan.FromSeconds(40), world.Clock.Elapsed);
+        // Taken at the KILL: the wait for the worker afterwards moves the fake clock, or does not, as its threads run.
+        Assert.Equal([TimeSpan.FromSeconds(40)], world.KilledAt);
         Assert.Contains("did not end in time", error.Message, StringComparison.Ordinal);
         Assert.Equal(["take", "batch", "poll", "copy", "kill", "release", "stop"], world.Events);
         world.AssertNothingLeft();
@@ -331,8 +332,152 @@ public class BranchPauseTests
         var error = await world.FailsAsync();
 
         Assert.Equal(ErrorCodes.OperationFailed, error.Code);
-        Assert.Contains("could not be ended", error.Message, StringComparison.Ordinal);
+        Assert.Contains("could not be confirmed", error.Message, StringComparison.Ordinal);
         Assert.Single(world.Kills);
+        world.AssertNothingLeft();
+    }
+
+    /// <summary>A test that waits for a statement that never answers fails instead of hanging.</summary>
+    private static Task WithinAsync(Task task) => task.WaitAsync(TimeSpan.FromSeconds(10));
+
+    [Fact]
+    public async Task A_poll_that_does_not_answer_is_given_up_and_the_kill_uses_a_new_connection()
+    {
+        var world = new PauseWorld { OnRelease = null, KillSends = true };
+        world.Engine.Stall = sql => sql == BranchPause.HoldsSql ? new TaskCompletionSource<object?>().Task : null;
+
+        var run = world.RunAsync();
+        await Assert.ThrowsAsync<SqlBranchException>(() => WithinAsync(run));
+
+        Assert.Single(world.Kills);
+        Assert.Equal(2, world.Engine.SessionsOpened);
+        Assert.True(world.Clock.Elapsed <= TimeSpan.FromSeconds(40), $"{world.Clock.Elapsed}");
+        Assert.DoesNotContain("release", world.Events);
+        Assert.Equal(1, world.Engine.PauseSessionsDisposed);
+    }
+
+    [Fact]
+    public async Task A_release_that_does_not_answer_is_killed_10_s_after_it_was_sent()
+    {
+        var world = new PauseWorld { OnRelease = null, KillSends = true };
+        world.Engine.Stall = sql => sql == EngineLocks.ReleaseSql ? new TaskCompletionSource<object?>().Task : null;
+
+        var run = world.RunAsync();
+        var error = await Assert.ThrowsAsync<SqlBranchException>(() => WithinAsync(run));
+
+        Assert.Equal(TimeSpan.FromSeconds(10), world.Clock.Elapsed);
+        Assert.Single(world.Kills);
+        Assert.Equal(2, world.Engine.SessionsOpened);
+        Assert.Contains("ended its own pausing session", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_main_session_that_died_leaves_the_kill_to_a_new_connection()
+    {
+        var world = new PauseWorld { OnRelease = null, KillSends = true, PollFailure = new InvalidOperationException("The connection was lost.") };
+        world.DeadMain = true;
+
+        var error = await world.FailsAsync();
+
+        Assert.Contains("ended its own pausing session", error.Message, StringComparison.Ordinal);
+        Assert.Single(world.Kills);
+        Assert.Equal(2, world.Engine.SessionsOpened);
+    }
+
+    [Fact]
+    public async Task The_pause_session_is_closed_before_the_worker_is_stopped()
+    {
+        var world = new PauseWorld();
+        world.Engine.OnPauseDispose = () =>
+        {
+            world.Events.Add("close");
+            return ValueTask.CompletedTask;
+        };
+        // The batch fails with its session still open, and the worker never ends.
+        world.OnRelease = () => world.Reply.SetException(new EngineSqlException("refused", [102], 15));
+        world.Copy.OnRun = () => Task.FromResult(1);
+        world.Copy.OnStop = () => new TaskCompletionSource().Task;
+
+        var run = world.RunAsync();
+        await Assert.ThrowsAsync<SqlBranchException>(() => WithinAsync(run));
+
+        Assert.Equal(["take", "batch", "poll", "copy", "release", "close", "stop"], world.Events);
+    }
+
+    [Fact]
+    public async Task A_worker_that_cannot_be_stopped_does_not_hold_the_command()
+    {
+        var world = new PauseWorld();
+        var never = new TaskCompletionSource<int>();
+        world.Copy.OnRun = () =>
+        {
+            world.Answer("sqlbranch pause limit");
+            return never.Task;
+        };
+        world.Copy.OnStop = () => throw new InvalidOperationException("The worker could not be reached.");
+
+        var run = world.RunAsync();
+        var error = await Assert.ThrowsAsync<SqlBranchException>(() => WithinAsync(run));
+
+        Assert.Contains("copy limit", error.Message, StringComparison.Ordinal);
+        Assert.Equal(TimeSpan.FromSeconds(10), world.Clock.Elapsed);
+    }
+
+    [Fact]
+    public async Task A_cancel_while_the_pause_session_closes_is_still_a_cancel()
+    {
+        var world = new PauseWorld();
+        world.Engine.OnPauseDispose = () =>
+        {
+            world.Cancellation.Cancel();
+            return ValueTask.CompletedTask;
+        };
+
+        var error = await Assert.ThrowsAsync<OperationCanceledException>(world.RunAsync);
+
+        Assert.Contains("Writes to branch dev1 go on.", error.Message, StringComparison.Ordinal);
+        Assert.Contains("stop", world.Events);
+    }
+
+    [Fact]
+    public async Task A_cancel_whose_kill_does_not_work_says_how_to_recover()
+    {
+        var world = new PauseWorld { Holds = false, OnRelease = null, KillSends = false };
+        world.OnPoll = world.Cancellation.Cancel;
+
+        var error = await Assert.ThrowsAsync<OperationCanceledException>(world.RunAsync);
+
+        Assert.DoesNotContain("go on", error.Message, StringComparison.Ordinal);
+        Assert.Contains("sqlbranch engine stop", error.Message, StringComparison.Ordinal);
+        Assert.Contains("KILL the session", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_poll_answered_before_the_client_stopped_starts_no_copy_after_the_limit()
+    {
+        var world = new PauseWorld();
+        // The client is stopped between the engine's answer to the poll and reading it; the batch's answer is still on its way.
+        world.OnPoll = () => world.Clock.Advance(TimeSpan.FromSeconds(31));
+        world.OnRelease = () => world.Answer("sqlbranch pause limit");
+
+        var error = await world.FailsAsync();
+
+        Assert.Contains("copy limit", error.Message, StringComparison.Ordinal);
+        Assert.Equal(["take", "batch", "poll", "release"], world.Events);
+        world.AssertNothingLeft();
+    }
+
+    [Fact]
+    public async Task A_huge_copy_has_one_limit_for_the_batch_the_clock_and_the_message()
+    {
+        var world = new PauseWorld { Request = new PauseRequest("dev1", "7f3a", long.MaxValue, CloneMode.Copy) };
+        world.OnRelease = () => world.Answer("sqlbranch pause limit");
+
+        var error = await world.FailsAsync();
+
+        Assert.Contains("@LockTimeout = 2147483000;", world.Batch, StringComparison.Ordinal);
+        Assert.Contains("copy limit of 2147483 s", error.Message, StringComparison.Ordinal);
+        Assert.Equal(PauseLimit.Maximum, PauseLimit.For(CloneMode.Copy, long.MaxValue));
         world.AssertNothingLeft();
     }
 
@@ -358,6 +503,8 @@ public class BranchPauseTests
 
         public Func<Task<int>>? OnRun { get; set; }
 
+        public Func<Task>? OnStop { get; set; }
+
         public Task<int> UntilStopped() => _stopped.Task;
 
         public Task<int> RunAsync(CancellationToken cancellationToken)
@@ -370,7 +517,7 @@ public class BranchPauseTests
         {
             events.Add("stop");
             _stopped.TrySetResult(137);
-            return Task.CompletedTask;
+            return OnStop?.Invoke() ?? Task.CompletedTask;
         }
     }
 
@@ -407,6 +554,8 @@ public class BranchPauseTests
 
         public List<object?> Kills { get; } = [];
 
+        public List<TimeSpan> KilledAt { get; } = [];
+
         public FakeCopy Copy { get; }
 
         public TaskCompletionSource<string?> Reply { get; } = new();
@@ -424,6 +573,9 @@ public class BranchPauseTests
         public bool KillSends { get; init; }
 
         public Exception? PollFailure { get; init; }
+
+        /// <summary>Every statement of the first main session fails, as on a connection that is gone.</summary>
+        public bool DeadMain { get; set; }
 
         public Action? OnBatch { get; set; }
 
@@ -479,7 +631,12 @@ public class BranchPauseTests
             }
 
             Assert.Equal(BranchPause.KillSql(57), sql);
+            if (DeadMain && Engine.SessionsOpened == 1)
+            {
+                throw new InvalidOperationException("The connection was lost.");
+            }
             Kills.Add(parameters["login"]);
+            KilledAt.Add(Clock.Elapsed);
             Events.Add("kill");
             if (KillSends)
             {
