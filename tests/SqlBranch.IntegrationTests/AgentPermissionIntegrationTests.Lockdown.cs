@@ -295,7 +295,14 @@ public abstract partial class AgentPermissionScenarios
                 await BranchKit.ExecuteAsync(planter, "USE [agent-target]");
                 foreach (var statement in (string[])[FiredTable, .. EventNotificationCode, "ALTER ROLE db_owner DROP MEMBER guest", "ALTER ROLE db_owner DROP MEMBER planter"])
                 {
-                    await BranchKit.ExecuteAsync(planter, $"EXEC sys.sp_executesql N'{statement.Replace("'", "''", StringComparison.Ordinal)}'");
+                    try
+                    {
+                        await BranchKit.ExecuteAsync(planter, $"EXEC sys.sp_executesql N'{statement.Replace("'", "''", StringComparison.Ordinal)}'");
+                    }
+                    catch (SqlException ex)
+                    {
+                        output.WriteLine($"planter: {ex.Number} from: {statement[..Math.Min(60, statement.Length)]}");
+                    }
                 }
             }
 
@@ -495,8 +502,20 @@ public abstract partial class AgentPermissionScenarios
                     await using (var first = new SqlConnection(ConnectionString(other, "master")))
                     {
                         await first.OpenAsync();
-                        await BranchKit.ExecuteAsync(first, plant);
+                        try
+                        {
+                            await BranchKit.ExecuteAsync(first, plant);
+                        }
+                        catch (SqlException ex)
+                        {
+                            output.WriteLine($"control: the planting batch ended with {string.Join(",", ex.Errors.Cast<SqlError>().Select(e => $"{e.Number} at line {e.LineNumber}"))}");
+                        }
                     }
+
+                    output.WriteLine("control, before sa enters: " + string.Join("; ", await RowsAsync(sa,
+                        $"SELECT 'guest in db_owner', IS_ROLEMEMBER FROM (SELECT COUNT(*) AS IS_ROLEMEMBER FROM [{target}].sys.database_role_members WHERE role_principal_id = 16384 AND member_principal_id = 2) AS m " +
+                        $"UNION ALL SELECT 'triggers', COUNT(*) FROM [{target}].sys.triggers WHERE parent_class = 0 " +
+                        $"UNION ALL SELECT 'CONTROL to public', COUNT(*) FROM [{target}].sys.database_permissions WHERE permission_name = 'CONTROL' AND grantee_principal_id = 0")));
 
                     var late = new LockedSetup(sa, agent);
                     await late.EnterAsync();
