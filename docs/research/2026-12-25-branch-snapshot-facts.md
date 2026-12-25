@@ -5,8 +5,10 @@ runs were made on 2026-12-25.
 
 **Answer.** A branch does not have to be detached or taken offline.
 `ALTER DATABASE ... SET SUSPEND_FOR_SNAPSHOT_BACKUP = ON` pauses its writes for
-well under a second on a thin pool. Connections and open transactions survive,
-and the branch resumes by itself when the client dies or the engine restarts.
+under a second on a thin pool. Connections and open transactions survive, and the
+branch resumes by itself when the client dies or the engine restarts. A client that
+hangs would keep the pause, so the engine has to end it: see "A limit that the
+engine enforces".
 
 **Test setup.** Docker Desktop on an Apple Silicon Mac (Engine VM: 10 CPUs, 7.7
 GiB), SQL Server under x86-64 emulation, so times are not those of a Linux host.
@@ -40,7 +42,14 @@ A clone is consistent when no id is in only one of the two tables.
 
 Plain `FOR ATTACH` of files cloned during the freeze is therefore supported by
 two documented statements put together, but no page describes exactly that
-combination. The runs below and task 1.5 of the change cover it.
+combination. The runs below and task 2.6 of the change cover it.
+
+- [Delayed durability](https://learn.microsoft.com/en-us/sql/relational-databases/logs/control-transaction-durability):
+  such a commit is reported before its log is on disk. It can be lost in a crash and
+  also in a planned restart. A later fully durable commit in the same database, or
+  `sp_flush_log`, makes it durable.
+- [Moving a TDE database](https://learn.microsoft.com/en-us/sql/relational-databases/security/encryption/move-a-tde-protected-database-to-another-sql-server):
+  the target server needs the certificate or key that opens the database encryption key.
 
 ## Three ways to get consistent files
 
@@ -82,9 +91,9 @@ and Service Broker off, owner `sa`.
 | `KILL` of its session | Resumed |
 | Client disconnects | Resumed |
 | Engine container killed during the freeze (2022) | After `engine start` the branch is online, writable, and the last committed row is there |
-| Client process stopped with SIGSTOP for 20 s | **Stays frozen** until the client goes on or dies |
+| Client process stopped with SIGSTOP for 20 s | **Stays frozen** until the client goes on or dies, unless the engine has a limit (below) |
 | Another `sa` session runs `SUSPEND_FOR_SNAPSHOT_BACKUP = OFF` | **Resumed, and the first session is not told.** It has to look in `sys.dm_server_suspend_status` |
-| Freeze while a `BACKUP` of the branch runs | Fails at once with error 3081 |
+| Freeze while a `BACKUP` of the branch runs | Fails at once with error 3081, the same as for a branch that is frozen already |
 | Freeze of an offline branch | Fails with error 5069 |
 | Freeze of a read-only or single-user branch, or one with a database snapshot | Works |
 | No free block in the pool (2025) | `cp` fails, the branch resumes, stays online and readable |
@@ -96,6 +105,73 @@ and Service Broker off, owner `sa`.
 One more result speaks against closing the branch: on the full pool,
 `teardown` could not switch a database to single-user, because the engine
 "could not restart" it. A database that is closed on a full pool may not open again.
+
+## A limit that the engine enforces
+
+Second round of runs, with a small throwaway C# program on Microsoft.Data.SqlClient
+7.1.2 (`Pooling = false`, `ConnectRetryCount = 0`) on the Mac, same two versions. One
+batch does the freeze, then waits with `sp_getapplock` and a lock timeout for a lock
+that a second session of the client holds, then checks that it still owns the freeze.
+It ends with `RAISERROR(..., 20, 1) WITH LOG`, which ends the session and so the freeze.
+
+| Case | 2022 | 2025 |
+|---|---|---|
+| Client releases the lock after 1 s | Resumed 14 ms later | Resumed 30 ms later |
+| Client does nothing, limit 2 s | Resumed after 2.0 s | Resumed after 2.0 s |
+| SIGSTOP of the client, limit 10 s, a write that started after about 3 s | Write done after 7.0 s | 7.2 s |
+| Engine cut from its network, limit 10 s, a write that started after about 5 s | Write done after 5.1 s | 5.3 s |
+| Already frozen by another session | Error 3081 and 5069; the other freeze stays | Same |
+| Another session ends our freeze and starts its own | Our batch reports "lost"; the other freeze stays | Same |
+| `engine stop` during the freeze | Stops in 3.5 s; online after the start, committed row kept | 4.1 s, same |
+
+`docker network disconnect` was used for the cut, so the client saw no reset. A
+client that comes back can still release its lock after the limit; that release
+succeeds. Only the answer of the batch says whether the limit was reached.
+
+Ending the batch with `SUSPEND_FOR_SNAPSHOT_BACKUP = OFF` also worked, but `OFF` ends
+the freeze of any session. Each end by severity 20 writes to the error log:
+
+```
+Error: 50000, Severity: 20, State: 1.
+sqlbranch pause held rc 1
+```
+
+**DDL triggers**, the same on both versions:
+
+| Trigger | During the freeze |
+|---|---|
+| Database trigger for `DDL_DATABASE_LEVEL_EVENTS` | Does not fire |
+| Server trigger for `ALTER_DATABASE` that writes to `master` | Fires, no harm |
+| Server trigger that raises an error | The statement fails, but the branch **is frozen**, until the session ends |
+| Server trigger that writes to the frozen branch | The batch **hangs and passes its limit**: still frozen 9 s after the start with a limit of 4 s. `KILL` of the session freed it |
+
+`sys.server_trigger_events` lists `ALTER_DATABASE` also for a trigger on the group
+`DDL_SERVER_LEVEL_EVENTS`.
+
+**Reads.** An `UPDATE` waited with `WRITELOG`. Reading another row took 0 ms. Reading
+the same row waited until the freeze ended (8.4 s), on both versions, with
+READ_COMMITTED_SNAPSHOT off.
+
+## Attach, seal and backups
+
+One more copy per version, taken with four writers that insert pairs on two data files,
+and one open transaction. It had written 70 MB of log on 2022 and 1.8 GB on 2025.
+
+- No unpaired id in 128,341 (2022) and 69,075 (2025) pairs, nothing of the open
+  transaction, `CHECKDB` clean. The transaction committed afterwards. The freeze
+  started within 0.5 s and 0.9 s of the start of the client.
+- Attach with all files: 4.5 s and 13.5 s. The time is mostly the rollback.
+- Attach without naming the second data file: error 5120 for
+  `/pool/branches/dev1/data/two.ndf`, **the file of the source branch**.
+- SIMPLE, checkpoint, detach, log moved away, `ATTACH_REBUILD_LOG`, FULL again: works
+  on both, `CHECKDB` clean.
+- In the copy: TRUSTWORTHY and Service Broker off, both still on in the source; the
+  database user is there; the DDL trigger of the copy wrote no row during attach, seal
+  and (2025) a renamed file. A server trigger saw `CREATE_DATABASE` and `ALTER_DATABASE`.
+- A full backup before and a differential backup after the copy restored together. The
+  only backups in `msdb` were the ones the test made itself.
+- TDE: `sys.dm_database_encryption_keys` has a row for the database. It also has one for
+  `tempdb`, which has to be ignored.
 
 ## Copy mode
 
@@ -110,21 +186,18 @@ the branch would be closed for the same time.
 - `BranchRecord` and `ImageManifest` ignore unknown JSON fields when read; 0.2.2
   `BranchRecord` has no strict option either.
 - 0.2.2 `image list` shows `-` as the source of an image with an unknown `sourceType`.
-- `pool upgrade`, `branch reset`, `image prune` and the image lists bind a branch
-  without a recorded base by comparing its `createdAt` with the image's `builtAt`.
-  A copy of a branch has a later `createdAt`, so it would be bound to a newer image
-  than its source.
-- `pool upgrade` waits for the lock of every branch that existed when it started.
+- `ImageImporter` stops a worker in the container by its process id, and waits for it.
+- `ImageCommands.Describe` has no text for a source type other than scripts, BACPAC or backup.
 
 ## Not verified
 
 | Fact | Settled by |
 |---|---|
-| Times and behavior on native x86-64 Linux, and with a 50 GB branch | Task 4.1, 4.2 |
-| Rebuilding the log of a clone on 2025 (not run) | Task 1.5 |
-| `plain` pool with real copies | Task 1.5 |
-| Encrypted (TDE) databases, change data capture, full-text indexes | Not tested, not claimed |
-| Full disk during the attach of a clone | Task 1.4 |
+| Times and behavior on native x86-64 Linux, and with a 50 GB branch | Tasks 4.1, 4.2 |
+| SIGSTOP and a cut network during a real copy; `plain` pool | Tasks 1.6, 2.6 |
+| Full disk during the attach of a clone | Task 2.7 |
+| Change data capture, full-text indexes | Not tested, not claimed |
+| Loss of commits with delayed durability in a copy | Not tested; the change does not promise them |
 
-All containers, the pool files and the empty pool folder of these runs were
+In both rounds the containers, the pool files and the empty pool folder of these runs were
 removed. No other container, volume or pool was touched.

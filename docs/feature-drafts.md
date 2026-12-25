@@ -254,19 +254,60 @@ Re-check that `sudo mount -o loop` still works on hosted runners.
 
 ## F6 `add-branch-snapshots` (0.3)
 
-**Why.** "Save this state" and "branch from my branch" make branches feel like
-git.
+**Why.** "Save this state" makes branches feel like git.
 
-**Behavior sketch.**
-- `branch snapshot <branch> --as <image>` seals the branch's current state as
-  a new image. The branch is briefly detached, cloned, and re-attached.
-- `branch create <name> --from-branch <branch>` is a snapshot plus a create.
-- Image manifests record their parent.
+**Proposed 2026-12-25** as `openspec/changes/add-branch-snapshots`. That change is now
+the source: `branch snapshot <branch> --as <image>`, and image manifests that record
+their parent. Its writes are paused; the branch is not detached. `--from-branch`
+moved to the next draft.
 
 **Needs first.** 0.1 archived.
 
-**Verify before proposing.** Detach and re-attach time on a large database
-with open connections.
+---
+
+## F6a `add-branch-from-branch` (0.3)
+
+**Why.** "Branch from my branch" in one step. Since F6 a user gets the same with
+`branch snapshot dev1 --as tmp` and `branch create dev2 --from tmp`, but has to remove
+the image later.
+
+**Behavior sketch.**
+- `branch create <name> --from-branch <branch>` clones the files of the branch directly.
+  No image is made, also not a hidden one.
+- The new branch gets the base of its source (`image`, `imageVersion`, `baseKnown`), so
+  `image prune` keeps that version. Labels, time limit and `--copy` are not inherited.
+- `branch reset` returns it to the original image, not to the source branch. The output
+  of the create says so. For a reset to the copied state, take a snapshot.
+- `--from-branch` with `--from` or `--copy`, or with its own name, exits 2. `defaultImage`
+  is not used. `requireThin` applies. JSON gets `branch.sourceBranch`.
+
+**Known problems to solve** (from the reviews of F6, 2026-12-25).
+- **A copy process that outlives its client.** The folder of a branch has a name that can
+  be used again. After a cancel and a retry of `dev2`, the old `cp` could write into the
+  new folder. Clone into a folder of its own per attempt, and move it only after the
+  worker ended and the pause check passed. `status` must list abandoned attempts. Test: a
+  cancel between two files, then the same name at once.
+- **Records without a base** (pool format 1, or written by 0.2.x). They are bound later by
+  comparing `createdAt` with the image's `builtAt`. The copy is newer than its source, so
+  it could be bound to an image built after the source. Idea: a field `baseCreatedAt`,
+  used by `PoolUpgrader`, `BranchResetter`, `ImagePruner` and both places in `ImageCatalog`.
+- **Reset on format 1.** A reset loads the image of that moment, so it must also set
+  `baseCreatedAt`, or a later upgrade marks the base as unknown. 0.2.3 drops the field on
+  a reset but keeps the old `createdAt`: then the base is unknown, which is safe and has to
+  be documented. Keep the real `createdAt`. Test: copy, reset (also with 0.2.3), upgrade.
+- **Handing over the base.** Hold the lock of the source until the new record is written.
+  Test with an `image prune` that scans meanwhile, a new version, and the removal of the
+  source right after: the new branch must still reset to the old version. A shared catalog
+  lock while the record is written, as in create and reset, may be simpler.
+- **Lock conflicts.** A busy source is `operation_failed`, a taken name is `branch_exists`.
+  Test both orders.
+- A source whose image was removed can still be copied; `branch reset` of the copy then
+  fails with `image_not_found`.
+
+**Needs first.** `add-branch-snapshots` archived (the pause and its checks).
+
+**Verify before proposing.** That a one-step command is still wanted once snapshots are
+in use. How 0.2.3 treats a record with `baseCreatedAt`.
 
 ---
 

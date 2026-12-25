@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Snapshot a branch
-`sqlbranch branch snapshot <branch> --as <image>` SHALL seal the committed data of the branch as a new image with the given name, and SHALL leave the branch online with its data. Later changes in the branch MUST NOT change the image.
+`sqlbranch branch snapshot <branch> --as <image>` SHALL seal the data of the branch as a new image with the given name, and SHALL leave the branch online with its data. Later changes in the branch MUST NOT change the image.
 
 #### Scenario: Save a state and branch from it
 - **WHEN** the clone mode is `thin` or `copy`, branch `dev1` of image `shop` got a new table `dbo.extra` with 3 rows, and the user runs `sqlbranch branch snapshot dev1 --as shop-extra`
@@ -16,188 +16,199 @@
 - **WHEN** the clone mode is `thin` or `copy`, `t-1a2b3c4d` is a short-lived branch made by the testing library that has expired and was not pruned, and the user runs `sqlbranch branch snapshot t-1a2b3c4d --as failed-test`
 - **THEN** the command exits with code 0, and `failed-test` still exists after `sqlbranch branch prune` removed the branch
 
-### Requirement: Create a branch from a branch
-`sqlbranch branch create <name> --from-branch <branch>` SHALL create a branch that holds the committed data of the source branch, and SHALL leave the source online with its data. The two branches MUST be isolated from each other. The command MUST NOT create an image.
+### Requirement: A snapshot holds one moment in time
+A snapshot SHALL hold every transaction of the branch whose commit was durable before the pause, and nothing of a transaction that was open. It may miss commits made with delayed durability shortly before the pause.
 
-#### Scenario: Branch from my branch
-- **WHEN** the clone mode is `thin` or `copy`, branch `dev1` of image `shop` got a new table `dbo.extra` with 3 rows, and the user runs `sqlbranch branch create dev2 --from-branch dev1 --format json`
-- **THEN** the command exits with code 0, `branch.sourceBranch` is "dev1", `dev2` has 3 rows in `dbo.extra`, and `sqlbranch image list` shows the same images as before
-- **AND** a row inserted into `dev2` is not in `dev1`, and `dev2` still works after `sqlbranch branch rm dev1`
-
-#### Scenario: Space on a thin pool
-- **WHEN** the clone mode is `thin`, the files of `dev1` are 1 GiB, and the user runs `sqlbranch branch create dev2 --from-branch dev1`
-- **THEN** the command exits with code 0, reports clone mode `thin`, and pool used space has grown by less than 48 MiB
-
-#### Scenario: Time limit and labels are not inherited
-- **WHEN** `dev1` was created with `--ephemeral --ttl 1h --label team=red` and the user runs `sqlbranch branch create dev2 --from-branch dev1 --label team=blue`
-- **THEN** `sqlbranch branch list --format json` shows `dev2` with `ephemeral` false, `expiresAt` null and `labels` {"team": "blue"}
-
-#### Scenario: Thin mode required
-- **WHEN** `requireThin` is on, the clone mode is `copy`, and the user runs `sqlbranch branch create dev2 --from-branch dev1`
-- **THEN** the command exits with code 3, `error.code` is "thin_required", and no folder for `dev2` exists
-
-### Requirement: Reset of a branch made from a branch
-`branch reset` of a branch made with `--from-branch` SHALL return it to the image it is based on, not to the source branch, and the text output of `branch create --from-branch` SHALL say so and name that image.
-
-#### Scenario: Reset goes back to the image
-- **WHEN** the clone mode is `thin` or `copy`, `dev1` of image `shop` has a new table `dbo.extra`, `dev2` was created with `--from-branch dev1`, and the user runs `sqlbranch branch reset dev2`
-- **THEN** the command exits with code 0, `dev2` holds the rows of `shop` without `dbo.extra`, and `dev1` still has `dbo.extra`
-
-#### Scenario: Source without a usable base
-- **WHEN** the clone mode is `thin` or `copy`, the pool uses format 2, image `shop` of `dev1` was removed with `--force`, and the user runs `sqlbranch branch create dev2 --from-branch dev1`
-- **THEN** the command exits with code 0 and `dev2` holds the data of `dev1`
-- **AND** `sqlbranch branch reset dev2` exits with code 1 and `error.code` "image_not_found", and `dev2` keeps its data
-
-### Requirement: Older records keep their base when copied
-When the source branch has no recorded base version, as on a pool that uses format 1, a branch made from it MUST later be bound to the same base as its source, never to an image built after the source was created.
-
-#### Scenario: Image rebuilt before the copy
-- **WHEN** the clone mode is `thin` or `copy`, the pool uses format 1, `dev1` was created from `shop`, shop was then removed with `--force` and built again, `dev2` was created with `--from-branch dev1`, and the user runs `sqlbranch pool upgrade --yes --format json`
-- **THEN** the command exits with code 0 and `branches.unknownBase` contains both `dev1` and `dev2`
-
-### Requirement: The source branch stays in use
-`branch snapshot` and `branch create --from-branch` MUST NOT close connections to the source branch, roll back its transactions or stop reads from it. They SHALL pause its writes only while its files are cloned. The copy SHALL hold one moment in time: every transaction committed before the pause and nothing of the others.
+#### Scenario: Durable commit and open transaction
+- **WHEN** the clone mode is `thin` or `copy`, row 6 of `dbo.t` in `dev1` was committed with full durability, a client inserted row 7 and has not committed, and the user runs `sqlbranch branch snapshot dev1 --as base1`
+- **THEN** the command exits with code 0, and a branch created from `base1` has row 6 and not row 7
+- **AND** the client can then commit, and `dev1` has rows 6 and 7
 
 #### Scenario: Snapshot under load
-- **WHEN** the clone mode is `thin` or `copy`, 8 connections each insert the same id into `dbo.pair1` and `dbo.pair2` of `dev1` in one transaction in a loop, with no command timeout, and the user runs `sqlbranch branch snapshot dev1 --as base1`
-- **THEN** the command exits with code 0 and all 8 connections go on without an error
-- **AND** a branch created from `base1` has the same ids in `dbo.pair1` and `dbo.pair2`, and `DBCC CHECKDB` on it reports no errors
+- **WHEN** the clone mode is `thin` or `copy`, 8 connections with no command timeout each insert the same id into `dbo.pair1` and `dbo.pair2` of `dev1`, on two data files, in one transaction in a loop, and the user runs `sqlbranch branch snapshot dev1 --as base1`
+- **THEN** the command exits with code 0, and a branch created from `base1` has the same ids in both tables and `DBCC CHECKDB` on it reports no errors
 
-#### Scenario: Open transaction
-- **WHEN** the clone mode is `thin` or `copy`, a client inserted row 7 into `dbo.t` of `dev1` and has not committed, and the user runs `sqlbranch branch create dev2 --from-branch dev1`
-- **THEN** the command exits with code 0 and `dev2` does not have row 7
-- **AND** the client can then commit, and `dev1` has row 7
+#### Scenario: Large open transaction
+- **WHEN** the clone mode is `thin` or `copy`, an open transaction in `dev1` has written at least 300 MB of log, and the user runs `sqlbranch branch snapshot dev1 --as base1`
+- **THEN** the command exits with code 0, nothing of that transaction is in a branch created from `base1`, and the transaction can then commit in `dev1`
+
+### Requirement: The source branch stays in use
+`branch snapshot` MUST NOT close connections to the branch or roll back its transactions. It SHALL pause writes only while files are cloned. Reads SHALL go on, except one that needs a row locked by a waiting write.
+
+#### Scenario: Connections survive
+- **WHEN** the clone mode is `thin` or `copy`, 8 connections with no command timeout write to `dev1` in a loop, and the user runs `sqlbranch branch snapshot dev1 --as base1`
+- **THEN** the command exits with code 0 and all 8 connections go on without an error
+
+#### Scenario: Reads during the pause
+- **WHEN** the clone mode is `copy`, `dev1` is paused, an update of row 5 of `dbo.t` waits, and other connections read rows 5 and 6
+- **THEN** the read of row 6 returns before the pause ends, and the read of row 5 returns after it
+
+#### Scenario: Backups of the branch
+- **WHEN** the clone mode is `thin` or `copy`, `dev1` is in FULL recovery, a full backup of it was made, and `sqlbranch branch snapshot dev1 --as base1` exits with code 0
+- **THEN** `msdb.dbo.backupset` has no new row for `dev1`, `dev1` is still in FULL recovery, and a differential backup made afterwards restores on top of the full backup
+
+### Requirement: The pause has a limit
+The engine SHALL end the pause at a limit counted from its start, without help from the client: 30 seconds when files are cloned `thin`; in `copy` mode the time for the total file size at 20 MiB/s, at least 60 seconds. At the limit the command MUST discard the copy and exit 1 with `error.code` "operation_failed".
+
+#### Scenario: Client stopped
+- **WHEN** the clone mode is `copy`, the files of `dev1` are 100 MiB, and the client of `sqlbranch branch snapshot dev1 --as base1` is stopped with SIGSTOP during the pause while a write waits
+- **THEN** the write finishes at most 70 seconds after the pause began
+- **AND** after SIGCONT the command exits with code 1 and `sqlbranch image list` does not show `base1`
+
+#### Scenario: Network cut
+- **WHEN** the clone mode is `copy`, the files of `dev1` are 100 MiB, and the engine's network is cut during the pause while a write from inside the container waits
+- **THEN** the write finishes at most 70 seconds after the pause began, and `base1` is not created
+
+#### Scenario: Limits
+- **WHEN** the limit is computed (tested with a fake connector) for a thin clone of 500 GiB, a copy of 100 MiB and a copy of 10 GiB
+- **THEN** the batch sent to the engine has the limits 30, 60 and 512 seconds
+
+### Requirement: The pause of another session is left alone
+`branch snapshot` MUST NOT end a pause that another session made. When the branch is already paused, a backup of it runs, or its own pause was ended by another session, it MUST discard any copy and exit 1 with `error.code` "operation_failed".
+
+#### Scenario: Already paused, or a backup runs
+- **WHEN** another session holds a pause of `dev1`, or runs a `BACKUP` of it, and the user runs `sqlbranch branch snapshot dev1 --as base1`
+- **THEN** the command exits with code 1, `error.code` is "operation_failed", and the message names both possible causes
+- **AND** the other pause or backup goes on
+
+#### Scenario: Pause replaced by another session
+- **WHEN** the clone mode is `thin` or `copy`, and during the copy another session ends the pause of `dev1` and starts its own (tested with a fault injected during the copy)
+- **THEN** the command exits with code 1, `error.code` is "operation_failed", the other session still holds its pause, and `base1` is not created
+
+#### Scenario: Reply lost
+- **WHEN** the connection that paused `dev1` is lost before the command got its answer (tested with a fake connector)
+- **THEN** the command exits with code 1, no statement that ends a pause was sent, and `base1` is not created
+
+### Requirement: Changes at the start of a snapshot are noticed
+`branch snapshot` SHALL read the files, filegroups, state and identity of the database again during the pause, and MUST exit 1 with `error.code` "operation_failed" when they differ from its first check. It MUST NOT attach, change or delete a file outside its own build folder.
+
+#### Scenario: Data file added in between
+- **WHEN** the clone mode is `thin` or `copy`, and `ALTER DATABASE dev1 ADD FILE` adds `late.ndf` after the first check and before the pause (tested with a step injected there)
+- **THEN** the command exits with code 1, `error.code` is "operation_failed", the message says that `dev1` changed and to run the command again, and `base1` is not created
+- **AND** `dev1` is online and `late.ndf` is still in its data folder
+
+#### Scenario: Attached path outside the build folder
+- **WHEN** the temporary database reports a file in `/pool/branches/dev1/data` after its attach (tested with a fake connector)
+- **THEN** the command exits with code 1, the temporary database is detached and not dropped, and no file in that folder is deleted
 
 ### Requirement: Copy mode says that writes wait
-When the files of the source branch are copied in full, `branch snapshot` and `branch create --from-branch` SHALL say on standard error, before the pause, that writes to that branch wait until the copy ends.
+When files are copied in full, `branch snapshot` SHALL say on standard error, before the pause: the size, that writes to the branch wait, the limit in seconds, and that clients with a shorter command timeout, often 30 seconds, can fail.
 
 #### Scenario: Notice in copy mode
-- **WHEN** the clone mode is `copy` and the user runs `sqlbranch branch snapshot dev1 --as base1 --format json`
-- **THEN** standard error names `dev1` and says that its writes wait, and standard output is one JSON document
+- **WHEN** the clone mode is `copy`, the files of `dev1` are 10 GiB, and the user runs `sqlbranch branch snapshot dev1 --as base1 --format json`
+- **THEN** standard error contains "dev1", "10 GiB", "512 s" and "30 s", and standard output is one JSON document
 - **AND** in clone mode `thin` standard error has no such notice
 
-### Requirement: A failed copy leaves the source branch working
-Whatever step of `branch snapshot` or `branch create --from-branch` fails or is cancelled, writes to the source branch SHALL resume, it SHALL keep every committed row, and the command SHALL remove what it created and exit with code 1. No image or branch with the new name may be left.
+### Requirement: A failed snapshot leaves the branch working
+When `branch snapshot` fails or is cancelled after it began to create the image, writes to the branch SHALL resume, durable commits SHALL be kept, and the command SHALL remove only what it created itself and exit 1. If it cannot remove something, the message SHALL name it and `status` SHALL list it as `build_folder` or `build_database` and exit 1.
 
-#### Scenario: Pool fills up during the copy
-- **WHEN** the clone mode is `copy` and the pool runs out of space while the files of `dev1` are copied for `sqlbranch branch snapshot dev1 --as base1`
-- **THEN** the command exits with code 1, `dev1` is online with all its rows, `sqlbranch image list` does not show `base1`, and `sqlbranch status` reports no mismatches
+#### Scenario: Pool fills up
+- **WHEN** the pool runs out of space, once while the files of `dev1` are copied (clone mode `copy`) and once while the copy is attached (clone mode `thin`)
+- **THEN** each command exits with code 1, `dev1` is online and not paused, `base1` does not exist, and `sqlbranch status` reports no mismatches
+- **AND** once there is free space, a row can be inserted into `dev1`
 
 #### Scenario: Cancelled with Ctrl+C
-- **WHEN** the clone mode is `copy` and the user presses Ctrl+C while files are copied, once for `sqlbranch branch snapshot dev1 --as base1` and once for `sqlbranch branch create dev2 --from-branch dev1`
-- **THEN** each exits with code 1, a row can be inserted into `dev1`, neither `base1` nor `dev2` exists, and `sqlbranch status` reports no mismatches
+- **WHEN** the clone mode is `copy` and the user presses Ctrl+C while the files of `dev1` are copied
+- **THEN** the command exits with code 1, its message says that it was cancelled, a row can be inserted into `dev1`, `base1` does not exist, and `sqlbranch status` reports no mismatches
 
-#### Scenario: Pause ended by another session
-- **WHEN** the clone mode is `thin` or `copy` and another session ends the pause of `dev1` before its files are cloned (tested with a fault injected after the pause)
-- **THEN** the command exits with code 1, `error.code` is "operation_failed", the message says to run it again, and no image or branch was created
+#### Scenario: Cleanup fails too
+- **WHEN** the copy fails and its build folder `/pool/build/7f3a` cannot be deleted (tested with a fake runtime)
+- **THEN** the command exits with code 1, the message names the first failure and `/pool/build/7f3a`, and `sqlbranch status` exits with code 1 and lists it as `build_folder`
 
-### Requirement: A killed client does not block the source branch
-When the client of `branch snapshot` or `branch create --from-branch` is killed, or the engine stops, the source branch SHALL be online and writable without a repair command, in the second case after `engine start`. `status` SHALL list what the command left, as it does for a killed build or create.
+### Requirement: A killed client or engine needs no repair of the branch
+When the client of `branch snapshot` is killed, or the engine is stopped or killed, the branch SHALL be online and writable without a repair command, in the second case after `engine start`, and SHALL keep its durable commits. `status` SHALL list what the command left, as for a killed build.
 
 #### Scenario: Client killed during the copy
-- **WHEN** the clone mode is `copy` and the client of `sqlbranch branch snapshot dev1 --as base1` is killed while files are copied
+- **WHEN** the clone mode is `copy` and the client is killed while the files of `dev1` are copied
 - **THEN** a row can be inserted into `dev1` within 10 seconds
 - **AND** `sqlbranch image list` does not show `base1`, and `sqlbranch status` exits with code 1 and lists the build folder
 
-#### Scenario: Engine killed during the copy
-- **WHEN** the clone mode is `copy`, a row was committed in `dev1`, and the engine container is killed while files are copied for `sqlbranch branch create dev2 --from-branch dev1`
-- **THEN** after `sqlbranch engine start`, `dev1` is online, has that row and accepts another one
+#### Scenario: Engine stopped or killed during the copy
+- **WHEN** the clone mode is `copy`, a row was committed in `dev1` with full durability, and during the copy the engine is stopped with `sqlbranch engine stop`, or its container is killed
+- **THEN** after `sqlbranch engine start`, `dev1` is online, is not paused, has that row and accepts another one
 
-### Requirement: Branches that cannot be copied
-Before pausing any writes, `branch snapshot` and `branch create --from-branch` MUST exit 1 with "branch_not_found" when the source is not a branch SqlBranch created, and with "operation_failed" when it is broken, offline or read-only. The message SHALL name the branch and the reason.
+### Requirement: Branches that cannot be snapshotted
+Before pausing any writes, `branch snapshot` MUST exit 1 with "branch_not_found" when the source is not a branch SqlBranch created, and with "operation_failed" when it is broken, read-only, not ONLINE or not in MULTI_USER mode. The message SHALL name the branch and the reason.
 
 #### Scenario: Not a branch
 - **WHEN** a user created database `scratch` through the engine connection and runs `sqlbranch branch snapshot scratch --as base1`
 - **THEN** the command exits with code 1, `error.code` is "branch_not_found", and `scratch` is unchanged
 
-#### Scenario: Offline and read-only branches
-- **WHEN** `dev1` was set OFFLINE and `dev3` was set READ_ONLY through the engine connection, and the user runs `sqlbranch branch snapshot dev1 --as a` and `sqlbranch branch create b --from-branch dev3`
-- **THEN** each exits with code 1, `error.code` is "operation_failed", the messages say offline and read-only, and both databases keep their state
+#### Scenario: Offline, read-only and single-user branches
+- **WHEN** `dev1` was set OFFLINE, `dev2` READ_ONLY and `dev3` SINGLE_USER through the engine connection, and the user runs `sqlbranch branch snapshot` for each
+- **THEN** each exits with code 1, `error.code` is "operation_failed", the message names the state, and all three keep it
 
-### Requirement: Content that cannot be copied
-Before pausing any writes, `branch snapshot` and `branch create --from-branch` MUST exit 1 with `error.code` "unsupported_feature" when the engine is older than SQL Server 2022, or when the source has a FILESTREAM or memory-optimized filegroup or a file outside its own data folder. The message SHALL name the version, filegroup or file.
+### Requirement: Content that cannot be snapshotted
+Before pausing any writes, `branch snapshot` MUST exit 1 with `error.code` "unsupported_feature" when the engine is older than SQL Server 2022, or when the branch has a FILESTREAM or memory-optimized filegroup, a database encryption key (TDE), or a file outside its own data folder. The message SHALL name the reason.
 
 #### Scenario: SQL Server 2019 engine
 - **WHEN** the engine runs SQL Server 2019 (tested with a fake connector) and the user runs `sqlbranch branch snapshot dev1 --as base1`
 - **THEN** the command exits with code 1, `error.code` is "unsupported_feature", and the message names SQL Server 2019 and `engineImage`
 
-#### Scenario: File added elsewhere
-- **WHEN** a user added the file `/var/opt/mssql/data/more.ndf` to `dev1` and runs `sqlbranch branch create dev2 --from-branch dev1`
-- **THEN** the command exits with code 1, `error.code` is "unsupported_feature", the message names `/var/opt/mssql/data/more.ndf`, and no folder for `dev2` exists
+#### Scenario: Encrypted branch
+- **WHEN** TDE was turned on in `dev1`, and once more after it was turned off again but the key is still there, and the user runs `sqlbranch branch snapshot dev1 --as base1`
+- **THEN** each exits with code 1, `error.code` is "unsupported_feature", and the message names TDE
 
-### Requirement: Snapshot and copy input is checked first
-`branch snapshot` and `branch create --from-branch` MUST exit 2 before any Docker command when `--as` is missing, when `--from-branch` is given together with `--from` or `--copy`, when the source and the new branch have the same name, or when an image or branch name breaks its rules.
+#### Scenario: File added elsewhere
+- **WHEN** a user added the file `/var/opt/mssql/data/more.ndf` to `dev1` and runs `sqlbranch branch snapshot dev1 --as base1`
+- **THEN** the command exits with code 1, `error.code` is "unsupported_feature", the message names `/var/opt/mssql/data/more.ndf`, and `/pool/build` has no new folder
+
+### Requirement: Server triggers on ALTER DATABASE are refused
+Before pausing any writes, `branch snapshot` MUST exit 1 with `error.code` "unsupported_feature" and name the trigger when the engine has an enabled server-level DDL trigger for `ALTER_DATABASE`, also through an event group. Such a trigger runs during the pause and can block it.
+
+#### Scenario: Audit trigger on the server
+- **WHEN** a user created server trigger `audit_ddl` for `DDL_SERVER_LEVEL_EVENTS` and runs `sqlbranch branch snapshot dev1 --as base1`
+- **THEN** the command exits with code 1, `error.code` is "unsupported_feature", the message names `audit_ddl`, and `dev1` was not paused
+- **AND** after `DISABLE TRIGGER audit_ddl ON ALL SERVER` the same command exits with code 0
+
+### Requirement: Snapshot input is checked first
+`branch snapshot` MUST exit 2 before any Docker command when `--as` is missing or when an image name breaks the name rules.
 
 #### Scenario: Missing image name
 - **WHEN** the user runs `sqlbranch branch snapshot dev1`
 - **THEN** the command exits with code 2, `error.code` is "usage_error", it names `--as`, and no Docker command runs
-
-#### Scenario: Two sources
-- **WHEN** the user runs, in turn, `sqlbranch branch create dev2 --from shop --from-branch dev1`, `sqlbranch branch create dev2 --from-branch dev1 --copy` and `sqlbranch branch create dev1 --from-branch dev1`
-- **THEN** each exits with code 2, `error.code` is "usage_error", it names `--from-branch`, and no Docker command runs
 
 #### Scenario: Version ID as the new name
 - **WHEN** the user runs `sqlbranch branch snapshot dev1 --as shop@20261201T020000000Z`
 - **THEN** the command exits with code 2, `error.code` is "invalid_name", and no Docker command runs
 
 ### Requirement: One operation on a branch at a time
-While `branch snapshot` or `branch create --from-branch` reads its source branch, a reset, removal or second copy of that branch MUST exit 1 with `error.code` "operation_failed" without waiting, and `branch prune` SHALL skip the branch. The same SHALL happen to a snapshot or copy that starts while a reset or removal of the source runs.
+While `branch snapshot` clones a branch, a reset, removal or second snapshot of it MUST exit 1 with `error.code` "operation_failed" without waiting, and `branch prune` SHALL skip it. A snapshot that starts while a reset or removal of the branch runs MUST fail the same way.
 
 #### Scenario: Reset during a snapshot
 - **WHEN** the clone mode is `copy`, `sqlbranch branch snapshot dev1 --as base1` is copying files, and the user runs `sqlbranch branch reset dev1`
 - **THEN** the reset exits with code 1, `error.code` is "operation_failed", and names `dev1`
 - **AND** the snapshot exits with code 0
 
+#### Scenario: Snapshot during a reset
+- **WHEN** `sqlbranch branch reset dev1` holds the branch and the user runs `sqlbranch branch snapshot dev1 --as base1`
+- **THEN** the snapshot exits with code 1, `error.code` is "operation_failed", and `dev1` was not paused
+
 #### Scenario: Prune during a snapshot
 - **WHEN** the clone mode is `copy`, short-lived branch `t-old` has expired, `sqlbranch branch snapshot t-old --as base1` is copying files, and the user runs `sqlbranch branch prune --format json`
 - **THEN** the prune exits with code 0 and `skipped` contains `t-old`
 
-### Requirement: Snapshot and copy output
-With `--format json`, `branch snapshot` SHALL print `image` with the fields of `image build` and `branch.name` with the source, and `--quiet` SHALL print the image name. Its text output SHALL say that the image holds everything in the branch and that no post-build scripts ran. `branch create` SHALL add `branch.sourceBranch`: the source with `--from-branch`, otherwise null.
+### Requirement: Snapshot output
+With `--format json`, `branch snapshot` SHALL print `image` with the fields of `image build`, and `branch.name` with the source. `--quiet` SHALL print the image name. The text output SHALL name branch and image, and say in one line that data added to the branch, masked or not, is now in the image and that no post-build scripts ran.
 
 #### Scenario: Snapshot in JSON
 - **WHEN** the clone mode is `thin` and the user runs `sqlbranch branch snapshot dev1 --as base1 --format json`
 - **THEN** the command exits with code 0, `schemaVersion` is 1, `command` is "branch snapshot", `branch.name` is "dev1", `image.name` is "base1" and `image.cloneMode` is "thin"
 
-#### Scenario: Ordinary create in JSON
-- **WHEN** the user runs `sqlbranch branch create dev9 --from shop --format json`
-- **THEN** the command exits with code 0 and `branch.sourceBranch` is null
+#### Scenario: Snapshot as text
+- **WHEN** the user runs `sqlbranch branch snapshot dev1 --as base1`
+- **THEN** standard output contains "Image base1 is a snapshot of branch dev1." and one line with "masked" and "post-build scripts"
 
 ## MODIFIED Requirements
 
 ### Requirement: Names are checked before any action
-Every command that takes a branch name (`create`, also for `--from-branch`, `snapshot`, `conn`, `reset`, `rm`) MUST apply the branch name rules and exit with code 2 before running any SQL or touching any file when the name breaks them.
+Every command that takes a branch name (`create`, `snapshot`, `conn`, `reset`, `rm`) MUST apply the branch name rules and exit with code 2 before running any SQL or touching any file when the name breaks them.
 
 #### Scenario: Path in a branch name
 - **WHEN** the user runs `sqlbranch branch rm ../images/shop`
 - **THEN** the command exits with code 2 and states the naming rule
 - **AND** no database is dropped and no file in the pool is changed
 
-#### Scenario: Path in the source branch name
-- **WHEN** the user runs, in turn, `sqlbranch branch snapshot ../images/shop --as base1` and `sqlbranch branch create dev2 --from-branch ../images/shop`
-- **THEN** each exits with code 2, `error.code` is "invalid_name", and no Docker command runs
-
-### Requirement: Copy mode checks free space first
-Before copying files, a create or reset that copies files SHALL check that free pool space is at least the total file size of its source, which is the image or, with `--from-branch`, the source branch, and MUST fail with exit code 1 before creating any file when it is not.
-
-#### Scenario: Not enough space in copy mode
-- **WHEN** the clone mode is `copy`, image `shop` is 10 GiB, free pool space is 4 GiB, and the user runs `sqlbranch branch create dev1 --from shop`
-- **THEN** the command exits with code 1, `error.code` is "pool_full", and the message names 10 GiB needed and 4 GiB available
-- **AND** no folder for `dev1` exists in the pool
-
-#### Scenario: Not enough space to copy a branch
-- **WHEN** the clone mode is `copy`, the files of branch `dev1` are 10 GiB, free pool space is 4 GiB, and the user runs `sqlbranch branch create dev2 --from-branch dev1`
-- **THEN** the command exits with code 1, `error.code` is "pool_full", and the message names 10 GiB needed and 4 GiB available
-- **AND** no folder for `dev2` exists, and the writes of `dev1` were never paused
-
-### Requirement: Track the branch base
-On a pool that uses format 2, `branch create` SHALL record the ID of the image's current version as the branch's base; with `--from-branch` it SHALL record the base of the source branch instead. The base stays recorded, whatever the branch's state, until a reset changes it.
-
-#### Scenario: Create records the current version
-- **WHEN** the clone mode is `thin` or `copy`, the pool uses format 2, shop's current version is `shop@20261201T090000000Z`, and the user runs `sqlbranch branch create dev2 --from shop --format json`
-- **THEN** the command exits with code 0 and `branch.imageVersion` is "shop@20261201T090000000Z"
-
-#### Scenario: Create from a branch records the source's base
-- **WHEN** the clone mode is `thin` or `copy`, the pool uses format 2, `dev1` was created from `shop@20261201T020000000Z`, shop's current version is `shop@20261202T020000000Z`, and the user runs `sqlbranch branch create dev2 --from-branch dev1 --format json`
-- **THEN** the command exits with code 0, `branch.image` is "shop" and `branch.imageVersion` is "shop@20261201T020000000Z"
-- **AND** `sqlbranch image prune --keep 1` keeps `shop@20261201T020000000Z`, also after `sqlbranch branch rm dev1`
+#### Scenario: Path in the name of the branch to snapshot
+- **WHEN** the user runs `sqlbranch branch snapshot ../images/shop --as base1`
+- **THEN** the command exits with code 2, `error.code` is "invalid_name", and no Docker command runs

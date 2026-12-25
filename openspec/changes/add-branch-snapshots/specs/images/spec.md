@@ -45,6 +45,15 @@ A snapshot SHALL get a new minimal log like any other image, and SHALL keep the 
 - **THEN** the command exits with code 0, the log file of `base1` is smaller than 8 MiB, and a branch created from it is in FULL recovery
 - **AND** `dev1` is still in FULL recovery
 
+#### Scenario: Users and logins
+- **WHEN** the clone mode is `thin` or `copy`, `dev1` has user `app` for login `app` with `SELECT` on `dbo.t`, and `sqlbranch branch snapshot dev1 --as base1` exits with code 0
+- **THEN** a branch created from `base1` has user `app` with the same SID and grant
+- **AND** after an export and an import into an engine without login `app`, that login does not exist there
+
+#### Scenario: Triggers do not fire
+- **WHEN** the clone mode is `thin` or `copy`, `dev1` has a trigger for `DDL_DATABASE_LEVEL_EVENTS` that writes to `dbo.audit`, the server has one for `CREATE_DATABASE` that writes to a table in `master`, and `sqlbranch branch snapshot dev1 --as base1` exits with code 0
+- **THEN** `dbo.audit` has no new row, neither in `dev1` nor in the files of `base1`, and the manifest lists the database trigger
+
 #### Scenario: Data file added in the branch
 - **WHEN** the clone mode is `thin` or `copy`, a user added the file `more.ndf` in the data folder of `dev1` with a table on it, and runs `sqlbranch branch snapshot dev1 --as base1`
 - **THEN** the command exits with code 0, the manifest lists `more.ndf`, and a branch created from `base1` returns the rows of that table
@@ -59,3 +68,23 @@ Before it pauses writes or creates a file, `branch snapshot` SHALL check that th
 #### Scenario: Thin pool almost full
 - **WHEN** the clone mode is `thin`, free pool space is 100 MiB, and the user runs `sqlbranch branch snapshot dev1 --as base1`
 - **THEN** the command exits with code 1 and `error.code` is "pool_full"
+
+## MODIFIED Requirements
+
+### Requirement: Script-built images have Service Broker disabled
+An image built from scripts or with post-build scripts, or made by `branch snapshot`, SHALL be sealed with Service Broker disabled, and its manifest SHALL record `serviceBroker` "disabled". Any other image SHALL keep the restored database's state and record it as "enabled" or "disabled".
+
+#### Scenario: Queue left by a script
+- **WHEN** the clone mode is `thin` or `copy`, `001_queue.sql` creates a Service Broker queue and confirms its activation procedure recorded a test message in a local marker table, and `sqlbranch image build shopdev --from-scripts db` exits with code 0
+- **THEN** `sqlbranch image list --format json` shows `shopdev` with `serviceBroker` "disabled"
+- **AND** in a branch from `shopdev`, `is_broker_enabled` is 0 in `sys.databases`
+- **AND** a new test message sent in that branch remains pending and the marker count stays at its pre-seal value
+
+#### Scenario: Backup image without scripts
+- **WHEN** `sqlbranch image build shop --from-bak shop.bak` runs without `--post-script` and exits with code 0
+- **THEN** `sqlbranch image list --format json` shows `shop` with `serviceBroker` "enabled" if `is_broker_enabled` of the restored database was 1, and "disabled" otherwise
+
+#### Scenario: Snapshot of a branch with Service Broker on
+- **WHEN** the clone mode is `thin` or `copy`, `ENABLE_BROKER` and `TRUSTWORTHY ON` were set in `dev1`, and `sqlbranch branch snapshot dev1 --as base1` exits with code 0
+- **THEN** `sqlbranch image list --format json` shows `base1` with `serviceBroker` "disabled"
+- **AND** in a branch from `base1`, `is_broker_enabled` and `is_trustworthy_on` are 0, and both are still 1 in `dev1`
