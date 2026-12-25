@@ -1,6 +1,7 @@
 using SqlBranch.Core.Containers;
 using SqlBranch.Core.Engine;
 using SqlBranch.Core.Images;
+using SqlBranch.Core.Output;
 using SqlBranch.Core.Pools;
 using SqlBranch.Core.Tests.Configuration;
 using SqlBranch.Core.Tests.Fakes;
@@ -596,6 +597,39 @@ public sealed partial class ImageBuildTests
         Assert.Equal("0:10001", Copy().Owner);
         // With no room on the engine's disk the folder is not even tried.
         Assert.Equal(engineFreeGiB > 0, _timeline.Contains("sh: " + StagingFolder.CreateScript));
+    }
+
+    [Fact]
+    public void After_a_staging_folder_that_cannot_be_made_the_pool_needs_room_for_both_and_a_warning_says_why()
+    {
+        Sizes(20 * Gib, 50 * Gib);
+        _free = 60 * Gib;
+        _engineFree = 100 * Gib;
+        _failScript = script => script == StagingFolder.CreateScript;
+
+        var run = Build();
+
+        Assert.Equal(1, run.Exit);
+        Assert.Equal("pool_full", ErrorCode(run.Json));
+        Assert.Contains("70 GiB", ErrorMessage(run.Json), StringComparison.Ordinal);
+        Assert.Empty(_world.Runtime.Copies);
+        var warning = Assert.Single(run.Err.Split('\n'), line => line.Contains("copied into the pool", StringComparison.Ordinal));
+        Assert.Contains("creating the staging folder", warning, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_docker_that_is_gone_while_the_staging_folder_is_made_is_not_taken_for_a_full_disk()
+    {
+        var inner = _world.Runtime.ExecHandler;
+        _world.Runtime.ExecHandler = (container, command) => command.Count > 2 && command[2] == StagingFolder.CreateScript
+            ? throw new SqlBranchException(ErrorCodes.DockerUnavailable, "Docker is not running.")
+            : inner(container, command);
+
+        var run = Build();
+
+        Assert.NotEqual(0, run.Exit);
+        Assert.Equal("docker_unavailable", ErrorCode(run.Json));
+        Assert.Empty(_world.Runtime.Copies);
     }
 
     [Fact]

@@ -1,7 +1,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Build checks space before staging
-Before copying a local backup, `image build` SHALL choose the engine container's own disk when it has free space for the backup plus 1 GiB, and also for the restored files when the pool is managed or on that same disk. Otherwise, or when such a pool's restored size is not known yet, it SHALL stage in the pool, and MUST exit with code 1 and `error.code` "pool_full" before copying when the pool is too small.
+Before copying a local backup, `image build` SHALL choose the engine container's own disk when it has free space for the backup plus 1 GiB, and also for the restored files when the pool is managed or on that same disk, and the staging folder can be created there. Otherwise, or when such a pool's restored size is not known yet, it SHALL stage in the pool, and MUST exit with code 1 and `error.code` "pool_full" before copying when the pool is too small.
 
 #### Scenario: Backup and restored files do not fit together
 - **WHEN** the clone mode is `thin`, `shop.bak` is 15 GiB, its restored files total 50 GiB, free pool space is 54 GiB, and the engine's own disk has 100 GiB free
@@ -81,6 +81,10 @@ A "pool_full" refusal before the copy SHALL say, before any advice, that the bac
 #### Scenario: Striped or log backup with little space
 - **WHEN** the clone mode is `thin`, `shop.bak` is one file of a striped backup or a log backup of 21 MiB, its file list totals 144 MiB, and free pool space is 120 MiB
 - **THEN** `sqlbranch image build shop --from-bak shop.bak` exits with code 1 and `error.code` is "unsupported_backup_type"
+
+#### Scenario: Memory-optimized backup with little space
+- **WHEN** the clone mode is `thin`, `shop.bak` is a full backup of 6 MiB with a FILESTREAM or memory-optimized filegroup, its file list totals 208 MiB, and free pool space is 120 MiB
+- **THEN** `sqlbranch image build shop --from-bak shop.bak` exits with code 1 and `error.code` is "unsupported_feature"
 
 ### Requirement: Builds copy one backup at a time
 From the check of free space until its copy ends, an `image build` that copies a local backup SHALL keep other builds from doing the same. A second build SHALL wait, print one progress line on standard error, and then check free space itself. A wait that is cancelled MUST leave nothing behind.

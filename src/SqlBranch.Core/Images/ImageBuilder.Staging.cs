@@ -99,9 +99,10 @@ public sealed partial class ImageBuilder
                 {
                     owner = await StagingFolder.CreateAsync(_runtime, _engineName, cancellationToken).ConfigureAwait(false);
                 }
-                catch (SqlBranchException)
+                catch (SqlBranchException ex) when (ex.Code != ErrorCodes.DockerUnavailable)
                 {
                     // Nothing was copied yet, so the pool is still a place for it (design D3).
+                    Progress?.Invoke($"Could not create the staging folder on the engine's own disk, so the backup is copied into the pool. {ex.Message}");
                     onEngineDisk = false;
                 }
             }

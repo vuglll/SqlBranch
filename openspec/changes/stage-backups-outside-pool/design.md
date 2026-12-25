@@ -23,7 +23,7 @@ Build scripts run as the owner of the build database. Such a login can write fil
 
 SQL Server can open a file whose path it is given, but cannot list the folder or write in it. The engine group is what `id -g mssql` prints, as in `CredentialsProtection`. The token is 128 random bits in hex. It is needed because every login can read the build id in `sys.databases`.
 
-Each build creates the folder if it is missing, as root. So this works in existing engines. Only root can write to `/`, so nobody can plant a link there. The copy uses `docker cp` as today and then sets owner and mode.
+A build that stages there creates the folder if it is missing, as root (D3). So this works in existing engines. Only root can write to `/`, so nobody can plant a link there. The copy uses `docker cp` as today and then sets owner and mode.
 
 *Alternatives:*
 - `/var/opt/mssql/staging` (the draft). Rejected: it is `/pool/engine/staging`.
@@ -61,7 +61,7 @@ One `df` call reads `/` and `/pool`. A `loop-xfs` pool is a sparse file on the c
 
 Otherwise the copy goes to the pool. The 1 GiB keeps Docker's disk from filling to the last block.
 
-The staging folder is created only when the engine's disk is chosen. If creating it fails, the build stages in the pool: nothing has been copied yet. A copy that goes to the pool needs only the engine group, which is read without creating anything.
+The staging folder is created only when the engine's disk is chosen. If creating it fails, the build stages in the pool and says so in one warning on standard error: nothing has been copied yet. A `docker_unavailable` error is not caught. A copy that goes to the pool needs only the engine group, which is read without creating anything.
 
 Without a size, a shared disk could fill during the restore in a build that today stops with `pool_full`. Staging in the pool is what happens today, so it is never worse. This includes `--backup-set 2` on a managed pool.
 

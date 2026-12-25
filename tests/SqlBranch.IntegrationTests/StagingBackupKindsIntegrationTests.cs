@@ -59,6 +59,7 @@ public sealed class StagingBackupKindsIntegrationTests(ITestOutputHelper output)
             Expect("log", "log-enough", "unsupported_backup_type", notChecked: false);
             Expect("stripe", "stripe-enough", "unsupported_backup_type", notChecked: false);
             Expect("newer", "newer-enough", "version_mismatch", notChecked: false);
+            Expect("memory", "memory-enough", "unsupported_feature", notChecked: false);
 
             var free = await world.Runtime.ExecAsRootAsync(world.EngineName,
                 ["sh", "-c", $"sync; a=$(df -B1 --output=avail /pool | tail -n 1); fallocate -l $((a - {LittleSpace.ToString(CultureInfo.InvariantCulture)})) /pool/it-filler && sync && df -B1 --output=avail /pool | tail -n 1"],
@@ -71,6 +72,8 @@ public sealed class StagingBackupKindsIntegrationTests(ITestOutputHelper output)
             Expect("newer", "newer-little", "pool_full", notChecked: true);
             Expect("log", "log-little", "unsupported_backup_type", notChecked: false);
             Expect("stripe", "stripe-little", "unsupported_backup_type", notChecked: false);
+            // Its head shows the memory-optimized container: 208 MiB of files, more than the free space, yet no early refusal.
+            Expect("memory", "memory-little", "unsupported_feature", notChecked: false);
         }
         finally
         {
@@ -102,10 +105,17 @@ public sealed class StagingBackupKindsIntegrationTests(ITestOutputHelper output)
                 "BACKUP LOG [Shop] TO DISK = N'/tmp/log.bak' WITH INIT, NO_COMPRESSION",
                 "BACKUP DATABASE [Shop] TO DISK = N'/tmp/stripe.bak', DISK = N'/tmp/stripe2.bak' WITH FORMAT, INIT, NO_COMPRESSION, COPY_ONLY",
                 "DROP DATABASE [Shop]",
+                "CREATE DATABASE [Mem]",
+                "ALTER DATABASE [Mem] MODIFY FILE (NAME = N'Mem', SIZE = 200MB)",
+                "ALTER DATABASE [Mem] ADD FILEGROUP mo CONTAINS MEMORY_OPTIMIZED_DATA",
+                "ALTER DATABASE [Mem] ADD FILE (NAME = N'mof', FILENAME = N'/var/opt/mssql/data/mof') TO FILEGROUP mo",
+                "EXEC [Mem].sys.sp_executesql N'CREATE TABLE dbo.M (Id int NOT NULL PRIMARY KEY NONCLUSTERED) WITH (MEMORY_OPTIMIZED = ON)'",
+                "BACKUP DATABASE [Mem] TO DISK = N'/tmp/memory.bak' WITH INIT, NO_COMPRESSION",
+                "DROP DATABASE [Mem]",
             ], cancellationToken);
         }
 
-        foreach (var name in new[] { "full", "diff", "log", "stripe" })
+        foreach (var name in new[] { "full", "diff", "log", "stripe", "memory" })
         {
             await CopyOutAsync(world, name, Path.Combine(folder, name + ".bak"));
         }

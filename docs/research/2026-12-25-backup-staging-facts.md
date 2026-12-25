@@ -100,6 +100,10 @@ So the striped and log signs above are used to skip the early refusal. Different
 and newer backups still get `pool_full` early, with a message that says that the
 backup was not checked yet.
 
+A memory-optimized container shows in the head too, as a row of type `S` with `Size` 0
+(2022, a backup of 6 MiB; its data file was 200 MiB). This Linux engine cannot make
+a FILESTREAM filegroup: error 5591, "FILESTREAM feature is disabled".
+
 A set that is smaller than the prefix is complete, and `HEADERONLY` then answers
 normally.
 
