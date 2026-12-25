@@ -36,5 +36,5 @@ By hand, on throwaway containers with the SqlBranch label. Two pools: `loop-xfs`
 
 ## 5. Integration checks
 
-- [ ] 5.1 Clean build with warnings as errors, all unit tests green, and `openspec validate harden-credentials-file --strict` passes. Verify: commands and results recorded.
+- [x] 5.1 Clean build with warnings as errors, all unit tests green, and `openspec validate harden-credentials-file --strict` passes. Verify: commands and results recorded.
 - [ ] 5.2 Full integration suite with `SQLBRANCH_IT=1`: `loop-xfs` and `plain` on Linux, and once on Docker Desktop for macOS with a shared folder as the plain pool. Verify: green, with skips listed. The facts note records whether Docker Desktop shows the warning.
