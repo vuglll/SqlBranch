@@ -39,6 +39,11 @@ See [docs/engine.md](docs/engine.md#sqlbranch-pool-upgrade---yes) and
 
 ### Added
 
+- A GitHub Action, used as `uses: vuglll/SqlBranch@v0.3.0`. On a GitHub-hosted
+  x64 Linux runner it installs the tool, builds or imports one image from SQL
+  scripts, a backup or an exported image, creates a branch and returns its
+  connection string, masked. It refuses `pull_request_target` and self-hosted
+  runners; see [docs/github-action.md](docs/github-action.md).
 - `sqlbranch pool upgrade --yes` moves a pool from format 1 to format 2. It
   changes pool metadata only, never image or branch data, databases or the
   engine container, and exits 0 without changes on a pool that is already
@@ -108,6 +113,19 @@ See [docs/engine.md](docs/engine.md#sqlbranch-pool-upgrade---yes) and
 - A BACPAC build that fails before reading the package, for example because
   the image name already exists, no longer reports "Detached database users:
   none" and zero counts. The detach results appear only once they are known.
+
+## 0.2.3 (2026-12-24)
+
+### Security
+
+- **A crafted `.sqlbranch.yml` could crash the tool and the test package.**
+  YamlDotNet is updated from 18.1.0 to 18.1.2 for
+  [GHSA-r5w3-c3gf-w53h](https://github.com/advisories/GHSA-r5w3-c3gf-w53h)
+  (CVE-2026-142212, high severity). A small config file with a key that
+  contains itself ended the process with a stack overflow, for example when
+  running `sqlbranch` in a repository you do not trust. It is now a
+  `config_error`. Update both the `sqlbranch` tool and the SqlBranch.Testing
+  package.
 
 ## 0.2.2 (2026-11-21)
 

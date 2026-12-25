@@ -21,6 +21,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Shellcheck the action script
+        run: shellcheck action/run.sh
+
       - uses: actions/setup-dotnet@v4
         with:
           global-json-file: global.json
