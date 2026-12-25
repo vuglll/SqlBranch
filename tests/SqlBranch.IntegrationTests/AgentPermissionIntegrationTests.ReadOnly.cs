@@ -489,16 +489,12 @@ public abstract partial class AgentPermissionScenarios
         }
     }
 
-    /// <summary>Who holds a refused database, which statements remove it, and where the image's database options are lost.</summary>
+    /// <summary>Where the image's database options are lost on a read-only attach.</summary>
     [IntegrationFact]
-    public async Task ReadOnly_probe_of_the_drop_and_of_the_database_options()
+    public async Task ReadOnly_probe_of_the_database_options()
     {
         await EnsureImageAsync("ordinary2", "CREATE TABLE dbo.Item (Id int NOT NULL)");
         const string options = "SELECT recovery_model_desc, page_verify_option_desc, is_query_store_on, snapshot_isolation_state, user_access_desc, is_read_only FROM sys.databases WHERE name = N'agent-target'";
-        const string holders =
-            "SELECT CONCAT(N'session ', s.session_id, N' ', s.program_name, N' user ', s.is_user_process, N' ', r.command) FROM sys.dm_exec_sessions AS s " +
-            "LEFT JOIN sys.dm_exec_requests AS r ON r.session_id = s.session_id WHERE s.database_id = DB_ID(N'agent-target') OR r.database_id = DB_ID(N'agent-target') " +
-            "UNION ALL SELECT CONCAT(N'lock ', request_session_id, N' ', resource_type, N' ', request_mode, N' ', request_status) FROM sys.dm_tran_locks WHERE resource_database_id = DB_ID(N'agent-target')";
         try
         {
             await Kit.CreateAsync("agent-as-is", "ordinary2");
@@ -515,52 +511,141 @@ public abstract partial class AgentPermissionScenarios
             })
             {
                 var (agent, files) = await DetachedBranchAsync("agent-target", "ordinary2");
-                await using var sa = await SaAsync();
-                await ModeAsync("440", PathsOf(files));
-                await sa.ExecuteAsync($"CREATE DATABASE [agent-target] ON {files} FOR ATTACH{attach};", CancellationToken.None);
-                output.WriteLine($"{label}: attached {(await RowsAsync(sa, options))[0]}");
-                if (enter)
+                await using (var sa = await SaAsync())
                 {
-                    await new LockedSetup(sa, agent).EnterAsync();
-                    output.WriteLine($"{label}: entered {(await RowsAsync(sa, options))[0]}");
+                    await ModeAsync("440", PathsOf(files));
+                    await sa.ExecuteAsync($"CREATE DATABASE [agent-target] ON {files} FOR ATTACH{attach};", CancellationToken.None);
+                    output.WriteLine($"{label}: attached {(await RowsAsync(sa, options))[0]}");
+                    if (enter)
+                    {
+                        await new LockedSetup(sa, agent).EnterAsync();
+                        output.WriteLine($"{label}: entered {(await RowsAsync(sa, options))[0]}");
+                    }
+
+                    await ModeAsync("640", PathsOf(files));
+                    var write = await AttemptAsync(sa, "ALTER DATABASE [agent-target] SET READ_WRITE WITH ROLLBACK IMMEDIATE;");
+                    output.WriteLine($"{label}: READ_WRITE {write}; {(await RowsAsync(sa, options))[0]}");
+                    await AttemptAsync(sa, "ALTER DATABASE [agent-target] SET MULTI_USER;");
+                    await AttemptAsync(sa, "USE master;");
                 }
 
-                await ModeAsync("640", PathsOf(files));
-                var write = await AttemptAsync(sa, "ALTER DATABASE [agent-target] SET READ_WRITE WITH ROLLBACK IMMEDIATE;");
-                output.WriteLine($"{label}: READ_WRITE {write}; {(await RowsAsync(sa, options))[0]}; sa is in {await sa.ScalarAsync("SELECT DB_NAME()", CancellationToken.None)}");
-                await AttemptAsync(sa, "USE master;");
                 await RemoveAsync("agent-target");
             }
+        }
+        finally
+        {
+            await RemoveAsync("agent-target");
+            await Kit.DropBranchAsync("agent-as-is");
+        }
+    }
 
-            foreach (var drop in (string[][])
-            [
-                ["ALTER DATABASE [agent-target] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;", "DROP DATABASE [agent-target];"],
-                ["DROP DATABASE [agent-target];"],
-                ["ALTER DATABASE [agent-target] SET OFFLINE WITH ROLLBACK IMMEDIATE;", "DROP DATABASE [agent-target];"],
-            ])
+    /// <summary>
+    /// Which statements remove a <c>SINGLE_USER</c> database: with <c>sa</c>'s own session left in <c>master</c>, and against
+    /// another login that takes the slot again as fast as it can. Each way is tried five times.
+    /// </summary>
+    [IntegrationFact]
+    public async Task ReadOnly_probe_of_the_drop_of_a_single_user_database()
+    {
+        await EnsureImageAsync("connectguest", "CREATE TABLE dbo.Item (Id int NOT NULL)", "GRANT CONNECT TO guest");
+        await EnsureImageAsync("plain", "CREATE TABLE dbo.Item (Id int NOT NULL)");
+        const string single = "ALTER DATABASE [agent-target] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;";
+        const string drop = "DROP DATABASE [agent-target];";
+        const string offline = "ALTER DATABASE [agent-target] SET OFFLINE WITH ROLLBACK IMMEDIATE;";
+        const string left = "SELECT COUNT(*) FROM sys.databases WHERE name = N'agent-target'";
+        try
+        {
+            var other = await CreateAgentAsync("agent-other", "plain");
+
+            // sa set SINGLE_USER, left for master and keeps its connection: what holds the database, and who may drop it.
+            foreach (var sameSession in new[] { true, false })
             {
-                var (agent, files) = await DetachedBranchAsync("agent-target", "ordinary2");
+                var (agent, files) = await DetachedBranchAsync("agent-target", "connectguest");
                 await using var sa = await SaAsync();
                 await ModeAsync("440", PathsOf(files));
                 await sa.ExecuteAsync(AgentAccess.AttachStatement(agent.Name, files), CancellationToken.None);
                 await new LockedSetup(sa, agent).EnterAsync();
                 await sa.ExecuteAsync("USE master;", CancellationToken.None);
-                await using var other = await SaAsync();
-                output.WriteLine("after sa left, holding: " + string.Join("; ", await RowsAsync(other, holders)));
-                var results = new List<string>();
-                foreach (var statement in drop)
+                await using var second = await SaAsync();
+                var holding = await RowsAsync(second, "SELECT request_session_id, request_mode FROM sys.dm_tran_locks WHERE resource_type = N'DATABASE' AND resource_database_id = DB_ID(N'agent-target')");
+                output.WriteLine($"sa session {await sa.ScalarAsync("SELECT @@SPID", CancellationToken.None)} left for master; database locks held by: {string.Join("; ", holding)}");
+                var by = sameSession ? sa : second;
+                output.WriteLine($"drop by {(sameSession ? "the same session" : "another session")}: {await AttemptAsync(by, drop)}; databases left {await second.ScalarAsync(left, CancellationToken.None)}");
+                await AttemptAsync(sa, "ALTER DATABASE [agent-target] SET MULTI_USER;");
+                await RemoveAsync("agent-target");
+            }
+
+            foreach (var (label, statements) in new (string, string[])[]
+            {
+                ("single user, then drop", [single, drop]), ("single user and drop in one batch", [single + " " + drop]),
+                ("offline, then drop", [offline, drop]), ("offline and drop in one batch", [offline + " " + drop]),
+                ("restricted, single user and drop", ["ALTER DATABASE [agent-target] SET RESTRICTED_USER WITH ROLLBACK IMMEDIATE;", single + " " + drop]),
+            })
+            {
+                var outcomes = new List<string>();
+                for (var i = 0; i < 5; i++)
                 {
-                    results.Add($"{statement} -> {await AttemptAsync(other, statement)}");
+                    var (agent, files) = await DetachedBranchAsync("agent-target", "connectguest");
+                    await using (var sa = await SaAsync())
+                    {
+                        await ModeAsync("440", PathsOf(files));
+                        await sa.ExecuteAsync(AgentAccess.AttachStatement(agent.Name, files), CancellationToken.None);
+                        await new LockedSetup(sa, agent).EnterAsync();
+                        await fixture.SqlAsync($"KILL {await sa.ScalarAsync("SELECT @@SPID", CancellationToken.None)}");
+                    }
+
+                    var holder = new SqlConnection(ConnectionString(other, "master"));
+                    await holder.OpenAsync();
+                    var stop = false;
+                    var keep = KeepEnteringAsync(holder, "agent-target", () => Volatile.Read(ref stop));
+                    await Task.Delay(200);
+                    await using var cleaner = await SaAsync();
+                    var errors = new List<string>();
+                    foreach (var statement in statements)
+                    {
+                        var result = await AttemptAsync(cleaner, statement);
+                        if (result != "done")
+                        {
+                            errors.Add(result.Split('.')[0]);
+                        }
+                    }
+
+                    var remaining = Convert.ToInt32(await cleaner.ScalarAsync(left, CancellationToken.None), CultureInfo.InvariantCulture);
+                    Volatile.Write(ref stop, true);
+                    await keep;
+                    await holder.DisposeAsync();
+                    outcomes.Add(remaining == 0 ? "removed" : "left (" + string.Join(" / ", errors) + ")");
+                    await RemoveAsync("agent-target");
                 }
 
-                output.WriteLine(string.Join(" | ", results) + "; databases left " + await other.ScalarAsync("SELECT COUNT(*) FROM sys.databases WHERE name = N'agent-target'", CancellationToken.None));
-                await RemoveAsync("agent-target");
+                output.WriteLine($"{label}: {string.Join(", ", outcomes)}");
             }
         }
         finally
         {
             await AttemptSqlAsync("IF DB_ID(N'agent-target') IS NOT NULL ALTER DATABASE [agent-target] SET OFFLINE WITH ROLLBACK IMMEDIATE");
             await RemoveAsync("agent-target");
+            await RemoveAsync("agent-other");
+        }
+    }
+
+    private static async Task KeepEnteringAsync(SqlConnection holder, string database, Func<bool> stop)
+    {
+        await Task.Yield();
+        while (!stop())
+        {
+            try
+            {
+                if (holder.State != System.Data.ConnectionState.Open)
+                {
+                    await holder.OpenAsync();
+                }
+
+                await AttemptAsync(holder, $"USE [{database}]");
+            }
+            catch (Exception ex) when (ex is SqlException or InvalidOperationException)
+            {
+                await Task.Delay(10);
+            }
         }
     }
 
@@ -590,7 +675,8 @@ public abstract partial class AgentPermissionScenarios
                 var setup = new ReadOnlySetup(this, sa, agent, files);
                 var refused = await Assert.ThrowsAsync<RefusedException>(setup.RunAsync);
                 output.WriteLine($"{image}: {refused.Message}");
-                await AttemptAsync(sa, "USE master;");
+                // sa's session holds the single slot even from master: the same session gives the database back.
+                await AttemptAsync(sa, "ALTER DATABASE CURRENT SET MULTI_USER; USE master;");
                 await RemoveAsync("agent-target");
             }
         }
