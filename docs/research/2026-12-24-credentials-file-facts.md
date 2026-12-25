@@ -138,3 +138,11 @@ So the engine mount of a volume pool uses `volume-nocopy`. Without it a first
 `init` of such a pool ends with a folder that lets SQL Server's user delete the
 password file. A bind mount (managed pool, plain folder on Linux) copies nothing.
 
+## First `init` with 2025 on a volume pool (checked 2026-12-25)
+
+SQL Server `2025-latest` (17.0.5065.9) on Docker Desktop on Apple Silicon, a Docker
+volume pool, the layout set by `init` itself with the `volume-nocopy` mount.
+`/pool` and `/pool/engine` ended as `1775 root:10001` and the file as `600 root`.
+As SQL Server's user (`uid=10001 gid=10001`), `rm` of the file through both mounts,
+an append to it and `mv` of `/pool/engine` were all refused.
+
