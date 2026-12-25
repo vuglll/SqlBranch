@@ -91,7 +91,12 @@ public abstract partial class AgentPermissionScenarios
             await sa.ExecuteAsync(AgentAccess.SetupBatch(Database, await StatementsAsync()), CancellationToken.None);
         }
 
-        public Task OpenAsync() => sa.ExecuteAsync("ALTER DATABASE CURRENT SET MULTI_USER WITH ROLLBACK IMMEDIATE; USE master;", CancellationToken.None);
+        // Two commands: in one batch a failed ALTER still runs USE master, which gives up the single slot of a database that stays SINGLE_USER.
+        public async Task OpenAsync()
+        {
+            await sa.ExecuteAsync("ALTER DATABASE CURRENT SET MULTI_USER WITH ROLLBACK IMMEDIATE;", CancellationToken.None);
+            await sa.ExecuteAsync("USE master;", CancellationToken.None);
+        }
     }
 
     private static async Task<IReadOnlyList<string>> RowsAsync(IEngineSession session, string sql) =>

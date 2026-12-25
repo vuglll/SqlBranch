@@ -255,3 +255,37 @@ can do" and "cannot do", the files under `/pool`, `fn_my_permissions`, both
 documented limits, two cumulative updates of each version, the rollback of the
 setup, `HAS_DBACCESS` beyond "1 for a normal user", and the mode of
 `branch.json`.
+
+## Gate of option A, interim (2022 only, checked 2026-12-25)
+
+Option A: `sa` sets `SINGLE_USER` from inside the database and keeps that
+connection, reads the owners, and runs the setup with every enabled database
+trigger disabled inside the setup transaction. Tried only in
+`AgentPermissionIntegrationTests.Lockdown.cs`, on 16.0.4325.4. **2025 has not
+been run.** The gate is not passed.
+
+- Disabling and enabling a database trigger, setting `SINGLE_USER` and
+  `MULTI_USER`, and the setup statements with triggers disabled fired no
+  database trigger (`No_statement_of_the_locked_setup_...`). The disable takes
+  effect inside the uncommitted transaction. CLR triggers and signed modules
+  were not tried.
+- Disabling triggers does not stop event notifications. With the broker turned
+  on by an intruder after the attach, the events of the `sa` statements were
+  delivered after `MULTI_USER` and activated a stored procedure, without
+  `sysadmin` (`An_event_notification_planted_...`). Attach leaves the broker off.
+- A running request of an intruder was killed and rolled back.
+- When the `sa` connection is lost halfway, the database stays `SINGLE_USER`,
+  which has replaced `RESTRICTED_USER`: another agent's login entered through
+  `guest` (`Losing_the_sa_connection_...`).
+- While another login keeps trying to enter, `SET MULTI_USER` can fail with
+  924. In one batch with `USE master`, the failure then gives up the single
+  slot of a database that is still `SINGLE_USER`.
+- The owner check is defeated by a member of `db_owner` that acts before `sa`
+  enters. With two intruder logins the membership of `guest` and of the helper
+  user was removed, the check saw no unexpected owner, and the first intruder
+  had `CONTROL` in the finished branch, with its planted trigger enabled
+  (`An_event_notification_planted_...`). A trigger made after the attach has a
+  `create_date` not older than the database's; role members and grants carry no
+  usable date. In a restricted database `guest` could not remove itself from
+  `db_owner` (15151).
+- In ten races against the attach, the intruder never got through.
