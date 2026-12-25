@@ -32,6 +32,13 @@ internal sealed class RemovalDeadline(TimeProvider time, TimeSpan limit)
     /// <summary>A token for one statement, so that none runs past the limit.</summary>
     public StatementLimit Token(CancellationToken cancellationToken) => new(time, Remaining, cancellationToken);
 
+    /// <summary>The same for a statement that may not take all that is left.</summary>
+    public StatementLimit Token(TimeSpan atMost, CancellationToken cancellationToken)
+    {
+        var remaining = Remaining;
+        return new StatementLimit(time, remaining < atMost ? remaining : atMost, cancellationToken);
+    }
+
     /// <summary>Cancels with its caller's token or when the time is up. Disposing it also stops the timer.</summary>
     internal sealed class StatementLimit : IDisposable
     {
@@ -116,6 +123,12 @@ internal sealed class AgentDatabaseRemover(IEngineConnector connector, EngineEnd
 {
     public static readonly TimeSpan Pause = TimeSpan.FromMilliseconds(200);
 
+    /// <summary>
+    /// How long one eviction or drop may take. Against a database that another session holds in single-user mode,
+    /// SQL Server does not fail these statements: it waits, and reports error 5064 only when the wait is cancelled.
+    /// </summary>
+    public static readonly TimeSpan StatementWait = TimeSpan.FromSeconds(3);
+
     /// <summary>The user sessions, other than the asking one, that hold the database.</summary>
     public static string HoldersStatement(int databaseId) =>
         "SELECT DISTINCT l.request_session_id FROM sys.dm_tran_locks AS l JOIN sys.dm_exec_sessions AS s ON s.session_id = l.request_session_id " +
@@ -144,6 +157,7 @@ internal sealed class AgentDatabaseRemover(IEngineConnector connector, EngineEnd
         IEngineSession? session = null;
         var left = $"the database of the branch '{branch}'";
         Exception? last = null;
+        var immediately = false;
         try
         {
             while (true)
@@ -156,6 +170,8 @@ internal sealed class AgentDatabaseRemover(IEngineConnector connector, EngineEnd
                         $"Run the command again.{(last is null ? string.Empty : " Last error: " + last.Message)}", last);
                 }
 
+                var afterKill = immediately;
+                immediately = false;
                 try
                 {
                     session ??= await RunAsync(deadline, t => connector.ConnectAsync(endpoint, password, t), cancellationToken).ConfigureAwait(false);
@@ -194,9 +210,14 @@ internal sealed class AgentDatabaseRemover(IEngineConnector connector, EngineEnd
                         await session.DisposeAsync().ConfigureAwait(false);
                         session = null;
                     }
+
+                    // A holder takes the single-user database again within milliseconds, so the eviction is tried again right
+                    // after its session was ended. Only once, so that a round that ends one without success still pauses.
+                    (session, var ended) = await EndHoldersAsync(branch, primaryPath, deadline, cancellationToken).ConfigureAwait(false);
+                    immediately = ended && !afterKill;
                 }
 
-                if (!deadline.Expired)
+                if (!immediately && !deadline.Expired)
                 {
                     await Task.Delay(Pause, _time, cancellationToken).ConfigureAwait(false);
                 }
@@ -214,39 +235,78 @@ internal sealed class AgentDatabaseRemover(IEngineConnector connector, EngineEnd
     private static async Task DropAsync(IEngineSession session, FolderDatabase database, RemovalDeadline deadline, CancellationToken cancellationToken)
     {
         var name = Quoting.Identifier(database.Name);
+
+        // An offline or unrecovered database cannot be altered, and nobody can use it.
+        if (database.State is "ONLINE" or "EMERGENCY")
+        {
+            await ExecuteAsync(session, $"ALTER DATABASE {name} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;", deadline, cancellationToken).ConfigureAwait(false);
+        }
+
+        await ExecuteAsync(session, $"DROP DATABASE {name};", deadline, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// After an eviction or a drop that failed: looks the database up again, on a new session, and ends each session that
+    /// still holds it while it is <c>SINGLE_USER</c>. Returns that session for the next try, and whether there was a holder.
+    /// </summary>
+    private async Task<(IEngineSession? Session, bool Ended)> EndHoldersAsync(
+        string branch, string? primaryPath, RemovalDeadline deadline, CancellationToken cancellationToken)
+    {
+        IEngineSession? session = null;
+        var ended = false;
         try
         {
-            // An offline or unrecovered database cannot be altered, and nobody can use it.
-            if (database.State is "ONLINE" or "EMERGENCY")
+            if (deadline.Expired)
             {
-                await ExecuteAsync(session, $"ALTER DATABASE {name} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;", deadline, cancellationToken).ConfigureAwait(false);
+                return (null, false);
             }
 
-            await ExecuteAsync(session, $"DROP DATABASE {name};", deadline, cancellationToken).ConfigureAwait(false);
-        }
-        catch (EngineSqlException ex) when (!ex.OutcomeUnknown)
-        {
-            // The server refused: another session may hold the single slot. After a timeout or a lost connection nothing
-            // is assumed, and the next round looks the database up first.
-            var holders = await RunAsync(deadline, t => session.QueryAsync(HoldersStatement(database.Id), t), cancellationToken).ConfigureAwait(false);
-            foreach (var holder in holders)
+            session = await RunAsync(deadline, t => connector.ConnectAsync(endpoint, password, t), cancellationToken).ConfigureAwait(false);
+            var open = session;
+            var found = await RunAsync(deadline, t => BranchDatabases.FindAsync(open, branch, primaryPath, t), cancellationToken).ConfigureAwait(false);
+            if (found.Any(d => !d.IsBranchs))
             {
-                try
+                // The next round says which, and drops nothing.
+                return (session, false);
+            }
+
+            foreach (var database in found)
+            {
+                var holders = await RunAsync(deadline, t => open.QueryAsync(HoldersStatement(database.Id), t), cancellationToken).ConfigureAwait(false);
+                foreach (var holder in holders)
                 {
-                    await ExecuteAsync(session, KillStatement(database.Id, Convert.ToInt32(holder[0], CultureInfo.InvariantCulture)), deadline, cancellationToken)
-                        .ConfigureAwait(false);
-                }
-                catch (EngineSqlException gone) when (!gone.OutcomeUnknown)
-                {
-                    // It left on its own; the others still have to be ended.
+                    try
+                    {
+                        await ExecuteAsync(open, KillStatement(database.Id, Convert.ToInt32(holder[0], CultureInfo.InvariantCulture)), deadline, cancellationToken)
+                            .ConfigureAwait(false);
+                        ended = true;
+                    }
+                    catch (EngineSqlException gone) when (!gone.OutcomeUnknown)
+                    {
+                        // It left on its own; the others still have to be ended.
+                        ended = true;
+                    }
                 }
             }
+
+            return (session, ended);
+        }
+#pragma warning disable CA1031 // The next round starts over, until the deadline.
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+#pragma warning restore CA1031
+        {
+            if (session is not null)
+            {
+                await session.DisposeAsync().ConfigureAwait(false);
+            }
+
+            return (null, false);
         }
     }
 
     private static async Task ExecuteAsync(IEngineSession session, string sql, RemovalDeadline deadline, CancellationToken cancellationToken)
     {
-        using var source = deadline.Token(cancellationToken);
+        using var source = deadline.Token(StatementWait, cancellationToken);
         source.Token.ThrowIfCancellationRequested();
         await session.ExecuteAsync(sql, source.Token).ConfigureAwait(false);
     }

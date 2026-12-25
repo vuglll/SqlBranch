@@ -62,7 +62,7 @@ public sealed class AgentDatabaseRemoverTests
     }
 
     [Fact]
-    public async Task After_a_statement_that_ran_into_its_limit_the_database_is_looked_up_again_and_nothing_is_ended()
+    public async Task After_a_statement_that_ran_into_its_limit_the_database_is_looked_up_again_before_a_holder_is_ended()
     {
         Add(AgentEngine.Branch, AgentEngine.Primary);
         _engine.Holders.Add(60);
@@ -74,16 +74,30 @@ public sealed class AgentDatabaseRemoverTests
                 return null;
             }
 
+            // What a held database really gives: error 5064 together with the cancel.
             first = false;
-            return new OperationCanceledException();
+            return new SqlBranch.Core.Engine.EngineSqlException("cancelled", [5064, 0], 16);
         };
 
         await _engine.RemoveAsync();
 
-        Assert.Equal(-1, _engine.IndexOf("KILL"));
-        Assert.Equal(-1, _engine.IndexOf("dm_tran_locks"));
-        var lookup = _engine.Log.FindIndex(_engine.IndexOf(Single) + 1, l => l == BranchDatabases.FilesSql);
-        Assert.True(lookup > 0 && lookup < _engine.Log.FindLastIndex(l => l == Single));
+        var failed = _engine.IndexOf(Single);
+        var lookup = _engine.Log.FindIndex(failed + 1, l => l == BranchDatabases.FilesSql);
+        Assert.True(failed < lookup && lookup < _engine.IndexOf("dm_tran_locks") && lookup < _engine.IndexOf("KILL 60;"), string.Join('\n', _engine.Log));
+        Assert.Empty(_engine.Databases);
+    }
+
+    [Fact]
+    public async Task A_holder_that_comes_back_is_tried_again_at_once_only_every_other_time()
+    {
+        Add(AgentEngine.Branch, AgentEngine.Primary);
+        _engine.Holders.Add(60);
+        _engine.Fail = sql => sql == Single ? AgentEngine.Refusal(5064) : null;
+
+        await Assert.ThrowsAsync<SqlBranchException>(() => _engine.RemoveAsync());
+
+        // Two tries for each pause of 200 ms in the 30 seconds.
+        Assert.InRange(_engine.Count("KILL 60;"), 298, 300);
     }
 
     [Theory]

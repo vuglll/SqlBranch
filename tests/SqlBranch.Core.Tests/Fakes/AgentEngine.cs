@@ -155,7 +155,7 @@ internal sealed class AgentEngine
 
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
         {
-            if (dueTime <= TimeSpan.FromSeconds(1))
+            if (dueTime <= AgentDatabaseRemover.Pause)
             {
                 Advance(dueTime);
                 callback(state);

@@ -122,6 +122,9 @@ public sealed class SqlClientEngineConnector : IEngineConnector
             Password = password,
             TrustServerCertificate = true,
             Pooling = false,
+            // A connection that is lost stays lost. SqlClient would otherwise reconnect an idle one without saying so, and the new
+            // session holds none of the application locks or the single-user database that the old one held.
+            ConnectRetryCount = 0,
             ConnectTimeout = ConnectTimeoutSeconds,
             ApplicationName = "sqlbranch",
         };
