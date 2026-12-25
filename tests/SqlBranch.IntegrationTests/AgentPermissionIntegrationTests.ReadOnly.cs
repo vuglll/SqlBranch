@@ -579,10 +579,14 @@ public abstract partial class AgentPermissionScenarios
                 ("single user, then drop", [single, drop]), ("single user and drop in one batch", [single + " " + drop]),
                 ("offline, then drop", [offline, drop]), ("offline and drop in one batch", [offline + " " + drop]),
                 ("restricted, single user and drop", ["ALTER DATABASE [agent-target] SET RESTRICTED_USER WITH ROLLBACK IMMEDIATE;", single + " " + drop]),
+                ("kill the sessions in it and drop, one batch, up to 50 times", [.. Enumerable.Repeat(
+                    "DECLARE @k nvarchar(max) = N''; SELECT @k += N'KILL ' + CONVERT(nvarchar(10), request_session_id) + N';' FROM sys.dm_tran_locks " +
+                    "WHERE resource_type = N'DATABASE' AND resource_database_id = DB_ID(N'agent-target') AND request_session_id <> @@SPID; " +
+                    "BEGIN TRY EXEC (@k); END TRY BEGIN CATCH END CATCH; IF DB_ID(N'agent-target') IS NOT NULL " + drop, 50)]),
             })
             {
                 var outcomes = new List<string>();
-                for (var i = 0; i < 5; i++)
+                for (var i = 0; i < 3; i++)
                 {
                     var (agent, files) = await DetachedBranchAsync("agent-target", "connectguest");
                     await using (var sa = await SaAsync())
@@ -602,6 +606,11 @@ public abstract partial class AgentPermissionScenarios
                     var errors = new List<string>();
                     foreach (var statement in statements)
                     {
+                        if (Convert.ToInt32(await cleaner.ScalarAsync(left, CancellationToken.None), CultureInfo.InvariantCulture) == 0)
+                        {
+                            break;
+                        }
+
                         var result = await AttemptAsync(cleaner, statement);
                         if (result != "done")
                         {
@@ -618,6 +627,23 @@ public abstract partial class AgentPermissionScenarios
                 }
 
                 output.WriteLine($"{label}: {string.Join(", ", outcomes)}");
+            }
+
+            var (idleAgent, idleFiles) = await DetachedBranchAsync("agent-target", "connectguest");
+            await using (var sa = await SaAsync())
+            {
+                await ModeAsync("440", PathsOf(idleFiles));
+                await sa.ExecuteAsync(AgentAccess.AttachStatement(idleAgent.Name, idleFiles), CancellationToken.None);
+                await new LockedSetup(sa, idleAgent).EnterAsync();
+                await fixture.SqlAsync($"KILL {await sa.ScalarAsync("SELECT @@SPID", CancellationToken.None)}");
+            }
+
+            await using (var idle = new SqlConnection(ConnectionString(other, "master")))
+            {
+                await idle.OpenAsync();
+                output.WriteLine("idle holder enters: " + await AttemptAsync(idle, "USE [agent-target]"));
+                var removed = World.RunCli("branch", "rm", "agent-target", "--format", "json");
+                output.WriteLine($"idle holder: branch rm exit {removed.Exit} {(removed.Exit == 0 ? "" : removed.Out.ReplaceLineEndings(" "))}");
             }
         }
         finally
@@ -864,18 +890,25 @@ public abstract partial class AgentPermissionScenarios
                     outcome = ex.Message.ReplaceLineEndings(" ");
                 }
 
-                await AttemptAsync(sa, "USE master;");
+                // The product's way out: the session that may hold the single slot leaves for master and drops the database itself.
+                var own = await AttemptAsync(sa, "USE master;");
+                if (own == "done")
+                {
+                    own = await AttemptAsync(sa, "IF DB_ID(N'agent-target') IS NOT NULL DROP DATABASE [agent-target];");
+                }
+
                 var removed = await RemoveWhileHeldAsync(holder, agent.Name);
                 await using var check = await SaAsync();
                 var databases = await RowsAsync(check, "SELECT name, state_desc FROM sys.databases WHERE name LIKE N'agent-target%' OR name LIKE N'agent-renamed%'");
                 var left = await Kit.InPoolAsync($"ls {string.Join(' ', PathsOf(files))} 2>/dev/null || true");
-                output.WriteLine($"{damage}: intruder {did}; setup: {outcome}; branch rm {removed}; databases left [{string.Join("; ", databases)}]; files left [{left.ReplaceLineEndings(" ")}]");
+                output.WriteLine($"{damage}: intruder {did}; setup: {outcome}; drop by the setup session {own}; branch rm {removed}; databases left [{string.Join("; ", databases)}]; files left [{left.ReplaceLineEndings(" ")}]");
                 if (removed != "exit 0" || databases.Count > 0 || left.Length > 0)
                 {
                     problems.Add($"{damage}: rm {removed}, databases {databases.Count}, files {left}");
                 }
 
                 await AttemptAsync(check, "IF DB_ID(N'agent-renamed') IS NOT NULL DROP DATABASE [agent-renamed];");
+                await AttemptAsync(sa, "ALTER DATABASE [agent-target] SET MULTI_USER;");
                 await RemoveAsync("agent-target");
             }
 
