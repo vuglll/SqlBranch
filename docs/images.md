@@ -179,6 +179,16 @@ docker exec --user 0 sqlbranch-engine rm /pool/engine/credentials.json.new
   goes into the pool and the pool needs room for both. `pool_full` names the
   bytes needed and available. A URL build copies nothing, so it needs room for
   the restored files only.
+  When the restored files do not fit a `loop-xfs` pool, the message also names a
+  `poolSize` that fits what the pool holds now plus the space needed, with 10
+  percent added and rounded up to the next 10 GB:
+
+  ```text
+  The pool is too full for the restored database files: it needs 80 GiB and 54 GiB is available. A pool with poolSize 100GB would fit them. The size is fixed when the pool is created: set poolSize, then run 'sqlbranch teardown --force' and 'sqlbranch init'. This removes every image and branch. The container host needs 100GB of free space for the new pool, so check that first.
+  ```
+
+  A refusal before the copy says that the backup was not checked yet before this
+  advice.
   Every build also keeps a 64 MiB reserve file in its build folder while it
   runs. If a script or a restore fills the pool, the cleanup deletes that file
   first, so SQL Server has room to drop the temporary database.

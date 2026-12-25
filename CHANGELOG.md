@@ -129,6 +129,8 @@ See [docs/engine.md](docs/engine.md#sqlbranch-pool-upgrade---yes) and
 - Ctrl+C now cancels a `--from-bak` build and removes what it made; a second
   Ctrl+C stops at once.
 - One build copies its backup at a time; a second one waits.
+- When the restored files of a backup do not fit a `loop-xfs` pool, the
+  `pool_full` message names a `poolSize` that would fit them.
 - Library: `ImageCatalog.ListAsync` in SqlBranch.Core, which ships inside
   SqlBranch.Testing, now needs the pool location when no parsed credentials
   are passed, and throws `ArgumentNullException` without it.

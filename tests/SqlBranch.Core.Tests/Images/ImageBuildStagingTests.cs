@@ -713,4 +713,109 @@ public sealed partial class ImageBuildTests
         Assert.Contains($"the staged backup of build {name[0]}", ErrorMessage(run.Json), StringComparison.Ordinal);
         Assert.DoesNotContain(name[1], run.Json.GetRawText() + run.Err, StringComparison.Ordinal);
     }
+
+    // ---- "Pool full names a pool size that fits" ----
+
+    private const long HalfGib = 1L << 29;
+
+    private const string Hint =
+        "A pool with poolSize 100GB would fit them. The size is fixed when the pool is created: set poolSize, then run 'sqlbranch teardown --force' and 'sqlbranch init'. " +
+        "This removes every image and branch. The container host needs 100GB of free space for the new pool, so check that first.";
+
+    /// <summary>A pool with 1.5 GiB used and 54 GiB free, and restored files of 80 GiB.</summary>
+    private void TooSmallPool(long backup = Gib)
+    {
+        Sizes(backup, 80 * Gib);
+        _free = 54 * Gib;
+        _poolTotal = _free + (3 * HalfGib);
+        _engineFree = 1000 * Gib;
+    }
+
+    [Fact]
+    public void A_refusal_before_the_copy_names_a_pool_size_after_saying_the_backup_was_not_checked()
+    {
+        ManagedPool();
+        TooSmallPool();
+
+        var run = Build();
+
+        Assert.Equal("pool_full", ErrorCode(run.Json));
+        Assert.Equal($"The pool is too full for the restored database files: it needs 80 GiB and 54 GiB is available. {NotChecked} {Hint}", ErrorMessage(run.Json));
+        Assert.Empty(_world.Runtime.Copies);
+    }
+
+    [Fact]
+    public void A_shortage_found_after_the_inspection_names_the_same_pool_size()
+    {
+        ManagedPool();
+        TooSmallPool();
+        // The size is not known early, so the check comes after the copy, which is then part of what the pool holds.
+        _world.Connector.RowsHandler = (sql, parameters) =>
+            IsHeadRead ? throw new EngineSqlException("cut off", [3013]) : Rows(sql, parameters);
+
+        var run = Build();
+
+        Assert.Equal($"The pool is too full for the restored database files: it needs 80 GiB and 53 GiB is available. {Hint}", ErrorMessage(run.Json));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_copy_in_the_pool_counts_the_backup_in_the_suggested_size(bool folderFails)
+    {
+        ManagedPool();
+        TooSmallPool(15 * Gib);
+        if (folderFails)
+        {
+            _failScript = script => script == StagingFolder.CreateScript;
+        }
+        else
+        {
+            _engineFree = 0;
+        }
+
+        var run = Build();
+
+        // (1.5 + 80 + 15) GiB with 10 percent added is 113.98 GB.
+        Assert.Contains("it needs 95 GiB and 54 GiB is available", ErrorMessage(run.Json), StringComparison.Ordinal);
+        Assert.Contains("poolSize 120GB", ErrorMessage(run.Json), StringComparison.Ordinal);
+        Assert.Contains("needs 120GB of free space", ErrorMessage(run.Json), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_plain_pool_names_no_pool_size()
+    {
+        TooSmallPool();
+
+        var run = Build();
+
+        Assert.Equal("pool_full", ErrorCode(run.Json));
+        Assert.DoesNotContain("poolSize", ErrorMessage(run.Json), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_shortage_with_an_unknown_restored_size_names_no_pool_size()
+    {
+        ManagedPool();
+        Sizes(20 * Gib, 0);
+        _free = 10 * Gib;
+        _inspectFailure = new EngineSqlException("cut off", [3013]);
+
+        var run = Build();
+
+        Assert.Equal("pool_full", ErrorCode(run.Json));
+        Assert.DoesNotContain("poolSize", ErrorMessage(run.Json), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_backup_in_the_import_folder_gets_the_pool_size_too()
+    {
+        ManagedPool();
+        TooSmallPool();
+
+        var failure = await BuildDirectAsync(DirectBuilder(), new ImageBuildRequest("shop", "/work/shop.bak", Gib, EngineBackupPath: "/pool/import/shop.bak"));
+
+        Assert.Equal($"The pool is too full for the restored database files: it needs 80 GiB and 54 GiB is available. {Hint}", failure!.Message);
+    }
 }
+

@@ -452,7 +452,7 @@ Without an explicit path, Docker failure reports `docker_unavailable`.
 | `thin_required` | 3 | `requireThin` is on and the clone mode is `copy`. |
 | `foreign_container` | 3 | A container named `sqlbranch-engine` exists that SqlBranch did not create. |
 | `init_failed` | 1 | A first `init` failed; what it created was removed. |
-| `pool_full` | 1 | The pool has too little free space; the message names what is needed and available. |
+| `pool_full` | 1 | The pool has too little free space; the message names what is needed and available. When the restored files of an `image build` do not fit a `loop-xfs` pool, it also names a `poolSize` that would fit them; see [images.md](images.md#limits). |
 | `temp_full` | 1 | Client scratch ran out of space. |
 | `bacpac_invalid` | 1 | The readable file is not a valid BACPAC. |
 | `image_not_found` | 1 | The named image does not exist. |

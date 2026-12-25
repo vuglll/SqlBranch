@@ -118,7 +118,9 @@ public sealed partial class ImageBuilder
             };
             if (pool.Free < needed)
             {
-                throw PoolFreeSpace.TooFull(what, needed, pool.Free, NotCheckedYet);
+                // The hint is about the restored files, so it needs their size; "needed" then counts a copy in the pool.
+                var hint = restored is null ? null : PoolFreeSpace.SizeHint(state.Pool.Kind, pool.Total, pool.Free, needed);
+                throw PoolFreeSpace.TooFull(what, needed, pool.Free, hint is null ? NotCheckedYet : $"{NotCheckedYet} {hint}");
             }
 
             await StepDoneAsync("check-backup-space", cancellationToken).ConfigureAwait(false);
@@ -143,6 +145,17 @@ public sealed partial class ImageBuilder
             {
                 // Intentionally empty.
             }
+        }
+    }
+
+    /// <summary>The check before the restore, when the backup was inspected and its size is certain.</summary>
+    private async Task RequireRestoreSpaceAsync(State state, CancellationToken cancellationToken)
+    {
+        var (_, pool) = await StagingFolder.ReadDisksAsync(_runtime, _engineName, cancellationToken).ConfigureAwait(false);
+        var needed = state.Inspection.TotalBytes;
+        if (pool.Free < needed)
+        {
+            throw PoolFreeSpace.TooFull("the restored database files", needed, pool.Free, PoolFreeSpace.SizeHint(state.Pool!.Kind, pool.Total, pool.Free, needed));
         }
     }
 

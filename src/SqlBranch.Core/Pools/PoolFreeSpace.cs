@@ -51,6 +51,26 @@ public static class PoolFreeSpace
     }
 
     /// <summary>
+    /// For a restore that does not fit a managed pool: the <c>poolSize</c> that would fit what the pool holds now plus
+    /// <paramref name="needed"/> bytes, with 10 percent added and rounded up to the next 10 GB, and what changing it takes
+    /// (design D5 of stage-backups-outside-pool). Null for other pools, whose size SqlBranch does not set.
+    /// </summary>
+    internal static string? SizeHint(PoolKind kind, long total, long free, long needed)
+    {
+        if (kind != PoolKind.ManagedMount)
+        {
+            return null;
+        }
+
+        // Used is total minus available, so it includes what the file system itself takes.
+        var wanted = ((decimal)(total - free) + needed) * 11 / 10;
+        var size = (Math.Ceiling(wanted / 10_000_000_000) * 10).ToString("0", CultureInfo.InvariantCulture) + "GB";
+        return $"A pool with poolSize {size} would fit them. The size is fixed when the pool is created: set poolSize, then run " +
+            "'sqlbranch teardown --force' and 'sqlbranch init'. This removes every image and branch. " +
+            $"The container host needs {size} of free space for the new pool, so check that first.";
+    }
+
+    /// <summary>
     /// The <c>pool_full</c> error that names the space needed and the space available. <paramref name="note"/> follows that
     /// sentence, before any advice.
     /// </summary>

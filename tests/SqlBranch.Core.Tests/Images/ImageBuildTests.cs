@@ -30,6 +30,7 @@ public sealed partial class ImageBuildTests
     /// <summary>Free space of the engine's own disk, which is another disk than the pool's unless <see cref="_sharedDisk"/>.</summary>
     private long _engineFree = 1000 * Gib;
     private bool _sharedDisk;
+    private long _poolTotal = 500 * Gib;
     private bool _imageExists;
 
     /// <summary>What the engine says about the image folder on a format-2 pool: <c>none</c>, <c>legacy</c> or <c>catalog.json</c> as base64.</summary>
@@ -98,7 +99,7 @@ public sealed partial class ImageBuildTests
 
             if (script == StagingFolder.DiskScript)
             {
-                var pool = $"SQLBRANCH_DF={500 * Gib} {_free - _staged}";
+                var pool = $"SQLBRANCH_DF={_poolTotal} {_free - _staged}";
                 return FakeContainerRuntime.Ok((_sharedDisk ? pool : $"SQLBRANCH_DF={2000 * Gib} {_engineFree}") + "\n" + pool);
             }
 
@@ -396,7 +397,7 @@ public sealed partial class ImageBuildTests
         var order = new[]
         {
             "SQLBRANCH_EXISTS", "LABELONLY", "FILELISTONLY", "/head-", "SQLBRANCH_DF", "SQLBRANCH_GROUP", "mkdir '/pool/build/", "cp:", "SQLBRANCH_SHA256",
-            "LABELONLY", "HEADERONLY", "FILELISTONLY", "SQLBRANCH_FREE", "RESTORE DATABASE", "rm -f -- ", "SET RECOVERY SIMPLE", "CHECKPOINT", "sys.master_files", "sp_detach_db",
+            "LABELONLY", "HEADERONLY", "FILELISTONLY", "SQLBRANCH_DF", "RESTORE DATABASE", "rm -f -- ", "SET RECOVERY SIMPLE", "CHECKPOINT", "sys.master_files", "sp_detach_db",
             "rm -f '/pool/build/", "ATTACH_REBUILD_LOG", "MODIFY FILE", "sp_detach_db", "mkdir '/pool/images/", "base64 -d", "rm -rf '/pool/build/",
         };
         var position = -1;

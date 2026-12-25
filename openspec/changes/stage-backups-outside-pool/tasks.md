@@ -12,8 +12,8 @@
 
 ## 2. A pool size that fits
 
-- [ ] 2.1 Add the `poolSize` hint (design D5) to the check for restored files, for local and URL builds. Verify: unit tests for the 80 GiB example giving `100GB` in both places of the message, for a `plain` pool without the hint, and for a copy in the pool, where the size includes the backup.
-- [ ] 2.2 Update the `pool_full` row in `docs/cli-output.md` and the message in `docs/images.md`. Verify: the message in the docs is the same as in the code.
+- [x] 2.1 Add the `poolSize` hint (design D5) to the check for restored files, for local and URL builds. Verify: unit tests for the 80 GiB example giving `100GB` in both places of the message, for a `plain` pool without the hint, and for a copy in the pool, where the size includes the backup.
+- [x] 2.2 Update the `pool_full` row in `docs/cli-output.md` and the message in `docs/images.md`. Verify: the message in the docs is the same as in the code.
 
 ## 3. Leftovers
 

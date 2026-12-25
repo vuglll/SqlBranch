@@ -62,7 +62,7 @@ public sealed partial class ImageBuilder
 
         await StepDoneAsync("inspect", token).ConfigureAwait(false);
 
-        await RequireSpaceAsync(state.Inspection.TotalBytes, "the restored database files", token).ConfigureAwait(false);
+        await RequireRestoreSpaceAsync(state, token).ConfigureAwait(false);
         await StepDoneAsync("check-restore-space", token).ConfigureAwait(false);
 
         try

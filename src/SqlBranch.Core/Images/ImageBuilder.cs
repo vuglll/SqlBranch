@@ -445,7 +445,7 @@ public sealed partial class ImageBuilder
         await StepDoneAsync("inspect", cancellationToken).ConfigureAwait(false);
 
         // 5. Room for the restored files. A copy that is in the pool counts against the free space.
-        await RequireSpaceAsync(state.Inspection.TotalBytes, "the restored database files", cancellationToken).ConfigureAwait(false);
+        await RequireRestoreSpaceAsync(state, cancellationToken).ConfigureAwait(false);
         await StepDoneAsync("check-restore-space", cancellationToken).ConfigureAwait(false);
 
         // 6. Restore under the temporary name with the files in the build folder. The copy goes at once: msdb now shows its
@@ -872,9 +872,6 @@ public sealed partial class ImageBuilder
         EngineShell.TryRemoveAsync(_runtime, _engineName, path, keepMarker);
 
     // ---- shell and space ----
-
-    private Task RequireSpaceAsync(long needed, string what, CancellationToken cancellationToken) =>
-        PoolFreeSpace.RequireAsync(_runtime, _engineName, needed, what, cancellationToken);
 
     private Task<string> ShellAsync(string script, string what, CancellationToken cancellationToken) =>
         EngineShell.RunAsync(_runtime, _engineName, script, what, cancellationToken);
