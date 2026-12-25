@@ -277,18 +277,25 @@ public abstract partial class AgentPermissionScenarios
             await EnsureImageAsync("guestowner", "ALTER ROLE db_owner ADD MEMBER guest");
             await EnsureImageAsync("plain", "CREATE TABLE dbo.Item (Id int NOT NULL)");
             var other = await CreateAgentAsync("agent-other", "plain");
+            var second = await CreateAgentAsync("agent-second", "plain");
             var (agent, files) = await DetachedBranchAsync("agent-target", "guestowner");
             await using var sa = await SaAsync();
             await sa.ExecuteAsync(AgentAccess.AttachStatement(agent.Name, files), CancellationToken.None);
             await using (var intruder = new SqlConnection(ConnectionString(other, "master")))
             {
+                // An event notification needs a user for the login, so the first login makes one for a second agent's login.
                 await intruder.OpenAsync();
                 await BranchKit.ExecuteAsync(intruder, "ALTER DATABASE [agent-target] SET ENABLE_BROKER WITH ROLLBACK IMMEDIATE");
-                await BranchKit.ExecuteAsync(intruder, $"USE [agent-target]; CREATE USER planter FOR LOGIN [{other.Login}]; ALTER ROLE db_owner ADD MEMBER planter;");
-                await BranchKit.ExecuteAsync(intruder, "USE master; USE [agent-target];");
+                await BranchKit.ExecuteAsync(intruder, $"USE [agent-target]; CREATE USER planter FOR LOGIN [{second.Login}]; ALTER ROLE db_owner ADD MEMBER planter;");
+            }
+
+            await using (var planter = new SqlConnection(ConnectionString(second, "master")))
+            {
+                await planter.OpenAsync();
+                await BranchKit.ExecuteAsync(planter, "USE [agent-target]");
                 foreach (var statement in (string[])[FiredTable, .. EventNotificationCode, "ALTER ROLE db_owner DROP MEMBER guest", "ALTER ROLE db_owner DROP MEMBER planter"])
                 {
-                    await BranchKit.ExecuteAsync(intruder, $"EXEC sys.sp_executesql N'{statement.Replace("'", "''", StringComparison.Ordinal)}'");
+                    await BranchKit.ExecuteAsync(planter, $"EXEC sys.sp_executesql N'{statement.Replace("'", "''", StringComparison.Ordinal)}'");
                 }
             }
 
@@ -313,6 +320,7 @@ public abstract partial class AgentPermissionScenarios
         {
             await RemoveAsync("agent-target");
             await RemoveAsync("agent-other");
+            await RemoveAsync("agent-second");
         }
     }
 
@@ -467,11 +475,11 @@ public abstract partial class AgentPermissionScenarios
         try
         {
             var other = await CreateAgentAsync("agent-other", "plain");
+            // A user for its own login would end its access at once: the mapping replaces guest. A grant to public does not.
             var plant =
-                $"USE [{target}]; EXEC sys.sp_executesql N'SET XACT_ABORT ON; IF IS_MEMBER(''db_owner'') = 1 BEGIN BEGIN TRANSACTION; " +
-                $"CREATE USER hidden FOR LOGIN [{other.Login}]; GRANT CONTROL TO hidden; " +
-                "EXEC(N''CREATE TRIGGER planted ON DATABASE FOR CREATE_TABLE AS PRINT 1''); " +
-                "ALTER ROLE db_owner DROP MEMBER guest; COMMIT; END'";
+                $"USE [{target}]; IF IS_MEMBER('db_owner') = 1 BEGIN " +
+                "EXEC sys.sp_executesql N'CREATE TRIGGER planted ON DATABASE FOR CREATE_TABLE AS PRINT 1'; " +
+                "GRANT CONTROL TO public; GRANT CONNECT TO guest; ALTER ROLE db_owner DROP MEMBER guest; END";
             // Round -1 is the control: the planting batch gets there first. Rounds 0 to 9 are the race.
             var controlHid = false;
             for (var round = -1; round < 10; round++)
