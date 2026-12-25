@@ -44,7 +44,7 @@ A snapshot SHALL hold every transaction of the branch whose commit was durable b
 - **THEN** `msdb.dbo.backupset` has no new row for `dev1`, `dev1` is still in FULL recovery, and a differential backup made afterwards restores on top of the full backup
 
 ### Requirement: The pause has a limit
-The engine SHALL end the pause at a limit counted from its start, without help from the client: 30 seconds when files are cloned `thin`; in `copy` mode the time for the total file size at 10 MiB/s, at least 60 seconds. At the limit the command MUST discard the copy and exit 1 with `error.code` "operation_failed". The message SHALL name size and limit, and in `copy` mode the thin pool as a way out.
+Without help from the client, the engine SHALL end the pause when it has lasted the limit after `ALTER DATABASE` returned: 30 s for a `thin` clone; in `copy` mode the file size at 10 MiB/s, at least 60 s. A trigger enabled after the check can delay that statement, so this is no absolute maximum. At the limit the command MUST discard the copy and exit 1 with "operation_failed". The message SHALL name size and limit, and in `copy` mode the thin pool as a way out.
 
 #### Scenario: Client stopped
 - **WHEN** the clone mode is `copy`, the files of `dev1` are 100 MiB, and the client of `sqlbranch branch snapshot dev1 --as base1` is stopped with SIGSTOP during the pause while a write waits
@@ -61,7 +61,7 @@ The engine SHALL end the pause at a limit counted from its start, without help f
 - **THEN** the command stops waiting, exits with code 1 with `error.code` "operation_failed", copies no file, and `sqlbranch branch reset dev1` exits with code 0 afterwards
 
 ### Requirement: A stalled pause is ended by the client
-If the engine has not ended the pause 10 seconds after its limit, counted from just before the pause was requested, the command SHALL end its own pausing session, and MUST NOT end any other session, also not one with the same session id. It MUST then discard the copy and exit 1 with `error.code` "operation_failed".
+The command SHALL end its own pausing session when it has not ended 10 s after its release, or 10 s after the limit counted from just before the pause was requested, whichever is first. It MUST check session id and login time first and MUST NOT end a session with another login time. It MUST then discard the copy, exit 1 with "operation_failed", and MUST NOT name a trigger as the certain cause.
 
 #### Scenario: Trigger enabled after the check
 - **WHEN** the clone mode is `thin`, a server trigger for `ALTER_DATABASE` that writes to a table in `dev1` is enabled after the first check and before the pause (tested with a step injected there), the client keeps running, and a write to `dev1` waits
@@ -70,7 +70,8 @@ If the engine has not ended the pause 10 seconds after its limit, counted from j
 #### Scenario: Trigger enabled after the check, and the client stopped
 - **WHEN** the same trigger is enabled after the first check, and the client is stopped with SIGSTOP before the limit
 - **THEN** writes to `dev1` stay blocked while the client is stopped, and `sys.dm_server_suspend_status` names the pausing session
-- **AND** a write works after `KILL` of that session, or after SIGCONT, when the command ends the session and exits with code 1
+- **AND** a write works after `KILL` of that session, after `sqlbranch engine stop` and `sqlbranch engine start`, or after SIGCONT, when the command ends the session and exits with code 1
+- **AND** disabling the trigger alone does not let a write through
 
 #### Scenario: Session id used again
 - **WHEN** the pausing session is gone and its id belongs to a session with another login time (tested with a fake connector)
@@ -81,7 +82,9 @@ If the engine has not ended the pause 10 seconds after its limit, counted from j
 
 #### Scenario: Already paused, or a backup runs
 - **WHEN** another session holds a pause of `dev1`, or runs a `BACKUP` of it, and the user runs `sqlbranch branch snapshot dev1 --as base1`
-- **THEN** the command exits with code 1, `error.code` is "operation_failed", the message names both possible causes, and the command does not wait for the limit
+- **THEN** the command exits with code 1, `error.code` is "operation_failed", and the command does not wait for the limit
+- **AND** for a pause, the message names the pausing session and says to check that it is a stuck SqlBranch snapshot and not a backup before `KILL`
+- **AND** for a backup, the message is "SQL Server refused to pause branch dev1 (error 5069). A backup or another ALTER DATABASE of it is probably running."
 - **AND** the other pause or backup goes on
 
 #### Scenario: Pause replaced by another session
@@ -105,11 +108,11 @@ If the engine has not ended the pause 10 seconds after its limit, counted from j
 - **THEN** the command exits with code 1, the temporary database is detached and not dropped, and no file in that folder is deleted
 
 ### Requirement: Copy mode says that writes wait
-When files are copied in full, `branch snapshot` SHALL say on standard error, before the pause: the size, that writes to the branch wait, the limit in seconds, and that clients with a shorter command timeout, often 30 seconds, can fail.
+When files are copied in full, `branch snapshot` SHALL say on standard error, before the pause: the size, that writes to the branch wait, the copy limit in seconds, and that clients with a shorter command timeout, often 30 seconds, can fail. It MUST NOT present the copy limit as the longest possible pause.
 
 #### Scenario: Notice in copy mode
 - **WHEN** the clone mode is `copy`, the files of `dev1` are 10 GiB, and the user runs `sqlbranch branch snapshot dev1 --as base1 --format json`
-- **THEN** standard error contains "dev1", "10 GiB", "1024 s" and "30 s", and standard output is one JSON document
+- **THEN** standard error contains "dev1", "10 GiB", "copy limit", "1024 s" and "30 s", and standard output is one JSON document
 - **AND** in clone mode `thin` standard error has no such notice
 
 ### Requirement: A failed snapshot leaves the branch working
@@ -133,7 +136,7 @@ When `branch snapshot` fails or is cancelled after it began to create the image,
 - **THEN** the command exits with code 1, the message names the first failure and `/pool/build/7f3a`, and `sqlbranch status` exits with code 1 and lists it as `build_folder`
 
 ### Requirement: A killed client or engine needs no repair of the branch
-When the client of `branch snapshot` is killed, or the engine is stopped or killed, the branch SHALL be online and writable without a repair command, in the second case after `engine start`, and SHALL keep its durable commits. The one exception is a server trigger enabled after the check that blocks the pause: then the pausing session has to be ended with `KILL`. `status` SHALL list what the command left, as for a killed build.
+When the client of `branch snapshot` is killed, or the engine is stopped or killed, the branch SHALL be online and writable without a repair command, in the second case after `engine start`, and SHALL keep its durable commits. The one exception is a server trigger enabled after the check that blocks the pause: then the engine has to be stopped and started, or the pausing session ended with `KILL`. `status` SHALL list what the command left, as for a killed build.
 
 #### Scenario: Client killed during the copy
 - **WHEN** the clone mode is `copy` and the client is killed while the files of `dev1` are copied
