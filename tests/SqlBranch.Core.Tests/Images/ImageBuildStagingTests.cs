@@ -12,6 +12,9 @@ public sealed partial class ImageBuildTests
 {
     private const string Waiting = "Waiting for another build that is copying its backup";
 
+    private const string NotChecked =
+        "The backup itself was not checked yet: SqlBranch can only restore a full backup from the same or an older SQL Server version, so make sure of that before you change the pool.";
+
     private void Sizes(long backup, long restored)
     {
         _world.Files["/work/shop.bak"] = backup;
@@ -38,6 +41,8 @@ public sealed partial class ImageBuildTests
     private bool Deleted(string path) => _timeline.Contains($"sh: {StagingFolder.DeleteScript} {path}");
 
     private bool BuildFolderRemoved() => RemovedFolders().Any(l => l.Contains("/pool/build/", StringComparison.Ordinal) && !l.Contains("/head-", StringComparison.Ordinal));
+
+    private bool HeadDeleted() => _timeline.Any(l => l.StartsWith("sh: rm -rf '/tmp/head-", StringComparison.Ordinal));
 
     private async Task<FoundPool> PoolAsync() => await new PoolFinder(_world.Runtime, ManagedPaths.Default, _ => true).RequireAsync(
         _world.Services().LoadSettings(null), "/home/u/.sqlbranch/pool", CancellationToken.None);
@@ -91,7 +96,7 @@ public sealed partial class ImageBuildTests
         Assert.Contains("65 GiB", ErrorMessage(run.Json), StringComparison.Ordinal);
         Assert.Contains("54 GiB", ErrorMessage(run.Json), StringComparison.Ordinal);
         Assert.Empty(_world.Runtime.Copies);
-        Assert.True(BuildFolderRemoved());
+        Assert.False(Ran("mkdir '/pool/build/"));
     }
 
     [Theory]
@@ -125,8 +130,9 @@ public sealed partial class ImageBuildTests
         Assert.Equal("pool_full", ErrorCode(run.Json));
         Assert.Contains("20 GiB", ErrorMessage(run.Json), StringComparison.Ordinal);
         Assert.Contains("10 GiB", ErrorMessage(run.Json), StringComparison.Ordinal);
+        Assert.Contains(NotChecked, ErrorMessage(run.Json), StringComparison.Ordinal);
         Assert.Empty(_world.Runtime.Copies);
-        Assert.True(BuildFolderRemoved());
+        Assert.False(Ran("mkdir '/pool/build/"));
     }
 
     // ---- "Build checks space before restoring" ----
@@ -145,8 +151,9 @@ public sealed partial class ImageBuildTests
         Assert.Contains("50 GiB", ErrorMessage(run.Json), StringComparison.Ordinal);
         Assert.Contains("40 GiB", ErrorMessage(run.Json), StringComparison.Ordinal);
         Assert.Empty(_world.Runtime.Copies);
-        Assert.Contains(_timeline, l => l.StartsWith("sh: rm -rf '/pool/build/", StringComparison.Ordinal) && l.Contains("/head-", StringComparison.Ordinal));
-        Assert.True(BuildFolderRemoved());
+        Assert.True(HeadDeleted());
+        Assert.EndsWith(" available. " + NotChecked, ErrorMessage(run.Json), StringComparison.Ordinal);
+        Assert.False(Ran("mkdir '/pool/build/"));
     }
 
     [Fact]
@@ -181,9 +188,59 @@ public sealed partial class ImageBuildTests
         Assert.Equal("pool_full", ErrorCode(run.Json));
         Assert.Contains("50 GiB", ErrorMessage(run.Json), StringComparison.Ordinal);
         Assert.Contains("20 GiB", ErrorMessage(run.Json), StringComparison.Ordinal);
+        Assert.DoesNotContain("not checked yet", ErrorMessage(run.Json), StringComparison.Ordinal);
         Assert.StartsWith("/pool/build/", Copy().ContainerPath, StringComparison.Ordinal);
         Assert.True(Deleted(Copy().ContainerPath));
         Assert.False(Ran("RESTORE DATABASE"));
+    }
+
+    // ---- what the head shows about the kind ----
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_striped_or_log_backup_is_not_refused_early_and_ends_in_its_own_error(bool striped)
+    {
+        Sizes(Gib, 50 * Gib);
+        _free = 40 * Gib;
+        _engineFree = 100 * Gib;
+        if (striped)
+        {
+            _familyCount = 2;
+        }
+        else
+        {
+            _headers = [Header(1, 2, "Transaction Log")];
+            _files = [FileRow("Shop", @"C:\Data\Shop.mdf", "D", "PRIMARY", 50 * Gib, backedUp: 0), FileRow("Shop_log", @"C:\Data\Shop_log.ldf", "L", string.Empty, 0, backedUp: 0)];
+        }
+
+        var run = Build();
+
+        Assert.Equal(1, run.Exit);
+        Assert.Equal("unsupported_backup_type", ErrorCode(run.Json));
+        Assert.Single(_world.Runtime.Copies);
+    }
+
+    [Theory]
+    [InlineData("thin")]
+    [InlineData("copy")]
+    public void A_completely_full_pool_is_pool_full_before_the_build_folder_is_made(string mode)
+    {
+        _world.Host.DirectoryReflink = mode == "thin";
+        _free = 0;
+        _engineFree = 100 * Gib;
+        _failScript = script => script.Contains("mkdir '/pool/build/", StringComparison.Ordinal);
+
+        foreach (var sizeKnown in new[] { true, false })
+        {
+            _familyCount = sizeKnown ? 1 : 2;
+            var run = Build();
+
+            Assert.Equal("pool_full", ErrorCode(run.Json));
+        }
+
+        Assert.Empty(_world.Runtime.Copies);
+        Assert.False(Ran("mkdir '/pool/build/"));
     }
 
     // ---- 1.2: the early read ----
@@ -230,7 +287,7 @@ public sealed partial class ImageBuildTests
         var run = Build();
 
         Assert.Equal(0, run.Exit);
-        Assert.Contains(_timeline, l => l.StartsWith("sh: rm -rf '/pool/build/", StringComparison.Ordinal) && l.Contains("/head-", StringComparison.Ordinal));
+        Assert.True(HeadDeleted());
     }
 
     [Theory]
@@ -270,7 +327,8 @@ public sealed partial class ImageBuildTests
 
         Assert.IsAssignableFrom<OperationCanceledException>(failure);
         Assert.Empty(_world.Runtime.Copies);
-        Assert.True(BuildFolderRemoved());
+        Assert.True(HeadDeleted());
+        Assert.False(Ran("mkdir '/pool/build/"));
     }
 
     [Fact]
@@ -288,7 +346,7 @@ public sealed partial class ImageBuildTests
     [Theory]
     [InlineData(3 * 1024 * 1024, 1024 * 1024)]
     [InlineData(1000, 1000)]
-    public async Task The_early_read_sends_at_most_the_first_mebibyte_to_the_build_folder_and_deletes_it(int size, int sent)
+    public async Task The_early_read_sends_at_most_the_first_mebibyte_outside_the_pool_and_deletes_it(int size, int sent)
     {
         var sink = new CountingSink();
         _world.Runtime.StreamHandler = (_, _, _, _) => new FakeStreamingProcess(sink);
@@ -301,7 +359,7 @@ public sealed partial class ImageBuildTests
 
         Assert.Equal(sent, sink.Count);
         var write = Assert.Single(_world.Runtime.StreamExecs);
-        Assert.Matches("^/pool/build/[0-9a-f]{12}/head-[0-9a-f]{32}\\.bak$", write.Command[^1]);
+        Assert.Matches("^/tmp/head-[0-9a-f]{32}\\.bak$", write.Command[^1]);
         Assert.Contains($"sh: rm -rf '{write.Command[^1]}'", _timeline);
         Assert.True(IndexOf("/head-") < IndexOf("cp:"));
     }
@@ -360,9 +418,10 @@ public sealed partial class ImageBuildTests
         var release = _timeline.IndexOf("release: " + EngineLocks.Staging);
         Assert.True(take >= 0 && release > take);
         var held = _timeline.Skip(take + 1).Take(release - take - 1).ToList();
-        Assert.Equal(copyFails ? 1 : 2, held.Count);
+        Assert.Equal(copyFails ? 2 : 3, held.Count);
         Assert.Contains("SQLBRANCH_DF=", held[0], StringComparison.Ordinal);
-        Assert.Equal(!copyFails, held.Count == 2 && held[1].StartsWith("cp:", StringComparison.Ordinal));
+        Assert.Contains("mkdir", held[1], StringComparison.Ordinal);
+        Assert.Equal(!copyFails, held.Count == 3 && held[2].StartsWith("cp:", StringComparison.Ordinal));
     }
 
     [Theory]
@@ -395,7 +454,7 @@ public sealed partial class ImageBuildTests
         Assert.Equal(cancelled, failure is OperationCanceledException);
         Assert.Empty(_world.Runtime.Copies);
         Assert.False(Ran("SQLBRANCH_DF="));
-        Assert.True(BuildFolderRemoved());
+        Assert.False(Ran("mkdir '/pool/build/"));
         Assert.DoesNotContain(EngineLocks.Staging, _world.Connector.ReleasedLocks);
     }
 
@@ -501,7 +560,7 @@ public sealed partial class ImageBuildTests
             }
 
             Assert.Equal(step is "check-name" or "check-backup-space" ? 0 : 1, _world.Runtime.Copies.Count);
-            Assert.Equal(step != "check-name", BuildFolderRemoved());
+            Assert.Equal(step is not ("check-name" or "check-backup-space"), BuildFolderRemoved());
             Assert.Equal(_world.Connector.TakenLocks.Contains(EngineLocks.Staging), _world.Connector.ReleasedLocks.Contains(EngineLocks.Staging));
         }
     }

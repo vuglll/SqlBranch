@@ -50,8 +50,11 @@ public static class PoolFreeSpace
         }
     }
 
-    /// <summary>The <c>pool_full</c> error that names the space needed and the space available.</summary>
-    internal static SqlBranchException TooFull(string what, long needed, long free) =>
+    /// <summary>
+    /// The <c>pool_full</c> error that names the space needed and the space available. <paramref name="note"/> follows that
+    /// sentence, before any advice.
+    /// </summary>
+    internal static SqlBranchException TooFull(string what, long needed, long free, string? note = null) =>
         new(ErrorCodes.PoolFull,
-            $"The pool is too full for {what}: it needs {new ByteSize(needed).ToBinary()} and {new ByteSize(free).ToBinary()} is available.");
+            $"The pool is too full for {what}: it needs {new ByteSize(needed).ToBinary()} and {new ByteSize(free).ToBinary()} is available.{(note is null ? string.Empty : " " + note)}");
 }

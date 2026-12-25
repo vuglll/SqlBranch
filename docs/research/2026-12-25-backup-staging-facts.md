@@ -85,6 +85,21 @@ these showed what they are: `LABELONLY` gives `FamilyCount` 2 for two stripes, a
 log backup has `BackupSizeInBytes` 0 for its data file. A `RESTORE DATABASE` from the
 head fails with error 3287 for full, differential, log and newer backups alike.
 
+`image build` on a real engine and a `loop-xfs` pool, with restored files of 144 MiB,
+before this change (6953b85) and with an early refusal for every backup. "Little
+space" is 120 MiB free:
+
+| Backup | Enough space, both | Little space, before | Little space, refusing all early |
+|---|---|---|---|
+| Differential, 4 MiB | `unsupported_backup_type` | `unsupported_backup_type` | `pool_full` |
+| Log, 1.7 MiB | `unsupported_backup_type` | `unsupported_backup_type` | `pool_full` |
+| Striped, 21 MiB | `unsupported_backup_type` | `unsupported_backup_type` | `pool_full` |
+| 2025 backup on 2022, 36 MiB | `version_mismatch` | `version_mismatch` | `pool_full` |
+
+So the striped and log signs above are used to skip the early refusal. Differential
+and newer backups still get `pool_full` early, with a message that says that the
+backup was not checked yet.
+
 A set that is smaller than the prefix is complete, and `HEADERONLY` then answers
 normally.
 

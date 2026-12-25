@@ -26,7 +26,7 @@ Before copying a local backup, `image build` SHALL choose the engine container's
 - **THEN** the command exits with code 0 and the backup was staged on the engine's own disk
 
 ### Requirement: Build checks space before restoring
-Before restoring, `image build` SHALL check that free pool space is at least the restored files' total size, and MUST exit with code 1 and `error.code` "pool_full" when it is not, deleting the staged backup. For a local backup that it copies, it SHALL also make this check before the copy when it can read the size from the start of the backup, adding the backup size when the copy goes into the pool. When it cannot, the build SHALL go on and check after the copy.
+Before restoring, `image build` SHALL check that free pool space is at least the restored files' total size, and MUST exit with code 1 and `error.code` "pool_full" when it is not, deleting the staged backup. For a local backup that it copies, it SHALL also make this check before the copy when it can read the size from the start of the backup (exceptions below), adding the backup size when the copy goes into the pool. When it cannot, the build SHALL go on and check after the copy.
 
 #### Scenario: Not enough space to restore
 - **WHEN** the clone mode is `thin`, `shop.bak` is 20 GiB, its restored files total 50 GiB, free pool space is 40 GiB, and the engine's own disk has 100 GiB free
@@ -41,6 +41,19 @@ Before restoring, `image build` SHALL check that free pool space is at least the
 - **WHEN** the clone mode is `thin`, the backend is `loop-xfs`, reading the start of `shop.bak` fails, `shop.bak` is 20 GiB, its restored files total 50 GiB, free pool space is 40 GiB, and the engine's own disk has 100 GiB free (tested with a fake connector)
 - **THEN** `sqlbranch image build shop --from-bak shop.bak` copies the backup into the pool, then exits with code 1, `error.code` is "pool_full", and names 50 GiB needed and 20 GiB available
 - **AND** no copy of `shop.bak` is left
+- **AND** the message does not say that the backup was not checked yet
+
+### Requirement: Refusals before the copy do not promise a build
+A "pool_full" refusal before the copy SHALL say, before any advice, that the backup was not checked yet and that only a full backup from the same or an older SQL Server version can be restored. It MUST NOT refuse for the restored files when the start of the backup shows that it is striped across files or is a log backup; the build SHALL then go on and fail as it would without the early size.
+
+#### Scenario: Differential or newer backup with little space
+- **WHEN** the clone mode is `thin`, `shop.bak` is a differential backup, or a full backup of a newer SQL Server than the engine, its file list totals 144 MiB, and free pool space is 120 MiB
+- **THEN** `sqlbranch image build shop --from-bak shop.bak` exits with code 1, `error.code` is "pool_full", and the message says that the backup itself was not checked yet and that SqlBranch can only restore a full backup from the same or an older SQL Server version
+- **AND** the backup was not copied
+
+#### Scenario: Striped or log backup with little space
+- **WHEN** the clone mode is `thin`, `shop.bak` is one file of a striped backup or a log backup of 21 MiB, its file list totals 144 MiB, and free pool space is 120 MiB
+- **THEN** `sqlbranch image build shop --from-bak shop.bak` exits with code 1 and `error.code` is "unsupported_backup_type"
 
 ### Requirement: Staged backups are removed
 SqlBranch SHALL delete the copy of the backup it staged as soon as the restore ends, before any post-script runs, and also when the build fails or is cancelled. A backup the user placed under the pool's import folder SHALL be kept.

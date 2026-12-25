@@ -54,6 +54,8 @@ public sealed partial class ImageBuildTests
     /// <summary>The statement that fails with <see cref="_inspectFailure"/>: the first of the three inspections by default.</summary>
     private string _inspectFailOn = "LABELONLY";
 
+    private int _familyCount = 1;
+
     /// <summary>Answers the two <c>sys.master_files</c> queries (folder, database, query number from 1) instead of the default Shop files.</summary>
     private Func<string, string, int, IReadOnlyList<IReadOnlyDictionary<string, object?>>>? _masterFiles;
 
@@ -162,7 +164,18 @@ public sealed partial class ImageBuildTests
             ["RecoveryModel"] = "FULL",
         };
 
-    private static Dictionary<string, object?> FileRow(string logical, string physical, string type, string group, long size) =>
+    private static Dictionary<string, object?> BlankHeader()
+    {
+        var header = Header(1, 1, "Database");
+        foreach (var key in header.Keys.Where(k => k != "Position").ToArray())
+        {
+            header[key] = null;
+        }
+
+        return header;
+    }
+
+    private static Dictionary<string, object?> FileRow(string logical, string physical, string type, string group, long size, long backedUp = 1) =>
         new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase)
         {
             ["LogicalName"] = logical,
@@ -170,6 +183,7 @@ public sealed partial class ImageBuildTests
             ["Type"] = type,
             ["FileGroupName"] = group,
             ["Size"] = size,
+            ["BackupSizeInBytes"] = backedUp,
         };
 
     private static Dictionary<string, object?> MasterFile(string name, string physical, string type, long bytes) =>
@@ -191,12 +205,13 @@ public sealed partial class ImageBuildTests
 
         if (sql.Contains("LABELONLY", StringComparison.Ordinal))
         {
-            return [new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase) { ["FamilyCount"] = 1 }];
+            return [new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase) { ["FamilyCount"] = _familyCount }];
         }
 
         if (sql.Contains("HEADERONLY", StringComparison.Ordinal))
         {
-            return _headers;
+            // Of a cut-off backup the engine gives one row without type, name or version, as measured on 2022 and 2025.
+            return ((string)parameters["bak"]!).Contains("/head-", StringComparison.Ordinal) ? [BlankHeader()] : _headers;
         }
 
         if (sql.Contains("FILELISTONLY", StringComparison.Ordinal))
@@ -380,7 +395,7 @@ public sealed partial class ImageBuildTests
 
         var order = new[]
         {
-            "SQLBRANCH_EXISTS", "mkdir '/pool/build/", "FILELISTONLY", "/head-", "SQLBRANCH_GROUP", "SQLBRANCH_DF", "cp:", "SQLBRANCH_SHA256",
+            "SQLBRANCH_EXISTS", "LABELONLY", "FILELISTONLY", "/head-", "SQLBRANCH_GROUP", "SQLBRANCH_DF", "mkdir '/pool/build/", "cp:", "SQLBRANCH_SHA256",
             "LABELONLY", "HEADERONLY", "FILELISTONLY", "SQLBRANCH_FREE", "RESTORE DATABASE", "rm -f -- ", "SET RECOVERY SIMPLE", "CHECKPOINT", "sys.master_files", "sp_detach_db",
             "rm -f '/pool/build/", "ATTACH_REBUILD_LOG", "MODIFY FILE", "sp_detach_db", "mkdir '/pool/images/", "base64 -d", "rm -rf '/pool/build/",
         };
@@ -1005,9 +1020,9 @@ public sealed partial class ImageBuildTests
         var steps = ImageBuilder.StepNames(ImageSource.Backup).ToList();
         bool Reached(string name) => steps.IndexOf(step) >= steps.IndexOf(name);
 
-        // The build folder is made for the early size read, before the space check.
+        // The build folder is made after the space check, just before the copy.
         var buildFolder = RemovedFolders().Where(l => l.Contains("rm -rf '/pool/build/", StringComparison.Ordinal)).ToList();
-        Assert.Equal(Reached("check-backup-space"), buildFolder.Count == 1);
+        Assert.Equal(Reached("stage"), buildFolder.Count == 1);
 
         // The temporary database is attached between the restore and the first detach, and no other time.
         var attached = Reached("restore") && !Reached("detach");

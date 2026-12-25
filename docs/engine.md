@@ -362,6 +362,11 @@ next write deletes it, and after the rename none is left.
 /pool/.sqlbranch-pool         pool marker
 ```
 
+`image build` copies a local backup to `/sqlbranch-staging/`, outside the pool in
+the engine container's own file system, when Docker's disk has room for it, and
+into `/pool/build/<id>/` otherwise. The copy is deleted right after the restore.
+See [images.md](images.md#building-an-image).
+
 An upgrade binds a branch to the image's first version when its `createdAt` is
 at or after the manifest's `builtAt`; it does not use the manifest's filesystem
 modification time. An imported image keeps the archive producer's `builtAt`,

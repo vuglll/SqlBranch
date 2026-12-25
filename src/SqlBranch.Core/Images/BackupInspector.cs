@@ -85,6 +85,32 @@ public static partial class BackupInspector
     public const string FileListSql = "RESTORE FILELISTONLY FROM DISK = @bak WITH FILE = @file";
 
     /// <summary>
+    /// The size of the restored files as the first bytes of a backup give it, or null when they show a backup that is not a
+    /// full database backup in one file. A differential backup and the SQL Server version do not show there, so a size is no
+    /// proof that the backup can be restored.
+    /// </summary>
+    internal static async Task<long?> ReadHeadSizeAsync(IEngineSession session, string head, CancellationToken cancellationToken)
+    {
+        var label = await session.QueryRowsAsync(LabelSql, new Dictionary<string, object?> { [BackupParameter] = head }, cancellationToken).ConfigureAwait(false);
+        if (label.Any(r => Int(r, "FamilyCount") > 1))
+        {
+            return null;
+        }
+
+        var parameters = new Dictionary<string, object?> { [BackupParameter] = head, [FileParameter] = 1 };
+        var files = await session.QueryRowsAsync(FileListSql, parameters, cancellationToken).ConfigureAwait(false);
+
+        // A log backup holds no data: its data files have nothing backed up.
+        var data = files.Where(f => Str(f, "Type") == "D").ToArray();
+        if (data.Length > 0 && data.All(f => f.ContainsKey("BackupSizeInBytes") && Long(f, "BackupSizeInBytes") == 0))
+        {
+            return null;
+        }
+
+        return files.Count == 0 ? null : files.Sum(f => Long(f, "Size"));
+    }
+
+    /// <summary>
     /// The <c>RESTORE_OPTIONS</c> clause that names the region of an S3 backup, or an empty string. The region was
     /// checked against <c>^[a-z0-9-]{1,32}$</c> before it got here, and is checked again so it can never leave the JSON text.
     /// </summary>

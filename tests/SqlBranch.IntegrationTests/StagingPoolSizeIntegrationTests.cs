@@ -51,6 +51,20 @@ public sealed class StagingPoolSizeIntegrationTests(ITestOutputHelper output)
         Assert.Equal(string.Empty, left.StdOut.Trim());
     }
 
+    [IntegrationThinFact]
+    public async Task A_completely_full_pool_is_pool_full()
+    {
+        SkipTestException.UnlessManagedRequested();
+        await using var setup = await SmallPool.CreateAsync(output);
+        await setup.FillAsync();
+
+        var run = setup.World.RunCli("image", "build", "shop", "--from-bak", setup.Backup, "--format", "json");
+        output.WriteLine(run.Out + run.Err);
+
+        Assert.Equal(1, run.Exit);
+        Assert.Equal("pool_full", JsonDocument.Parse(run.Out).RootElement.GetProperty("error").GetProperty("code").GetString());
+    }
+
     /// <summary>A 3 GB managed pool with an engine, and an uncompressed backup of about 500 MB made on it.</summary>
     private sealed class SmallPool : IAsyncDisposable
     {
@@ -124,6 +138,15 @@ public sealed class StagingPoolSizeIntegrationTests(ITestOutputHelper output)
                 CancellationToken.None);
             Assert.True(result.Succeeded, result.StdErr);
             _output.WriteLine($"backup {BackupBytes}, restored {RestoredBytes}, wanted free {free}, free {result.StdOut.Trim()}");
+        }
+
+        /// <summary>Fills the pool until not one more block can be written.</summary>
+        public async Task FillAsync()
+        {
+            var result = await World.Runtime.ExecAsRootAsync(World.EngineName,
+                ["sh", "-c", $"dd if=/dev/zero of={Filler} bs=1M 2>/dev/null; dd if=/dev/zero bs=4k 2>/dev/null >> {Filler}; sync; df -B1 --output=avail /pool | tail -n 1"],
+                CancellationToken.None);
+            _output.WriteLine($"filled, free {result.StdOut.Trim()}");
         }
 
         public async ValueTask DisposeAsync()

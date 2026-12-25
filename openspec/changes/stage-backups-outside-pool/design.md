@@ -34,19 +34,20 @@ Each build creates the folder if it is missing, as root. So this works in existi
 
 ### D2. Read the size from the first 1 MiB
 
-This comes first, because the choice of the place needs the size. The client writes the first 1 MiB of the backup to `<build folder>/head-<token>.bak` in the pool, through the existing streaming `docker exec`. Only `RESTORE FILELISTONLY ... WITH FILE = 1` runs on it, the `Size` column is summed, and the file is deleted. The engine gave all files and their sizes from 64 KiB on 2022 and 2025; 1 MiB leaves a margin.
+This comes first, because the choice of the place needs the size. The client writes the first 1 MiB of the backup to `/tmp/head-<token>.bak` in the engine container, through the existing streaming `docker exec`, readable by SQL Server's user only. `RESTORE LABELONLY` and `RESTORE FILELISTONLY ... WITH FILE = 1` run on it, the `Size` column is summed, and the file is deleted. It is outside the pool, so the read needs no room there and the build folder is still made after the space check: a full pool gives `pool_full`, not a failed `mkdir`. It is never restored, so it needs no more protection than that. The engine gave all files and their sizes from 64 KiB on 2022 and 2025; 1 MiB leaves a margin.
 
 The full inspection cannot run on the head: of a cut-off backup `RESTORE HEADERONLY` returns a row without type, database name or version. So the head proves neither the backup type nor the SQL Server version.
 
 - The read uses its own connection, so a failure cannot harm the session that holds the build's locks.
 - If the read works, its sizes are used for the place and the early space check, and for nothing else.
 - Every failure except a cancel is caught, and the build goes on without a size. The full inspection after the copy gives the errors a user sees.
-- Open: for a differential, log or striped backup, or one from a newer SQL Server, the early space check can report "pool_full" before that inspection runs. Awaiting a decision.
+- No size is used when the head shows a backup that cannot be restored: `FamilyCount` above 1 (striped) or data files with `BackupSizeInBytes` 0 (log). The build then goes on as without the read and ends in the error of the full inspection.
+- A differential backup and a backup from a newer SQL Server cannot be told from a full one by the head. With too little space they are refused with "pool_full" before the copy, so that message says that the backup was not checked (D4).
 - With `--backup-set` above 1 the step is skipped, because later sets are not at the start.
 
 A backup in the import folder is not copied, so nothing changes for it. The check after the copy stays, because free space can change during the copy.
 
-*Alternatives:* parse the backup format in the client (rejected: only the engine reads backups), or keep only the late check (rejected: that is half of the problem).
+*Alternatives:* parse the backup format in the client (rejected: only the engine reads backups), keep only the late check (rejected: that is half of the problem), or refuse only after the copy and the full inspection (rejected: a backup that does not fit would again be copied first).
 
 ### D3. Choose the place before the copy
 
@@ -72,9 +73,17 @@ If Docker's data is on another disk than the `loop-xfs` file, the rule asks for 
 
 | Where the copy goes | Free pool space must be at least |
 |---|---|
-| Engine's disk | restored files |
+| Engine's disk | restored files; 1 MiB or the backup size, whichever is less, when the size is not known |
 | Pool, size known | restored files + backup |
 | Pool, size not known | backup; the restored files are checked after the copy |
+
+Every refusal before the copy adds, after the sizes and before any advice (the `poolSize` hint of D5 comes after it):
+
+```text
+The backup itself was not checked yet: SqlBranch can only restore a full backup from the same or an older SQL Server version, so make sure of that before you change the pool.
+```
+
+The check after the copy and the full inspection does not add it. The build folder is made after this check, just before the copy, while the lock is held.
 
 `df` does not see a copy that another build is about to make. So a build takes the session lock `sqlbranch:staging` before `df` and gives it back when the copy ends, in either place. A second build waits, prints "Waiting for another build that is copying its backup" once, and tries again every 2 seconds, like the wait for a credential name. An engine error or a cancel ends the build as it does there, and cleanup runs. If the client dies, SQL Server frees the lock. Builds that copy nothing do not take it.
 
@@ -106,7 +115,7 @@ A gap of moments remains between the end of the restore and the delete, in which
 |---|---|
 | `image build` from a backup, URL or scripts | Before its space check, lists the folder as root. It skips its own id, because a session can take its own lock again. For each other file it tries the lock of that build id. If it gets the lock, the build is dead and the file is deleted. A failure is a warning |
 | `status` | Lists the folder with its own root command, because the existing listing runs as SQL Server's user. If that fails, `status` fails with `operation_failed`, like the existing listing. It only tests the lock. Dead builds become mismatches of kind `staged_backup` |
-| `teardown`, or a new engine container | The folder goes with the container |
+| `teardown`, or a new engine container | The folder goes with the container, and so does a 1 MiB head file in `/tmp` that a killed build left |
 
 A build takes its lock before it creates any file and holds it until it ends. SQL Server frees the lock when the client dies or the engine stops. File names that do not match `<12 hex>-<32 hex>.bak` are ignored.
 

@@ -1,4 +1,3 @@
-using System.Globalization;
 using SqlBranch.Core.Containers;
 using SqlBranch.Core.Engine;
 using SqlBranch.Core.Output;
@@ -12,14 +11,22 @@ public sealed partial class ImageBuilder
     /// <summary>How much of a backup is enough to read its file list.</summary>
     internal const int HeadBytes = 1 << 20;
 
+    // Why a proven shortage does not promise that the build works once there is room: the backup is inspected after the copy.
+    private const string NotCheckedYet =
+        "The backup itself was not checked yet: SqlBranch can only restore a full backup from the same or an older SQL Server version, so make sure of that before you change the pool.";
+
+    /// <summary>The pool room a build needs at least, when nothing else is known to go there.</summary>
+    private const long SmallestBuildBytes = 1 << 20;
+
     private const string WaitingForCopy = "Waiting for another build that is copying its backup";
 
     /// <summary>Opens the backup on the client, to read its first bytes. A test replaces it.</summary>
     public Func<string, Stream>? OpenBackup { get; init; }
 
     /// <summary>
-    /// The size of the restored files, read from the start of the backup, or null when it cannot be read (design D2). Whatever
-    /// goes wrong, except a cancel, the build goes on without the size and the full inspection after the copy reports errors.
+    /// The size of the restored files, read from the start of the backup, or null when it cannot be read or the start shows a
+    /// backup that cannot be restored (design D2). Whatever goes wrong, except a cancel, the build goes on without the size and
+    /// the full inspection after the copy reports errors.
     /// </summary>
     private async Task<long?> ReadRestoredSizeAsync(State state, CancellationToken cancellationToken)
     {
@@ -29,7 +36,8 @@ public sealed partial class ImageBuilder
             return null;
         }
 
-        var head = $"{state.BuildDirectory}/head-{StagingFolder.NewToken()}.bak";
+        // Outside the pool, so that the read needs no room there and no build folder yet.
+        var head = $"/tmp/head-{StagingFolder.NewToken()}.bak";
         var written = false;
         try
         {
@@ -41,7 +49,7 @@ public sealed partial class ImageBuilder
             }
 
             written = true;
-            await using (var process = await _runtime.ExecStreamAsync(_engineName, ["sh", "-c", "cat > \"$1\"", "sh", head], StreamDirection.Write, cancellationToken).ConfigureAwait(false))
+            await using (var process = await _runtime.ExecStreamAsync(_engineName, ["sh", "-c", "umask 077; cat > \"$1\"", "sh", head], StreamDirection.Write, cancellationToken).ConfigureAwait(false))
             {
                 await process.Stream.WriteAsync(buffer.AsMemory(0, length), cancellationToken).ConfigureAwait(false);
                 if ((await process.WaitAsync(cancellationToken).ConfigureAwait(false)).ExitCode != 0)
@@ -52,10 +60,8 @@ public sealed partial class ImageBuilder
 
             // Its own connection: a failure here must not harm the session that holds the build's locks.
             await using var session = await _connector.ConnectAsync(state.Endpoint, state.SaPassword, cancellationToken).ConfigureAwait(false);
-            // Only the file list: of a cut-off backup the engine gives no header, so the full inspection runs on the copy.
-            var parameters = new Dictionary<string, object?> { [BackupInspector.BackupParameter] = head, [BackupInspector.FileParameter] = 1 };
-            var files = await session.QueryRowsAsync(BackupInspector.FileListSql, parameters, cancellationToken).ConfigureAwait(false);
-            return files.Count == 0 ? null : files.Sum(file => Convert.ToInt64(file["Size"], CultureInfo.InvariantCulture));
+            // Of a cut-off backup the engine gives no header, so the full inspection runs on the copy.
+            return await BackupInspector.ReadHeadSizeAsync(session, head, cancellationToken).ConfigureAwait(false);
         }
 #pragma warning disable CA1031 // The early size only saves time; no failure of it may fail a build that works without it.
         catch (Exception)
@@ -77,8 +83,6 @@ public sealed partial class ImageBuilder
     private async Task StageBackupAsync(IEngineSession session, State state, CancellationToken cancellationToken)
     {
         var request = state.Request;
-        // The early size read needs the build folder, so it is made before the space check.
-        await MakeBuildFolderAsync(state, cancellationToken).ConfigureAwait(false);
         var restored = await ReadRestoredSizeAsync(state, cancellationToken).ConfigureAwait(false);
         var owner = await StagingFolder.CreateAsync(_runtime, _engineName, cancellationToken).ConfigureAwait(false);
 
@@ -91,17 +95,20 @@ public sealed partial class ImageBuilder
             var file = Path.GetFileName(request.BackupHostPath);
             var (needed, what) = (onEngineDisk, restored) switch
             {
-                (true, null) => (0L, string.Empty),
+                // A pool with no room at all cannot take the build folder, whatever the sizes are.
+                (true, null) => (Math.Min(request.BackupBytes, SmallestBuildBytes), "the build"),
                 (true, { } size) => (size, "the restored database files"),
                 (false, null) => (request.BackupBytes, $"the staged copy of {file}"),
                 (false, { } size) => (size + request.BackupBytes, $"the staged copy of {file} and the restored database files"),
             };
             if (pool.Free < needed)
             {
-                throw PoolFreeSpace.TooFull(what, needed, pool.Free);
+                throw PoolFreeSpace.TooFull(what, needed, pool.Free, NotCheckedYet);
             }
 
             await StepDoneAsync("check-backup-space", cancellationToken).ConfigureAwait(false);
+            // Only now: a full pool must fail the check above, not the creation of the folder.
+            await MakeBuildFolderAsync(state, cancellationToken).ConfigureAwait(false);
 
             state.BackupPath = StagingFolder.CopyPath(onEngineDisk ? StagingFolder.Root : state.BuildDirectory, state.Id, StagingFolder.NewToken());
             // Set before the copy, so that a copy that fails or is cancelled half way is deleted too.
