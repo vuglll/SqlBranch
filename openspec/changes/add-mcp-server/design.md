@@ -102,7 +102,7 @@ The owner stays as the attach left it, `sa`.
 
 - a member of `sysadmin`, by `IS_SRVROLEMEMBER`;
 - a login made from a certificate or key, which cannot connect;
-- `##MS_PolicyEventProcessingLogin##` or `##MS_PolicyTsqlExecutionLogin##`, with any SID, while it is a disabled SQL login. Their SIDs differ between engine builds;
+- `##MS_PolicyEventProcessingLogin##` or `##MS_PolicyTsqlExecutionLogin##`, with any SID, while it is a disabled SQL login and no live session is logged in as it (disabling a login does not end its sessions). Their SIDs differ between engine builds;
 - a Windows login on a fixed list of exact name, type and well-known SID (task 1.2 records it);
 - an agent login whose name and full SID are in the management table (D4);
 - the login of a running image build: a SQL login `sqlbranch_build_<id>` while another session holds that build's lock. The ID is 12 hex characters, or for a BACPAC `l` and 32 hex characters, which must then equal the login's SID. When the lock is free, the login is read again and refused only if it still exists, because the build may just have ended.
@@ -148,7 +148,7 @@ A person who opens an agent's branch as `sa`, for example with `branch conn`, ca
 
 The lock is waited for 10 seconds together with the branch lock, and then the branch is reported as busy. Prune does not wait: it lists the name once in `skipped`, for an expired branch as well as in the sweep, before it touches the login or the database. SqlBranch never ends a running copy. One that hangs keeps this branch name busy until the engine restarts; `docs/mcp.md` says so.
 
-An ordinary create makes its folder in a script that takes the same lock without waiting. When the lock is held or the ID is open, it fails at once with `branch_exists`. Otherwise it first writes a new closed ID, so that a late claim that read the old content does nothing.
+An ordinary create whose name has the form `agent-` and 8 hex characters makes its folder in a script that takes the same lock without waiting. When the lock is held or the ID is open, it fails at once with `branch_exists`. Otherwise it first writes a new closed ID, so that a late claim that read the old content does nothing. For any other name nothing changes, and no lock file is made.
 
 **Create**, under the branch lock:
 
@@ -162,7 +162,7 @@ Undo first waits up to 10 seconds for the file lock. Then it runs in reverse: da
 
 **After a lost session** another command may have the name. Create does not go on. It opens a new session, waits up to 10 seconds for both locks, and undoes its work only when the open ID is still its own and a published folder, if there is one, has a record with its own `sqlbranch.mcp-key`. The key covers a 0.2.x client, which does not know the ID. Otherwise it changes nothing.
 
-**Remove**, in the one method that `rm`, `prune` and the testing library share: for an agent branch claim the name, read the record again, disable the login, close its sessions, drop the database, drop the login, delete the management record once no login has its SID. Then one script renames the verified branch folder, record inside, to `.tmp-<name>-<attempt ID>`, closes the ID, and deletes that folder. From the rename on the branch is gone and its name is free. If the script dies after it, prune deletes the rest. Ordinary branches are removed as today. A login that cannot be dropped is an error, and both records stay. A login without a matching management record is left alone with a warning. When `branch.json` cannot be read, a management record or a login with the branch's name makes it an agent branch. The check that a database's files are in the branch's folder stays as it is: with its own rights an agent cannot move or add files.
+**Remove**, in the one method that `rm`, `prune` and the testing library share: for an agent branch claim the name, read the record again, disable the login, close its sessions, drop the database, drop the login, delete the management record once no login has its SID. Then one script renames the verified branch folder, record inside, to `.tmp-<name>-<attempt ID>`, closes the ID, and deletes that folder. The branch disappears at the rename, and its name can be used again once the ID is closed and the lock released. If the script dies between the two, prune frees the name; if it dies later, prune deletes the rest. When the rename worked and the deletion failed, `rm` exits with code 1 and names `sqlbranch branch prune`. Ordinary branches are removed as today. A login that cannot be dropped is an error, and both records stay. A login without a matching management record is left alone with a warning. When `branch.json` cannot be read, a management record or a login with the branch's name makes it an agent branch. The check that a database's files are in the branch's folder stays as it is: with its own rights an agent cannot move or add files.
 
 **Sweep in `branch prune`.** For each login named `sqlbranch_mcp_<name>`, each management record, each `.tmp-<name>-*` folder and each open attempt ID, prune claims the name, or skips it when a lock is held. Under both locks it reads everything again, the expiry too:
 
@@ -174,7 +174,7 @@ Undo first waits up to 10 seconds for the file lock. Then it runs in reverse: da
 | None of these; no login has the management record's SID | Delete the management record. A login of that name with another SID stays, warn |
 | None of these; a login without a management record, or the record's SID under another name | Leave everything, warn |
 
-A `.tmp-` folder is what a dead create or removal left, and prune deletes it in every case, also when a new branch has the name. Prune closes its ID at the end. A read that fails is never "not there". `status` uses the same rules and changes nothing; an open ID with nothing else is not a mismatch. A login with only the name, and no management record, folder or database, is a warning there too: nothing of SqlBranch's is wrong. The testing library's prune skips the sweep.
+A `.tmp-` folder counts only when its name is exactly `.tmp-`, an agent branch name, `-` and an attempt ID of the fixed length; any other is left alone. It is what a dead create or removal left, and prune deletes it in every case, also when a new branch has the name. Prune closes its ID at the end. A read that fails is never "not there". `status` uses the same rules and changes nothing; an open ID with nothing else is not a mismatch. A login with only the name, and no management record, folder or database, is a warning there too: nothing of SqlBranch's is wrong. The testing library's prune skips the sweep.
 
 **`branch reset`** reads the owner label under the branch lock and refuses an agent branch. `--latest` on a format-1 pool still ends with `pool_upgrade_required` first. The code for other branches does not change.
 
