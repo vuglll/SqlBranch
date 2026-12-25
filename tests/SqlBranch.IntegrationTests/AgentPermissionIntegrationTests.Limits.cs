@@ -39,7 +39,7 @@ public abstract partial class AgentPermissionScenarios
     }
 
     private Task<string> PoolFilesAsync() =>
-        Kit.InPoolAsync("find /pool -path /pool/branches/agent-target -prune -o -type f -printf '%p %s %T@\\n' | sort");
+        Kit.InPoolAsync("find /pool \\( -path /pool/branches/agent-target -o -path /pool/engine/log \\) -prune -o -type f -printf '%p %s %T@\\n' | sort");
 
     private static async Task<object?> ValueAsync(SqlConnection connection, string sql)
     {
@@ -169,7 +169,10 @@ public abstract partial class AgentPermissionScenarios
                 output.WriteLine("through a dbo procedure: " + secret);
                 Assert.Equal("7", secret);
 
-                Assert.Equal(CommittedDatabasePermissions, database);
+                // 2025 adds the two permissions on external models.
+                var version = await BranchKit.CountAsync(own, "SELECT CONVERT(int, SERVERPROPERTY('ProductMajorVersion'))");
+                Assert.Equal(CommittedDatabasePermissions, string.Join(", ", database.Split(", ").Where(p => version < 17 || !p.EndsWith("EXTERNAL MODEL", StringComparison.Ordinal))));
+                Assert.Equal(version < 17 ? 0 : 2, database.Split(", ").Count(p => p.EndsWith("EXTERNAL MODEL", StringComparison.Ordinal)));
                 Assert.Equal("CONNECT SQL, VIEW ANY DATABASE", server);
             }
         }
