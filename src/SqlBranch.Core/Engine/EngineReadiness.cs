@@ -13,6 +13,9 @@ public sealed record EngineTimings
 
     public TimeSpan PollInterval { get; init; } = TimeSpan.FromSeconds(2);
 
+    /// <summary>How long <c>teardown</c> waits for user databases to finish recovery before it drops them.</summary>
+    public TimeSpan RecoveryTimeout { get; init; } = TimeSpan.FromSeconds(30);
+
     public static EngineTimings Default { get; } = new();
 }
 

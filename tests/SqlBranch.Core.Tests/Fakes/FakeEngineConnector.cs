@@ -22,6 +22,9 @@ internal sealed partial class FakeEngineConnector : IEngineConnector
     /// <summary>User databases and their files, as <c>sys.master_files</c> would list them.</summary>
     public Dictionary<string, List<string>> Databases { get; } = [];
 
+    /// <summary>How many times the databases still show as recovering after the engine accepts logins.</summary>
+    public int RecoveryPolls { get; set; }
+
     /// <summary>Databases whose DROP fails.</summary>
     public HashSet<string> FailDrop { get; } = [];
 
@@ -220,6 +223,12 @@ internal sealed partial class FakeEngineConnector : IEngineConnector
             if (sql == SqlBranch.Core.Engine.TeardownRunner.UserDatabasesSql)
             {
                 return Task.FromResult<IReadOnlyList<object?[]>>([.. owner.Databases.Keys.Order(StringComparer.Ordinal).Select(n => new object?[] { n })]);
+            }
+
+            if (sql == SqlBranch.Core.Engine.TeardownRunner.StartingDatabasesSql && owner.RecoveryPolls > 0)
+            {
+                owner.RecoveryPolls--;
+                return Task.FromResult<IReadOnlyList<object?[]>>([.. owner.Databases.Keys.Select(n => new object?[] { n })]);
             }
 
             IReadOnlyList<object?[]> rows = sql.Contains("sys.master_files", StringComparison.Ordinal)

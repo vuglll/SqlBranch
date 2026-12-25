@@ -70,7 +70,7 @@ internal sealed class CliWorld
 
     public CliServices Services() => new(
         Runtime, Connector, Environment, "/work", "/home/u", ManagedPaths.Default,
-        new EngineTimings { ReadyTimeout = TimeSpan.FromMilliseconds(100), PollInterval = TimeSpan.FromMilliseconds(5) },
+        new EngineTimings { ReadyTimeout = TimeSpan.FromMilliseconds(100), RecoveryTimeout = TimeSpan.FromSeconds(3), PollInterval = TimeSpan.FromMilliseconds(5) },
         ContainerLabels.EngineName,
         path => Directories.Contains(path),
         _ => PortFree,
