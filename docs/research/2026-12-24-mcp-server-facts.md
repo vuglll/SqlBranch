@@ -191,7 +191,7 @@ by the Microsoft note above the agent's code would run as the owner. SQL Server
 |---|---|
 | The permission lists on a real SqlBranch branch, on SQL Server 2022 and 2025, on both pool formats | Task 1.1, an integration test that stays |
 | That `flock` is in the engine image, and that a script and its `cp` hold the lock until they end, also after the client is killed | Task 2.1 |
-| Whether `guest` can be a member of `db_owner`, and who can then enter a restricted database | Task 1.2 |
+| Whether `guest` can be a member of `db_owner`, and who can then enter a restricted database | Settled 2026-12-25, and it breaks the design: see "Gate of task group 1" |
 | Which logins a clean 2022 and 2025 engine has, with their SIDs, which are disabled or in `sysadmin`, and what differs between cumulative updates | Task 1.2 |
 | That an attach with `RESTRICTED_USER` never lets another login in, with `guest` enabled, on 2022 and 2025 | Task 1.2 |
 | That `CREATE USER`, `ALTER ROLE`, `GRANT` and `DENY` roll back together | Task 1.2 |
@@ -203,3 +203,55 @@ by the Microsoft note above the agent's code would run as the owner. SQL Server
 | The mode of `branch.json` | Task 1.2 |
 | The tools inside a real Claude Code session, and the working directory it uses | Task 4.2 |
 | Docker Desktop for Windows | Not planned here |
+
+## Gate of task group 1: not passed (checked 2026-12-25)
+
+**`guest` can be a member of `db_owner`, and then any login enters a database
+attached with `RESTRICTED_USER`, as `db_owner`.** Design D3 says to stop and
+ask. The spec requirement "A new branch is closed until it is ready" does not
+hold for such an image. SQL Server 2022 16.0.4325.4 and 2025 17.0.5065.9,
+amd64 emulated on Apple Silicon, give the same answers.
+
+| Fact | 2022 | 2025 | Evidence |
+|---|---|---|---|
+| `ALTER ROLE db_owner ADD MEMBER guest` and `sp_addrolemember` | accepted | accepted | probe |
+| Another agent's login runs `USE` on the new database before its access setup, image with `guest` in `db_owner` | **entered**, `IS_MEMBER('db_owner')` = 1 | **entered**, same | test, pool formats 1 and 2 |
+| It creates a database trigger on `CREATE_USER` there, which the access setup would then fire as `sa` | **created** | **created** | test and probe |
+| The same without any `GRANT CONNECT TO guest` | entered | entered | probe |
+| Image with `GRANT CONNECT` and `ALTER` to `guest`, no membership: attempts from the attach until `MULTI_USER` | refused (923), enters afterwards | same | test, pool formats 1 and 2 |
+| `GRANT CONTROL` to `guest` and `public`, with `CONNECT` for `guest`, database restricted | refused (923) | refused (923) | probe |
+
+"test" is `AgentPermissionScenarios` in
+`tests/SqlBranch.IntegrationTests/AgentPermissionIntegrationTests.cs`, on real
+branches with the statements of `AgentAccess`. Its test
+`Another_agent_cannot_enter_a_closed_database_of_an_image_that_has_guest_in_db_owner`
+fails, on purpose: it states the promise. "probe" is `sqlcmd` in two throwaway
+containers labeled `io.sqlbranch.managed`, removed afterwards, with a plain
+login as the second login.
+
+`CheckGuestAsync`, which script builds use, looks for `CONNECT` granted to
+`guest`, so it would not see the membership without that grant.
+
+### Also seen, not yet the full measurement of task 1.2
+
+In the two probe containers, which are not SqlBranch engines, and on one build
+of each version:
+
+- Logins: `sa`; `##MS_PolicyEventProcessingLogin##` and
+  `##MS_PolicyTsqlExecutionLogin##`, SQL logins, disabled, not in `sysadmin`,
+  with SIDs that differ between the 2022 and the 2025 container; six logins
+  mapped to certificates, for which `IS_SRVROLEMEMBER` returns `NULL`; and
+  `BUILTIN\Administrators` (`0x01020000000000052000000020020000`),
+  `NT AUTHORITY\NETWORK SERVICE` (`0x010100000000000514000000`) and
+  `NT AUTHORITY\SYSTEM` (`0x010100000000000512000000`), all three in
+  `sysadmin`.
+- `contained database authentication` is 0.
+- `DENY CONTROL` on `##MS_DatabaseMasterKey##` is accepted.
+- `BACKUP SYMMETRIC KEY` exists in both versions (error 15315 for a key that is
+  not open).
+
+Not run, because the gate stopped the group: every scenario of "What an agent
+can do" and "cannot do", the files under `/pool`, `fn_my_permissions`, both
+documented limits, two cumulative updates of each version, the rollback of the
+setup, `HAS_DBACCESS` beyond "1 for a normal user", and the mode of
+`branch.json`.
