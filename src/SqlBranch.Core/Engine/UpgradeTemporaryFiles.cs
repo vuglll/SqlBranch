@@ -22,10 +22,13 @@ internal static class UpgradeTemporaryFiles
     /// </summary>
     internal static bool IsUpgradeFile(string path, bool upgradeUnfinished) => upgradeUnfinished || path == Credentials;
 
-    /// <summary>Removes exactly the temporary files of the locked images and branches, and the credentials file.</summary>
+    /// <summary>
+    /// Removes exactly the temporary files of the locked images and branches. The temporary credentials file is not in
+    /// the list: it belongs to root and this runs as the engine's user, and the write that ends every upgrade deletes it.
+    /// </summary>
     internal static string CleanupScript(IEnumerable<string> images, IEnumerable<string> branches)
     {
-        var paths = new List<string> { Credentials };
+        var paths = new List<string>();
         foreach (var image in images)
         {
             paths.Add($"/pool/images/{image}/catalog.json.new");

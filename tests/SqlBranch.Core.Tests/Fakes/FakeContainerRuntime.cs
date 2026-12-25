@@ -90,6 +90,16 @@ internal sealed class FakeContainerRuntime : IContainerRuntime
         return Task.FromResult(ExecHandler(container, command));
     }
 
+    /// <summary>Every root exec: container and command.</summary>
+    public List<(string Container, IReadOnlyList<string> Command)> RootExecs { get; } = [];
+
+    /// <summary>Answered by <see cref="ExecHandler"/>, so one handler serves both users; <see cref="RootExecs"/> tells them apart.</summary>
+    public Task<ContainerResult> ExecAsRootAsync(string container, IReadOnlyList<string> command, CancellationToken cancellationToken)
+    {
+        RootExecs.Add((container, command));
+        return ExecAsync(container, command, cancellationToken);
+    }
+
     /// <summary>Every streaming exec: container, command, direction.</summary>
     public List<(string Container, IReadOnlyList<string> Command, StreamDirection Direction)> StreamExecs { get; } = [];
 

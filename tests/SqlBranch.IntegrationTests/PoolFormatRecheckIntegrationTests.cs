@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text.Json;
 using SqlBranch.Core.Configuration;
+using SqlBranch.Core.Containers;
 using SqlBranch.Core.Engine;
 using SqlBranch.Testing;
 using Xunit.Abstractions;
@@ -33,20 +34,31 @@ public abstract class PoolFormatRecheckScenarios(ImageEngineFixture fixture, ITe
         new SettingsSources { Environment = World.Environment, WorkingDirectory = fixture.ClientFolder, HomeDirectory = World.HomeDirectory },
         World.Paths, World.EngineName, World.PoolVolume, null);
 
-    [IntegrationFact]
-    public async Task The_engine_user_reads_the_600_credentials_file_through_docker_exec_and_no_container_is_started()
+    [IntegrationThinFact] // For its self-skipping only; it runs in both clone modes.
+    public async Task Root_reads_the_600_credentials_file_through_docker_exec_the_engine_user_cannot_and_no_container_is_started()
     {
-        Assert.Equal("600 10001", await Kit.InPoolAsync("stat -c '%a %u' /pool/engine/credentials.json"));
+        Assert.Equal("600 0", await Kit.InPoolAsync("stat -c '%a %u' /pool/engine/credentials.json"));
 
-        // The default user of docker exec is the engine's own user, the owner of the file.
-        var exec = await EngineWorld.DockerAsync("exec", World.EngineName, "sh", "-c", "cat /pool/engine/credentials.json > /dev/null");
-        Assert.Equal(0, exec.ExitCode);
+        var root = await World.Runtime.ExecAsRootAsync(World.EngineName, ["sh", "-c", "cat /pool/engine/credentials.json > /dev/null"], CancellationToken.None);
+        Assert.True(root.Succeeded, root.StdErr);
 
         var before = (await EngineWorld.DockerAsync("ps", "-a", "-q", "--filter", "name=sqlbranch-work-")).StdOut;
         var file = await EngineCredentials.ReadThroughEngineAsync(World.Runtime, World.EngineName, EngineWorld.EngineImage, World.Location, CancellationToken.None);
         Assert.NotNull(file);
         Assert.Equal(World.Password, file.Password);
         Assert.Equal(before, (await EngineWorld.DockerAsync("ps", "-a", "-q", "--filter", "name=sqlbranch-work-")).StdOut);
+
+        var backend = (await World.Runtime.InspectAsync(World.EngineName, CancellationToken.None))!.Labels[ContainerLabels.Backend];
+        if (backend == "plain" && (await World.Runtime.GetInfoAsync(CancellationToken.None)).IsDockerDesktop)
+        {
+            throw new SkipTestException(
+                "Root read the file without a container. Not checked: that SQL Server's user cannot read it, " +
+                "because a folder shared into Docker Desktop does not enforce file ownership.");
+        }
+
+        // The default user of docker exec is the engine's own user; the file belongs to root.
+        var exec = await EngineWorld.DockerAsync("exec", World.EngineName, "sh", "-c", "cat /pool/engine/credentials.json > /dev/null");
+        Assert.NotEqual(0, exec.ExitCode);
     }
 
     private static double Median(List<double> values)

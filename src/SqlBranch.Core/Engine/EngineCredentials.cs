@@ -9,8 +9,8 @@ namespace SqlBranch.Core.Engine;
 
 /// <summary>
 /// The engine's <c>sa</c> password, stored in the pool at
-/// <c>/pool/engine/credentials.json</c> with owner-only access. Reads and writes
-/// go through a short-lived work container, and the password reaches it on
+/// <c>/pool/engine/credentials.json</c>, owned by root with mode 600, so SQL Server cannot write it. Reads and writes
+/// run as root, in a short-lived work container or by <c>docker exec</c>, and a new password reaches the writer on
 /// standard input, never on a command line and never in an environment variable
 /// (a container's environment is visible in <c>docker inspect</c> while it lives).
 /// </summary>
@@ -25,7 +25,10 @@ public static class EngineCredentials
     /// <summary>The newest credentials format this release reads and writes.</summary>
     public const int NewestFormat = 2;
 
-    /// <summary>The name of the temporary file the format-2 write goes through (design D2, D11).</summary>
+    /// <summary>The owner of the credentials file and of the temporary file it is written through.</summary>
+    internal const string FileOwner = "0:0";
+
+    /// <summary>The name of the temporary file a write goes through.</summary>
     public const string TemporaryName = "credentials.json.new";
 
     /// <summary>The temporary file's path.</summary>
@@ -126,9 +129,9 @@ public static class EngineCredentials
     }
 
     /// <summary>
-    /// Reads the file again for the re-read after a command's locks (design D8): <c>docker exec</c> in the running engine, which
-    /// starts no container, and a work container when the exec cannot answer (the engine's user cannot read the file, or the
-    /// exec failed). Returns null when the pool has no credentials file.
+    /// Reads the file through the running engine, for the re-read after a command's locks (design D8) and for <c>image list</c>:
+    /// <c>docker exec</c> as root, which starts no container, and a work container when the exec cannot answer.
+    /// Returns null when the pool has no credentials file.
     /// </summary>
     public static async Task<CredentialsFile?> ReadThroughEngineAsync(
         IContainerRuntime runtime,
@@ -138,7 +141,7 @@ public static class EngineCredentials
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(runtime);
-        var result = await runtime.ExecAsync(engineName, ["sh", "-c", RereadScript], cancellationToken).ConfigureAwait(false);
+        var result = await runtime.ExecAsRootAsync(engineName, ["sh", "-c", RereadScript], cancellationToken).ConfigureAwait(false);
         if (TryParseReply(result, pool, out var file, ExecPrefix))
         {
             return file;
@@ -149,7 +152,7 @@ public static class EngineCredentials
         return await ReadFileCoreAsync(runtime, image, pool, execDetail, cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>Writes the file readable and writable by the engine's user only.</summary>
+    /// <summary>Writes a format-1 file through <see cref="RewriteScript"/>, readable and writable by root only.</summary>
     public static async Task WriteAsync(
         IContainerRuntime runtime,
         string image,
@@ -158,10 +161,7 @@ public static class EngineCredentials
         CancellationToken cancellationToken)
     {
         var json = JsonSerializer.Serialize(new { user = "sa", password });
-        var script =
-            $"set -e; umask 077; cat > {Path}; " +
-            $"chown {DirectoryPool.EngineOwner} {Path}; chmod 600 {Path}";
-        var result = await PoolWork.RunAsync(runtime, image, pool, script, readOnly: false, cancellationToken, stdin: json).ConfigureAwait(false);
+        var result = await PoolWork.RunAsync(runtime, image, pool, RewriteScript(), readOnly: false, cancellationToken, stdin: json).ConfigureAwait(false);
         if (!result.Succeeded)
         {
             throw new SqlBranchException(ErrorCodes.OperationFailed,
@@ -170,19 +170,22 @@ public static class EngineCredentials
     }
 
     /// <summary>
-    /// The shell script of the format-2 write (design D2): a temporary file next to the old one, owner and mode, a
-    /// flush, a rename over <c>credentials.json</c> and a flush of the directory. It reads the JSON from standard input,
-    /// so the password is never in an argument or the environment. When a step before the rename fails it deletes its own
-    /// temporary file, leaves the old file as it was and exits 1. It runs as root, because the engine image's own user
-    /// cannot change ownership. <paramref name="directory"/> is the pool's engine folder; tests pass a temporary one.
+    /// The shell script of every write of the file: a temporary file next to the old one, owner and mode, a flush, a
+    /// rename over <c>credentials.json</c> and a flush of the directory. It reads the JSON from standard input, so the
+    /// password is never in an argument or the environment. An old temporary file is deleted first, and the new one is
+    /// created with <c>set -C</c>, which fails when the file exists: SQL Server's user can make a file of that name, and
+    /// root must not write into it. An empty input is a failure, so it never replaces the file with nothing. When a step
+    /// before the rename fails it deletes the temporary file, leaves the old
+    /// file as it was and exits 1. It runs as root, because the engine image's own user cannot change ownership.
+    /// <paramref name="directory"/> is the pool's engine folder; tests pass a temporary one.
     /// </summary>
-    internal static string RewriteScript(string directory = Directory, string owner = DirectoryPool.EngineOwner)
+    internal static string RewriteScript(string directory = Directory, string owner = FileOwner)
     {
         var target = Quoting.Shell(directory + "/credentials.json");
         var temp = Quoting.Shell(directory + "/" + TemporaryName);
         return
-            $"umask 077; rm -f {temp}; " +
-            $"if cat > {temp} && chown {owner} {temp} && chmod 600 {temp} && sync {temp} && mv -f {temp} {target}; " +
+            $"umask 077; rm -f {temp}; set -C; " +
+            $"if cat > {temp} && [ -s {temp} ] && chown {owner} {temp} && chmod 600 {temp} && sync {temp} && mv -f {temp} {target}; " +
             $"then sync {Quoting.Shell(directory)} || true; else rm -f {temp}; exit 1; fi";
     }
 

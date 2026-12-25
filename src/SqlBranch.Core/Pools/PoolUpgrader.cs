@@ -113,6 +113,12 @@ public sealed class PoolUpgrader
 
         progress?.Invoke($"warning: {Warning}");
 
+        // Before the first write, under the upgrade lock. It also refuses a link in the file's place.
+        if (await CredentialsProtection.RepairThroughEngineAsync(_runtime, _engineName, pool.Location, cancellationToken).ConfigureAwait(false))
+        {
+            progress?.Invoke($"warning: {CredentialsProtection.Warning(pool.Location)}");
+        }
+
         // Step 1. The fence. A rerun finds it already written and keeps its start time, so IDs already given do not change.
         var resumed = credentials.Format >= 2;
         var startedAt = resumed ? credentials.Upgrade!.StartedAt : ImageVersions.ToMillisecond(_clock.GetUtcNow());

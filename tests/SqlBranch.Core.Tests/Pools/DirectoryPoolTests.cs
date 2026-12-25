@@ -55,7 +55,8 @@ public sealed class DirectoryPoolTests
         Assert.False(Assert.Single(write.Mounts).ReadOnly);
         Assert.Contains("[ -f /pool/.sqlbranch-pool ] ||", script, StringComparison.Ordinal);
         Assert.Contains("\"format\":1", script, StringComparison.Ordinal);
-        Assert.Contains("chown -R 10001:0 /pool", script, StringComparison.Ordinal);
+        Assert.Contains("find /pool -mindepth 1 ! -path /pool/engine ! -path '/pool/engine/credentials.json*' -exec chown -h 10001:0 {} +", script, StringComparison.Ordinal);
+        Assert.DoesNotContain("chown -R", script, StringComparison.Ordinal);
         Assert.Empty(_runtime.Containers);
     }
 

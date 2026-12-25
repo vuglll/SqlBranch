@@ -17,6 +17,12 @@ public interface IContainerRuntime
     Task<ContainerResult> ExecAsync(string container, IReadOnlyList<string> command, CancellationToken cancellationToken);
 
     /// <summary>
+    /// Like <see cref="ExecAsync"/>, but as user 0 instead of the image's own user. Only fixed scripts use it, for the
+    /// engine credentials file that belongs to root.
+    /// </summary>
+    Task<ContainerResult> ExecAsRootAsync(string container, IReadOnlyList<string> command, CancellationToken cancellationToken);
+
+    /// <summary>
     /// Runs a command in a running SqlBranch container with its standard output to read, or its standard input to write, as a
     /// <see cref="Stream"/> (design D3). Standard error is collected; nothing else is buffered. Awaiting the returned process's
     /// <see cref="IStreamingProcess.WaitAsync"/> gives the exit code, and disposing it, or ending <paramref name="cancellationToken"/>,

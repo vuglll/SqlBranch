@@ -73,7 +73,6 @@ public sealed class ImageExportTests : IDisposable
             return script == ImageCatalog.ListingScript
                 ? FakeContainerRuntime.Ok(string.Join('\n', new[]
                 {
-                    _credentialsJson is null ? null : $"SQLBRANCH_POOLCRED|{JsonDocument.Parse(_credentialsJson).RootElement.GetProperty("format").GetInt32()}",
                     _catalogJson is null ? null : $"SQLBRANCH_CATALOG|shop|{Convert.ToBase64String(Encoding.UTF8.GetBytes(_catalogJson))}",
                     _hasIdDirectory ? "SQLBRANCH_FORMAT2CONTENT" : null,
                     _versionDirectory is null ? null : $"SQLBRANCH_VMANIFEST|shop|{_versionDirectory}|{manifest}",

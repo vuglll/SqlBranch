@@ -107,6 +107,64 @@ public sealed class PoolUpgradeTests
         Assert.Empty(branches.GetProperty("removedBase").EnumerateArray());
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void The_upgrade_warns_when_the_storage_refuses_the_repair_and_still_succeeds(bool refused)
+    {
+        _pool.World.Host.HardenRefused = refused;
+
+        var run = Json();
+
+        Assert.Equal(0, run.Exit);
+        Assert.Equal(refused, run.Err.Contains("warning: SQL Server can still write to the engine password file in ", StringComparison.Ordinal));
+        Assert.Equal(2, run.Json.GetProperty("pool").GetProperty("format").GetInt32());
+    }
+
+    [Fact]
+    public void A_symbolic_link_instead_of_the_password_file_fails_the_upgrade_before_it_writes()
+    {
+        var credentials = _pool.World.Host.CredentialsJson;
+        _pool.World.Host.LinkedPath = EngineCredentials.Path;
+
+        var run = Json();
+
+        Assert.Equal(1, run.Exit);
+        var error = run.Json.GetProperty("error");
+        Assert.Equal("operation_failed", error.GetProperty("code").GetString());
+        Assert.Contains(EngineCredentials.Path, error.GetProperty("message").GetString(), StringComparison.Ordinal);
+        Assert.Equal(credentials, _pool.World.Host.CredentialsJson);
+        Assert.Empty(_pool.World.Host.CredentialsRewrites);
+        Assert.Empty(_pool.Writes);
+    }
+
+    [Fact]
+    public void The_upgrade_repairs_by_one_root_exec_before_its_first_write_and_a_finished_pool_gets_none()
+    {
+        var rewritesAtRepair = -1;
+        var exec = _pool.World.Runtime.ExecHandler;
+        _pool.World.Runtime.ExecHandler = (container, command) =>
+        {
+            if (command[^1] == CredentialsProtection.HardenScript())
+            {
+                rewritesAtRepair = _pool.World.Host.CredentialsRewrites.Count;
+                Assert.Empty(_pool.Writes);
+            }
+
+            return exec(container, command);
+        };
+
+        Assert.Equal(0, Json().Exit);
+
+        Assert.Equal(0, rewritesAtRepair);
+        int Repairs() => _pool.World.Runtime.RootExecs.Count(e => e.Command[^1] == CredentialsProtection.HardenScript());
+        Assert.Equal(1, Repairs());
+        Assert.DoesNotContain(_pool.Scripts, script => script == CredentialsProtection.CheckScript());
+
+        Assert.Equal(0, Json().Exit);
+        Assert.Equal(1, Repairs());
+    }
+
     [Fact]
     public void The_warning_is_printed_before_the_first_write()
     {

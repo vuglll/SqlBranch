@@ -290,6 +290,11 @@ public sealed partial class ImageBuilder
         Exception? failure = null;
         try
         {
+            if (request.RunsScripts)
+            {
+                await CredentialsProtection.ProtectBeforeBuildSqlAsync(_runtime, _engineName, pool.Location, Progress, cancellationToken).ConfigureAwait(false);
+            }
+
             await RunStepsAsync(session, state, cancellationToken).ConfigureAwait(false);
             state.Succeeded = true;
         }

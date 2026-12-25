@@ -96,10 +96,12 @@ public sealed class DockerRuntime : IContainerRuntime
 
         foreach (var mount in spec.Mounts)
         {
+            // volume-nocopy: without it Docker gives an empty folder the mode of the image's folder at the mount point, which
+            // would remove the sticky bit that protects the engine credentials file.
             if (mount.SubPath is not null && mount.Kind == MountKind.Volume)
             {
                 // -v cannot name a folder inside a volume; --mount can (Docker 26 and later).
-                args.AddRange(["--mount", $"type=volume,src={mount.Source},dst={mount.Target},volume-subpath={mount.SubPath}{(mount.ReadOnly ? ",readonly" : string.Empty)}"]);
+                args.AddRange(["--mount", $"type=volume,src={mount.Source},dst={mount.Target},volume-subpath={mount.SubPath},volume-nocopy{(mount.ReadOnly ? ",readonly" : string.Empty)}"]);
                 continue;
             }
 
@@ -141,6 +143,13 @@ public sealed class DockerRuntime : IContainerRuntime
         ArgumentNullException.ThrowIfNull(command);
         await RequireManagedAsync(container, cancellationToken).ConfigureAwait(false);
         return await RunDockerAsync(["exec", container, .. command], null, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<ContainerResult> ExecAsRootAsync(string container, IReadOnlyList<string> command, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(command);
+        await RequireManagedAsync(container, cancellationToken).ConfigureAwait(false);
+        return await RunDockerAsync(["exec", "--user", "0", container, .. command], null, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<IStreamingProcess> ExecStreamAsync(string container, IReadOnlyList<string> command, StreamDirection direction, CancellationToken cancellationToken)

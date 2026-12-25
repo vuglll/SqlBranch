@@ -37,6 +37,26 @@ Pool format upgrade and image refresh ship together in this release.
 See [docs/engine.md](docs/engine.md#sqlbranch-pool-upgrade---yes) and
 [docs/testing.md](docs/testing.md#older-packages-on-an-upgraded-pool).
 
+### Security
+
+- SQL that runs in the engine could overwrite the engine password file, for
+  example with `BACKUP DATABASE ... WITH FORMAT` in a build script, and so make
+  the pool unusable. The file now belongs to root with mode 600, and the pool's
+  top folder and engine folder belong to root with the sticky bit (mode 1775).
+  Storage that does not enforce file ownership, such as a folder shared from
+  macOS into Docker Desktop, cannot be protected; `init` and builds that run
+  SQL warn about it.
+- Existing pools repair themselves: `init`, `pool upgrade`, and `image build`
+  with scripts, post-scripts or a BACPAC set the owners and modes again. The
+  file's content and the pool format do not change.
+- A 0.2.x `init` can undo the protection when the engine container is missing,
+  because it gives the whole pool back to SQL Server's user. The next `init` or
+  such a build of this release repairs it.
+- The top folder of a `plain` pool becomes mode 1775. A folder that you had set
+  to 0700 can then be listed by other local users of the machine. One that was
+  0777 is no longer writable by everyone, so creating `<pool>/import` by hand on
+  Linux may need `sudo`.
+
 ### Added
 
 - A GitHub Action, used as `uses: vuglll/SqlBranch@v0.3.0`. On a GitHub-hosted
@@ -98,6 +118,9 @@ See [docs/engine.md](docs/engine.md#sqlbranch-pool-upgrade---yes) and
 
 ### Changed
 
+- Library: `ImageCatalog.ListAsync` in SqlBranch.Core, which ships inside
+  SqlBranch.Testing, now needs the pool location when no parsed credentials
+  are passed, and throws `ArgumentNullException` without it.
 - On a finished format-2 pool, `branch create` and `branch reset` move from
   the shared image lock to a shared catalog lock held from version selection
   through the branch record write. They can proceed during replacement staging

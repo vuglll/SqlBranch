@@ -73,6 +73,11 @@ public sealed partial class ImageBuildTests
             }
 
             _timeline.Add("sh: " + script);
+            if (script == CredentialsProtection.HardenScript() || script == CredentialsProtection.CheckScript())
+            {
+                return inner(container, command);
+            }
+
             if (_failScript?.Invoke(script) == true)
             {
                 return FakeContainerRuntime.Fail(1, "boom");

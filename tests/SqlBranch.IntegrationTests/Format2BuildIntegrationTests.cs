@@ -29,7 +29,7 @@ public sealed class Format2BuildIntegrationTests(ImageEngineFixture fixture, ITe
         var runner = new SqlBranch.Core.Containers.SystemProcessRunner();
         var result = await runner.RunAsync("docker",
             ["exec", "-i", "-u", "0", world.EngineName, "sh", "-c",
-                "cat > /pool/engine/credentials.json.new && chown 10001:0 /pool/engine/credentials.json.new && chmod 600 /pool/engine/credentials.json.new && mv -f /pool/engine/credentials.json.new /pool/engine/credentials.json"],
+                "cat > /pool/engine/credentials.json.new && chown 0:0 /pool/engine/credentials.json.new && chmod 600 /pool/engine/credentials.json.new && mv -f /pool/engine/credentials.json.new /pool/engine/credentials.json"],
             null, CancellationToken.None, json);
         Assert.True(result.ExitCode == 0, "could not rewrite the credentials file of the test engine");
     }

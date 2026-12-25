@@ -68,7 +68,6 @@ public sealed class ImageCatalog
     private const string BranchCountTag = "SQLBRANCH_BRANCHCOUNT";
     private const string CatalogTag = "SQLBRANCH_CATALOG";
     private const string VersionManifestTag = "SQLBRANCH_VMANIFEST";
-    private const string CredentialsTag = "SQLBRANCH_POOLCRED";
 
     /// <summary>What a branch record says about its base. <paramref name="Unreadable"/> is a record that is not a JSON object; <paramref name="Legacy"/> a record with neither <c>imageVersion</c> nor <c>baseKnown</c>.</summary>
     internal readonly record struct BranchBase(
@@ -102,8 +101,6 @@ public sealed class ImageCatalog
     /// that start with a dot, such as <c>.removing-*</c>.
     /// </summary>
     private const string ImageListingScript =
-        "if [ -f /pool/engine/credentials.json ]; then g=$(grep -m1 -o '\"format\"[[:space:]]*:[[:space:]]*[0-9]*' /pool/engine/credentials.json 2>/dev/null); " +
-        "if [ $? -ge 2 ]; then echo \"SQLBRANCH_POOLCRED|unreadable\"; else n=$(printf %s \"$g\" | tr -cd 0-9); echo \"SQLBRANCH_POOLCRED|${n:-1}\"; fi; fi; " +
         "[ -d /pool/images/.ids ] && echo SQLBRANCH_FORMAT2CONTENT; " +
         "for d in /pool/images/*/; do n=$(basename \"$d\"); " +
         "[ -f \"${d}catalog.json\" ] && echo \"SQLBRANCH_CATALOG|$n|$(base64 -w0 \"${d}catalog.json\")\"; " +
@@ -148,8 +145,9 @@ public sealed class ImageCatalog
 
     /// <summary>
     /// The images of the pool. On a format-2 pool each name is read from its catalog (design D3); on format 1 the code path is
-    /// the one of 0.2.2. The format comes from the credentials file the same exec reads, and only its number is kept.
-    /// A format above 2 is refused with <c>operation_failed</c>. A caller that already holds the parsed credentials passes them in, so the file is read once per command.
+    /// the one of 0.2.2. A caller that already holds the parsed credentials passes them in, so the file is read once per command.
+    /// Otherwise the format comes from <see cref="EngineCredentials.ReadThroughEngineAsync"/>, which needs <paramref name="pool"/>. A format above 2 is refused with
+    /// <c>operation_failed</c>. A file that is missing or cannot be read counts as format 1 while the pool holds no format-2 content.
     /// </summary>
     public Task<ImageListing> ListAsync(CancellationToken cancellationToken, PoolLocation? pool = null, CredentialsFile? credentials = null) =>
         ListAsync(pool, credentials, batchBranches: false, cancellationToken);
@@ -166,6 +164,12 @@ public sealed class ImageCatalog
         PoolLocation? pool, CredentialsFile? credentials, bool batchBranches, CancellationToken cancellationToken,
         bool versionWarnings = false, SqlBranchException? credentialsReadError = null)
     {
+        // Without a parsed file the format is read from the pool, so a missing location fails before anything runs.
+        if (credentials is null && pool is null)
+        {
+            throw new ArgumentNullException(nameof(pool), "The pool location is needed when no parsed credentials are passed.");
+        }
+
         var script = batchBranches ? ListingWithBranchBatchScript : ListingScript;
         var result = await _runtime.ExecAsync(_engineName, ["sh", "-c", script], cancellationToken).ConfigureAwait(false);
         if (!result.Succeeded)
@@ -178,7 +182,6 @@ public sealed class ImageCatalog
         var branchImages = new List<BranchBase>();
         var catalogs = new Dictionary<string, string>(StringComparer.Ordinal);
         var versionManifests = new Dictionary<(string Name, string Dir), string>();
-        var formatHint = "1";
         int? expectedBranches = null;
 
         foreach (var line in result.StdOut.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
@@ -191,9 +194,6 @@ public sealed class ImageCatalog
 
             switch (parts[0])
             {
-                case CredentialsTag:
-                    formatHint = parts[1];
-                    break;
                 case CatalogTag when parts.Length >= 3:
                     catalogs[parts[1]] = parts[2];
                     break;
@@ -231,30 +231,10 @@ public sealed class ImageCatalog
             }
         }
 
-        int format;
-        // A format hint from grep cannot validate JSON. With format-2 content, use the
-        // credentials reader so damaged credentials cannot silently expose a format-1 view.
-        if (credentials is not null)
-        {
-            // The caller already read and parsed the file; it is not read again.
-            format = credentials.Format;
-        }
-        else if (pool is not null && (catalogs.Count > 0 || result.StdOut.Contains("SQLBRANCH_FORMAT2CONTENT", StringComparison.Ordinal)))
-        {
-            if (credentialsReadError is not null)
-            {
-                ExceptionDispatchInfo.Throw(credentialsReadError);
-            }
-
-            var engine = await _runtime.InspectAsync(_engineName, cancellationToken).ConfigureAwait(false)
-                ?? throw new SqlBranchException(ErrorCodes.OperationFailed, "The engine container could not be found.");
-            var read = await EngineCredentials.ReadFileAsync(_runtime, engine.Image, pool, cancellationToken).ConfigureAwait(false);
-            format = read?.Format ?? FormatOf(formatHint, pool);
-        }
-        else
-        {
-            format = FormatOf(formatHint, pool);
-        }
+        // The caller's parsed file is not read again.
+        var format = credentials?.Format ?? await ReadFormatAsync(pool,
+            hasFormat2Content: catalogs.Count > 0 || result.StdOut.Contains("SQLBRANCH_FORMAT2CONTENT", StringComparison.Ordinal),
+            credentialsReadError, cancellationToken).ConfigureAwait(false);
 
         var entries = new List<ImageEntry>();
         var rows = new List<ImageVersionRow>();
@@ -337,6 +317,43 @@ public sealed class ImageCatalog
     }
 
     /// <summary>
+    /// The pool format for a listing whose caller has no parsed credentials file. A format this release does not know always
+    /// fails. Any other read error counts as format 1, as 0.2.2 never needed the file here, unless the pool holds format-2
+    /// content: damaged or missing credentials must not expose a format-1 view of it.
+    /// </summary>
+    private async Task<int> ReadFormatAsync(
+        PoolLocation? pool, bool hasFormat2Content, SqlBranchException? earlierError, CancellationToken cancellationToken)
+    {
+        if (earlierError is not null)
+        {
+            if (hasFormat2Content)
+            {
+                ExceptionDispatchInfo.Throw(earlierError);
+            }
+
+            return 1;
+        }
+
+        var location = pool!;
+        var engine = await _runtime.InspectAsync(_engineName, cancellationToken).ConfigureAwait(false)
+            ?? throw new SqlBranchException(ErrorCodes.OperationFailed, "The engine container could not be found.");
+        try
+        {
+            var read = await EngineCredentials.ReadThroughEngineAsync(_runtime, _engineName, engine.Image, location, cancellationToken).ConfigureAwait(false);
+            if (read is null && hasFormat2Content)
+            {
+                throw EngineCredentials.MissingFile(location);
+            }
+
+            return read?.Format ?? 1;
+        }
+        catch (SqlBranchException ex) when (!hasFormat2Content && ex.Code == ErrorCodes.OperationFailed && !ex.IsUnsupportedPoolFormat)
+        {
+            return 1;
+        }
+    }
+
+    /// <summary>
     /// Every branch record in one batched read, with no catalog or manifest work: what prune reads under an exclusive catalog hold.
     /// The caller compares the count with the records it got, so a dropped record is never taken for an unused version.
     /// </summary>
@@ -395,27 +412,6 @@ public sealed class ImageCatalog
         {
             return null;
         }
-    }
-
-    /// <summary>
-    /// The format number the listing script extracted from the credentials file. An unreadable file counts as format 1, as
-    /// 0.2.2 never read it for <c>image list</c>.
-    /// </summary>
-    private static int FormatOf(string value, PoolLocation? pool)
-    {
-        if (!int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var format))
-        {
-            return 1;
-        }
-
-        if (format > EngineCredentials.NewestFormat)
-        {
-            throw new SqlBranchException(ErrorCodes.OperationFailed,
-                $"The pool {pool?.ToString() ?? "in this engine"} uses format {format.ToString(CultureInfo.InvariantCulture)}, which this sqlbranch does not read. " +
-                "Update the sqlbranch tool and the SqlBranch.Testing package.");
-        }
-
-        return format;
     }
 
     /// <summary>

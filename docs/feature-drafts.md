@@ -208,6 +208,27 @@ a branch pinned to the prior version across a successful BACPAC refresh.
 
 ---
 
+## Follow-up draft `seal-pool-records` (unscheduled)
+
+**Why.** SQL in a build script can run `BACKUP DATABASE` over `branch.json`,
+`catalog.json` and the version-ID files, because SQL Server's user may write
+them. `harden-credentials-file` protects only the engine password file.
+
+**Behavior sketch.** Make these records read-only (0444) when they are written,
+as sealed manifests already are. SqlBranch 0.3 replaces them by rename, so its
+own writes keep working. Repair existing records under their image and branch
+locks. New files and a full disk stay possible.
+
+**Needs first.** `harden-credentials-file` archived (2026-12-25).
+
+**Verify before proposing.**
+- 0.2.2 writes `branch.json` in place. On a read-only record its `branch reset`
+  replaces the database, then exits 1, and so does every retry. Consider sealing
+  only on format-2 pools, which 0.2.x already refuses.
+- That every 0.3 writer replaces the record by rename and none writes in place.
+
+---
+
 ## F5 `add-github-action` (0.3)
 
 **Why.** Pull requests are where a fresh, realistic database pays off most.
