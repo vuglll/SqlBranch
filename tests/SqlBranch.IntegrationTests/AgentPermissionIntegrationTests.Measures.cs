@@ -41,28 +41,29 @@ public abstract partial class AgentPermissionScenarios
     {
         Assert.Contains(step, AgentBranchSetup.StepNames);
         await EnsureImageAsync("plain", "CREATE TABLE dbo.Item (Id int NOT NULL)");
+        var scratch = Directory.CreateTempSubdirectory("sqlbranch-it-agent-setup-");
         try
         {
             var (agent, _) = await DetachedBranchAsync(Target, "plain");
-            var reached = new TaskCompletionSource<IEngineSession>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var killed = RunSetupAsync(Setup(async (done, kept, _) =>
+            var manifest = Path.Combine(scratch.FullName, "manifest.json");
+            var ready = Path.Combine(scratch.FullName, "ready");
+            await File.WriteAllTextAsync(manifest, agent.Manifest.ToJson());
+            using var client = World.StartCli("agent-setup", Target, manifest, step, ready);
+            using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+            while (!File.Exists(ready))
             {
-                if (done == step)
+                if (client.HasExited)
                 {
-                    reached.SetResult(kept);
-                    // Nothing of the process runs after this point, its cleanup included.
-                    await new TaskCompletionSource().Task;
+                    var early = await client.WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.Fail($"The setup exited before step '{step}'. " + World.Redactor.Redact(early.Out + early.Err));
                 }
-            }), agent);
-            var first = await Task.WhenAny(reached.Task, killed);
-            if (first == killed)
-            {
-                await killed;
-                Assert.Fail($"The setup ended before step '{step}'.");
+
+                await Task.Delay(50, deadline.Token);
             }
 
-            // What the end of a process does to its connection.
-            await (await reached.Task).DisposeAsync();
+            client.KillClientOnly();
+            var killed = await client.WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.NotEqual(0, killed.Exit);
             if (restart)
             {
                 var stopped = World.RunCli("engine", "stop");
@@ -86,6 +87,7 @@ public abstract partial class AgentPermissionScenarios
         }
         finally
         {
+            scratch.Delete(recursive: true);
             await RemoveAsync(Target);
         }
     }

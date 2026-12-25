@@ -385,6 +385,7 @@ public abstract partial class AgentPermissionScenarios
                         }
                     })));
                     var outcome = "finished";
+                    SqlBranchException? refusal = null;
                     try
                     {
                         await RunSetupAsync(Setup(async (step, _, _) =>
@@ -398,7 +399,9 @@ public abstract partial class AgentPermissionScenarios
                     }
                     catch (SqlBranchException ex)
                     {
+                        refusal = ex;
                         outcome = "refused: " + ex.Message.ReplaceLineEndings(" ");
+                        output.WriteLine($"{image} {round}: {outcome}");
                     }
                     finally
                     {
@@ -406,7 +409,7 @@ public abstract partial class AgentPermissionScenarios
                         await tries;
                     }
 
-                    if (outcome == "finished")
+                    if (refusal is null)
                     {
                         var after = await CatalogAsync(Target, agent.User);
                         var difference = after.Except(expected[image]).Concat(expected[image].Except(after)).ToArray();
@@ -417,8 +420,18 @@ public abstract partial class AgentPermissionScenarios
                             changed.Add($"{image} round {round}: {string.Join("; ", difference)}, rows {rows}");
                         }
                     }
-                    else
+                    else if (await DatabasesAsync(Target) != 0)
                     {
+                        Assert.Equal("guestowner", image);
+                        var cleanup = refusal.Message.Split("The cleanup failed too: ", 2, StringSplitOptions.None);
+                        Assert.Equal(2, cleanup.Length);
+                        Assert.Contains("within 30 seconds and is left.", cleanup[1], StringComparison.Ordinal);
+                        var logins = cleanup[1].Split("Sessions of these logins were in it: ", 2, StringSplitOptions.None);
+                        Assert.Equal(2, logins.Length);
+                        var reported = logins[1].Split(". Stop the program", 2, StringSplitOptions.None)[0];
+                        Assert.Contains(new[] { other.Login, second.Login }, login => reported.Contains($"'{login}'", StringComparison.Ordinal));
+
+                        await RemoveDatabaseAsync(agent);
                         Assert.Equal(0, await DatabasesAsync(Target));
                     }
 

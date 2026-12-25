@@ -1,6 +1,8 @@
 using System.Globalization;
 using SqlBranch.Cli;
+using SqlBranch.Core.Branches;
 using SqlBranch.Core.Configuration;
+using SqlBranch.Core.Engine;
 using SqlBranch.Testing;
 using SqlBranch.Core.Pools;
 using SqlBranch.Core.Containers;
@@ -36,6 +38,33 @@ if (Environment.GetEnvironmentVariable("SQLBRANCH_HARNESS_COMMAND_LOG") is { Len
 if (Environment.GetEnvironmentVariable("SQLBRANCH_HARNESS_PUBLISH_READY") is { Length: > 0 } publishReady)
 {
     services = services with { Runtime = new DockerRuntime(new PausedPublicationRunner(publishReady), redactor) };
+}
+
+if (args is ["agent-setup", var branch, var manifestPath, var step, var stepReady])
+{
+    var manifest = ImageManifest.FromJson(await File.ReadAllTextAsync(manifestPath));
+    var endpoint = EngineEndpoint.Loopback(int.Parse(Required("SQLBRANCH_PORT"), CultureInfo.InvariantCulture));
+    var password = Required("SQLBRANCH_SA_PASSWORD");
+    var setup = new AgentBranchSetup(services.Connector, endpoint, password,
+        (script, token) => services.Runtime.ExecAsync(engine, ["sh", "-c", script], token))
+    {
+        AfterStep = async (done, _, token) =>
+        {
+            if (done == step)
+            {
+                File.WriteAllText(stepReady, string.Empty);
+                await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            }
+        },
+    };
+    await setup.RunAsync(branch, manifest, async token =>
+    {
+        var login = AgentAccess.LoginName(branch);
+        await using var sa = await services.Connector.ConnectAsync(endpoint, password, token);
+        await sa.ExecuteAsync(AgentAccess.CreateLoginStatement(login, PasswordGenerator.Generate(), AgentAccess.NewSid(), branch), token);
+        return login;
+    }, new RemovalDeadline(TimeProvider.System, RemovalDeadline.Default), CancellationToken.None);
+    return 0;
 }
 
 if (args is ["fixture-create", var image])

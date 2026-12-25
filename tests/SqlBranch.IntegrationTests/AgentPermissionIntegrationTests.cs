@@ -95,7 +95,7 @@ public abstract partial class AgentPermissionScenarios(ImageEngineFixture fixtur
             [.. files.Select(f => new ImageFile((string)f[0]!, Path.GetFileName((string)f[1]!), (string)f[2]! == "LOG" ? "log" : "data", 0))],
             string.Empty, string.Empty, 0, false, DateTimeOffset.UnixEpoch, null, null, new Dictionary<string, string>());
         return (new AgentBranch(name, AgentAccess.LoginName(name), PasswordGenerator.Generate()) { Manifest = manifest },
-            string.Join(", ", files.Select(f => $"(FILENAME = N'{(string)f[1]!}')")));
+            BranchFiles.AttachFiles(manifest, BranchPaths.Data(name)));
     }
 
     private Task<ContainerResult> ScriptAsync(string script, CancellationToken cancellationToken) =>
