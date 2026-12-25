@@ -55,8 +55,18 @@ public abstract partial class AgentPermissionScenarios
     {
         try
         {
+            if (connection.State != System.Data.ConnectionState.Open)
+            {
+                await connection.CloseAsync();
+                await connection.OpenAsync();
+            }
+
             await BranchKit.ExecuteAsync(connection, sql);
             return "done";
+        }
+        catch (InvalidOperationException)
+        {
+            return "connection closed";
         }
         catch (SqlException ex)
         {
