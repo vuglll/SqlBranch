@@ -80,12 +80,13 @@ public abstract class AgentPermissionScenarios(ImageEngineFixture fixture, ITest
     /// A real branch, detached and attached again closed, with a new login for it. The database stays restricted: the
     /// caller runs the access setup and opens it.
     /// </summary>
-    private async Task<AgentBranch> AttachClosedAsync(string name, string image)
+    private async Task<AgentBranch> AttachClosedAsync(string name, string image, Action? beforeAttach = null)
     {
         await Kit.CreateAsync(name, image);
         await using var sa = await SaAsync();
         var files = await sa.QueryAsync($"SELECT physical_name FROM sys.master_files WHERE database_id = DB_ID(N'{name}') ORDER BY file_id", CancellationToken.None);
         await fixture.SqlAsync($"ALTER DATABASE [{name}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE", $"EXEC sys.sp_detach_db N'{name}'");
+        beforeAttach?.Invoke();
         await sa.ExecuteAsync(
             AgentAccess.AttachStatement(name, string.Join(", ", files.Select(f => $"(FILENAME = N'{(string)f[0]!}')"))), CancellationToken.None);
         return new AgentBranch(name, AgentAccess.LoginName(name), PasswordGenerator.Generate());
@@ -146,7 +147,8 @@ public abstract class AgentPermissionScenarios(ImageEngineFixture fixture, ITest
             var stop = false;
             var refused = new List<int>();
             var early = 0;
-            var tries = Task.Run(async () =>
+            var tries = Task.CompletedTask;
+            async Task KeepTryingAsync()
             {
                 while (!Volatile.Read(ref stop))
                 {
@@ -160,10 +162,11 @@ public abstract class AgentPermissionScenarios(ImageEngineFixture fixture, ITest
                         early++;
                     }
                 }
-            });
+            }
             try
             {
-                var target = await AttachClosedAsync("agent-target", "openguest");
+                // The tries start when the branch of 'branch create' is detached, so every success is against the closed attach.
+                var target = await AttachClosedAsync("agent-target", "openguest", () => tries = Task.Run(KeepTryingAsync));
                 await Task.Delay(1000);
                 await SetUpAccessAsync(target);
                 await Task.Delay(1000);
