@@ -14,7 +14,7 @@ When `branch reset`, with or without `--latest`, resets a branch created by `sql
 - **THEN** the command exits with code 0, and connections succeed again afterwards
 
 ### Requirement: A failed reset of an agent branch can be repeated
-A reset of an agent branch SHALL record `broken` before it drops the old database, and SHALL clear it only when the agent's access is complete and checked, or when it stops before the drop. When `broken` cannot be written, the command MUST exit with code 1 and drop nothing. The access SHALL be set up completely or not at all. Until a later reset succeeds, the login MUST NOT be able to enter a new database whose setup failed.
+A reset of an agent branch SHALL record `broken` before it drops the old database, and drop nothing when that fails. It SHALL clear `broken` only when the agent's access is complete and checked. A reset that stops before the drop SHALL restore the state, database access and login it found. The access SHALL be set up completely or not at all, and the login MUST NOT be able to enter a new database whose setup failed.
 
 #### Scenario: Record cannot be written
 - **WHEN** writing the `broken` state of `agent-0000000b` fails (tested with a fake runtime) during `sqlbranch branch reset agent-0000000b`
@@ -23,6 +23,14 @@ A reset of an agent branch SHALL record `broken` before it drops the old databas
 #### Scenario: Stopped before the drop
 - **WHEN** closing the old database fails after `broken` was written (tested with a fake connector)
 - **THEN** the command exits with code 1, `sqlbranch branch list` shows the branch as `online` with its data, and the agent's connection string still works
+
+#### Scenario: Retry fails too
+- **WHEN** a reset was killed while it set up the access, and the next reset fails before its own drop (tested with a fake connector)
+- **THEN** the branch is still `broken`, its database still admits only administrators, the login is still disabled, and a third reset exits with code 0
+
+#### Scenario: Killed while copying, reset at once
+- **WHEN** the clone mode is `copy`, `sqlbranch branch reset agent-0000000b` gets SIGKILL while it copies files, and the user runs it again at once and until it exits with code 0
+- **THEN** each earlier run exits with code 1 and says the branch is busy, and in the end the branch's files are complete and `DBCC CHECKDB` reports no errors
 
 #### Scenario: Setup stops halfway
 - **WHEN** the image's new version has a database trigger that rolls back on `DENY_DATABASE`, which comes after the roles were granted, and the user runs `sqlbranch branch reset agent-0000000b --latest`
@@ -76,9 +84,17 @@ A reset of an agent branch SHALL record `broken` before it drops the old databas
 - **WHEN** `branch.json` of agent branch `agent-0000000c` holds text that is not JSON, or reading it fails (tested with a fake runtime), and the user runs `sqlbranch branch prune`
 - **THEN** the login is not changed
 
+#### Scenario: Pool files changed owner
+- **WHEN** an `init` of SqlBranch 0.2.2 gave all pool files to SQL Server's user, a file in the pool names login `sqlbranch_mcp_agent-0000000d` that an administrator created, and the user runs `sqlbranch branch prune`
+- **THEN** the login still exists
+
 #### Scenario: Create in progress
 - **WHEN** `create_branch` is running for `agent-0000000e` and the user runs `sqlbranch branch prune`
 - **THEN** the login of `agent-0000000e` is not removed and the create succeeds
+
+#### Scenario: Branch removed with an unreadable record
+- **WHEN** `branch.json` of agent branch `agent-0000000c` is not JSON, and the user runs `sqlbranch branch rm agent-0000000c` and then `sqlbranch branch prune`
+- **THEN** the first command leaves the login, and the second removes it
 
 ### Requirement: Prune reports logins it does not drop
 A login whose name starts with `sqlbranch_mcp_` and that belongs to no agent branch, but fails a check above, MUST NOT be changed by `branch prune`; a warning SHALL name it. When a login that passes the checks cannot be dropped, `branch prune` SHALL go on, list it in `failed` and exit with code 1.

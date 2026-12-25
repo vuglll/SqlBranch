@@ -93,6 +93,8 @@ documentation.
 | `CREATE_USER`, `ADD_ROLE_MEMBER`, `GRANT_DATABASE` and `DENY_DATABASE` can fire triggers of the database. The events for creating, altering and dropping databases and logins have server scope only | https://learn.microsoft.com/en-us/sql/relational-databases/triggers/ddl-events |
 | `VIEW DEFINITION` and `REFERENCES` on a certificate are implied by the same permission on the database, and `CONTROL` on the certificate covers all of them (checked 2026-12-25) | https://learn.microsoft.com/en-us/sql/t-sql/statements/deny-certificate-permissions-transact-sql |
 | `CREATE DATABASE ... FOR ATTACH` accepts `WITH RESTRICTED_USER`. Then only members of `db_owner`, `dbcreator` and `sysadmin` can connect; others are refused (checked 2026-12-25) | https://learn.microsoft.com/en-us/sql/t-sql/statements/create-database-transact-sql |
+| When the primary data file is read-only, an attach makes the database read-only. Its log files must then be there, because they cannot be rebuilt (checked 2026-12-25) | https://learn.microsoft.com/en-us/sql/relational-databases/databases/database-detach-and-attach-sql-server |
+| `CREATE LOGIN` takes part in a transaction and is rolled back with it. The page for `DROP LOGIN` does not say (checked 2026-12-25) | https://learn.microsoft.com/en-us/sql/t-sql/statements/create-login-transact-sql |
 | `HAS_DBACCESS` returns 1 when the caller has access to a database and 0 when not, also for an offline one. The page does not mention `DENY CONNECT` or restricted access (checked 2026-12-25) | https://learn.microsoft.com/en-us/sql/t-sql/functions/has-dbaccess-transact-sql |
 | `CREATE LOGIN` accepts a chosen `SID`, 16 bytes for a SQL login | https://learn.microsoft.com/en-us/sql/t-sql/statements/create-login-transact-sql |
 | A new password does not disturb connections that are already open | https://learn.microsoft.com/en-us/sql/t-sql/statements/alter-login-transact-sql |
@@ -186,6 +188,9 @@ by the Microsoft note above the agent's code would run as the owner. SQL Server
 | Question | Settled by |
 |---|---|
 | The permission lists on a real SqlBranch branch, on SQL Server 2022 and 2025, on both pool formats | Task 1.1, an integration test that stays |
+| That files with mode 440 attach as a read-only database on Linux, that no login can change it, and that the same files attach writable afterwards. Also what happens with an image from 2022 on 2025 | Task 1.2 |
+| Whether a plain pool on a macOS or Windows shared folder enforces mode 440. If not, agent branches are refused there | Task 5.2, on macOS |
+| That `flock` is in the engine image, that the lock lasts as long as the script after its client is killed, and that a script and its `cp` can be ended by process group | Task 2.1 |
 | That an attach with `RESTRICTED_USER` never lets another login in, with `guest` enabled, on 2022 and 2025 | Task 1.2 |
 | That `CREATE USER`, `ALTER ROLE`, `GRANT` and `DENY` roll back together | Task 1.2 |
 | What `HAS_DBACCESS` says, asked as the login, for `DENY CONNECT`, a disabled login and a restricted database | Task 1.2 |

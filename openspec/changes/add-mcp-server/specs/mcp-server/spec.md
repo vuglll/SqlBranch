@@ -282,7 +282,7 @@ The login of an agent branch MUST NOT be able to enter another database, except 
 - **THEN** both statements fail and `pr-142` is online with its data unchanged
 
 ### Requirement: A new branch is closed until it is ready
-From the attach until the agent's access is complete, on create and on reset, no login except `sysadmin` and `dbcreator` members SHALL be able to enter the branch's database. When the image itself lets another login in as `db_owner`, `guest` included, the operation MUST fail with "operation_failed" before anything is changed in the database, with a hint that names that user.
+On create and reset, no login except `sysadmin` and `dbcreator` members SHALL be able to enter the branch's new database until the agent's access is complete. Before that, SqlBranch SHALL check the image's owner-level users on a read-only copy. When one is `guest` or has the SID of a login on the engine that is not `sysadmin`, or the check is not possible, the operation MUST fail with "operation_failed", a hint that names the cause, and an existing branch unchanged.
 
 #### Scenario: Second login during a create
 - **WHEN** image `open` grants `CONNECT` and `ALTER` to `guest`, `create_branch` with `image` "open" is held after the attach, and again after the access setup (tested with a step hook), and the login of another agent branch runs `USE` on the new database each time
@@ -293,8 +293,16 @@ From the attach until the agent's access is complete, on create and on reset, no
 - **THEN** both attempts fail
 
 #### Scenario: Image with another owner-level login
-- **WHEN** login `app1` exists on the engine and image `shared` has a `db_owner` member with the same SID, and a client calls `create_branch` with `image` "shared"
-- **THEN** the call fails with `error.code` "operation_failed" and a hint that names the user, and no database, folder or login is left
+- **WHEN** login `app1` exists on the engine, image `shared` has a `db_owner` member with the same SID, `app1` keeps trying to enter and change every new database, and a client calls `create_branch` with `image` "shared"
+- **THEN** no change by `app1` succeeds, the call fails with `error.code` "operation_failed" and a hint that names the user, and no database, folder or login is left
+
+#### Scenario: Owner of the image matches a login
+- **WHEN** `dbo` in image `shared2` has the SID of login `app1`, and a client calls `create_branch` with `image` "shared2"
+- **THEN** the call fails in the same way
+
+#### Scenario: Owner-level login appears before a reset
+- **WHEN** login `app1` with the SID of a `db_owner` member of the image was created after the branch, and the branch is reset, with and without `--latest`
+- **THEN** the reset fails before the old database is dropped, and the branch keeps its data and the agent's connection string works
 
 ### Requirement: Images with their own users and triggers
 The agent's access SHALL NOT collide with a user or role of the image. Setting it up can fire the image's database triggers, on the new files and before the agent can connect. When a trigger refuses, the image is read-only, or it does not let the new user connect, `create_branch` MUST remove what it made and fail with "operation_failed" and an `error.hint` that names that cause.
@@ -417,7 +425,7 @@ When a client cancels a call, the server SHALL stop it and send no result for it
 - **THEN** `sqlbranch branch list` shows the branch as `broken`, and calling `reset_branch` again makes it `online`
 
 ### Requirement: Shutdown cancels running calls
-When standard input ends, or the process gets SIGINT or SIGTERM, while a call is running, the server SHALL cancel the call as a client would, finish its cleanup, and exit with code 0. When the cleanup takes longer than 30 seconds, or a second signal arrives, it SHALL exit with code 1 at once. What is left SHALL then be removable by `branch prune` after the expiry.
+When standard input ends, or the process gets SIGINT or SIGTERM, while a call is running, the server SHALL cancel the call as a client would, finish its cleanup, and exit with code 0. When the cleanup takes longer than 30 seconds, or a second signal arrives, it SHALL exit with code 1 at once. An interrupted create SHALL then be removable by `branch prune` after the expiry, and an interrupted reset repairable by another reset.
 
 #### Scenario: Input ends during a create
 - **WHEN** standard input ends while `create_branch` is cloning files (tested with a fake runtime)
@@ -437,6 +445,10 @@ The branch's folder SHALL appear in the pool together with its record and expiry
 #### Scenario: Killed around the first folder
 - **WHEN** the process dies before, during and after the step that publishes the branch's folder (tested with a fake runtime that stops the script at each command)
 - **THEN** the pool holds no `agent-` folder without a record, and after the expiry `sqlbranch branch prune` leaves no folder, unpublished files, management record or login
+
+#### Scenario: Publishing outlives the session
+- **WHEN** the script that publishes the folder is paused, the server is killed and its SQL session ends, `sqlbranch branch prune` runs, and the script goes on (tested with a real script and a pause)
+- **THEN** prune skips the name, the branch then appears with its record and expiry, and a prune after the expiry removes it
 
 #### Scenario: Killed while copying
 - **WHEN** the clone mode is `copy`, and the server gets SIGKILL while `create_branch` with `ttl` "1m" copies the image's files

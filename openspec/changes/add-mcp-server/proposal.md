@@ -4,7 +4,7 @@
 
 An AI agent that needs a database today gets one through the shell: the agent skill tells it to run `sqlbranch` commands, and nothing but the skill's text keeps it inside its own branches. This change implements feature F7 (`add-mcp-server`) of release 0.3 in `docs/roadmap.md`: a tool server that hands out short-lived branches, with limits the server enforces.
 
-Prerequisite, checked 2026-12-24: "0.2 archived (agent skill)" is met. `add-test-fixtures` was archived 2026-11-18 (`openspec/changes/archive/2026-11-18-add-test-fixtures/`), and labels, time limits and the skill are in the main specs. `harden-credentials-file` must be archived first: this change keeps its login records in the root-owned folder and uses the root exec it adds. There is no spike gate. Facts and sources are in [the research note](../../../docs/research/2026-12-24-mcp-server-facts.md).
+Prerequisite, checked 2026-12-24: "0.2 archived (agent skill)" is met. `add-test-fixtures` was archived 2026-11-18 (`openspec/changes/archive/2026-11-18-add-test-fixtures/`), and labels, time limits and the skill are in the main specs. `harden-credentials-file` must be archived first: an agent that gains the owner's rights in its branch could otherwise overwrite the engine's password file. There is no spike gate. Facts and sources are in [the research note](../../../docs/research/2026-12-24-mcp-server-facts.md).
 
 ## What Changes
 
@@ -45,8 +45,8 @@ Prerequisite, checked 2026-12-24: "0.2 archived (agent skill)" is met. `add-test
 - `SqlBranch.Cli`: the new command and the SDK reference. Publish size grows by about 2.2 MiB, and two `Microsoft.Extensions.*` abstractions packages move from 10.0.15 to 11.0.1. `SqlBranch.Testing` gets no new dependency.
 - `SqlBranch.Core`: an optional guard and login step in create, reset, remove, prune and status. No change to pool formats, `branch.json` fields, error codes or settings. The JSON of `branch prune` gets one new list, `removedLogins`.
 - Pool formats 1 and 2 both work. The server never upgrades a pool.
-- `create_branch` refuses an image that is read-only, denies `CONNECT` to `public`, has triggers that refuse the setup, or has a `db_owner` member that is `guest` or matches a login on the engine. The CLI still branches it.
-- The pool gets a small root-owned folder with one record per agent login.
+- `create_branch` refuses an image that is read-only, denies `CONNECT` to `public`, has triggers that refuse the setup, has an owner-level user that is `guest` or matches a login on the engine, or comes from an older SQL Server major version. A pool on a shared folder that does not enforce file modes is refused too. The CLI still branches it.
+- `master` gets a small table with one row per agent login.
 - When reading the engine credentials fails, the CLI's message no longer quotes Docker's error output.
 - On a format-2 pool the tools refuse an image that has no version yet, instead of giving it one as `branch create` does.
 - A 0.2.x client on a format-1 pool that resets an agent branch cuts off its login until `reset_branch` runs, and one that removes it leaves an unused login until `branch prune` runs.
