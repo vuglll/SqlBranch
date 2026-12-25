@@ -29,7 +29,7 @@ public sealed class AgentPermission2025IntegrationTests(Image2025EngineFixture f
 /// Tasks 1.1 and 1.2 of add-mcp-server: the limits of an agent's login on real branches, with the statements of
 /// <see cref="AgentAccess"/> that the product will run. Every branch and login a scenario makes is removed again.
 /// </summary>
-public abstract class AgentPermissionScenarios(ImageEngineFixture fixture, ITestOutputHelper output)
+public abstract partial class AgentPermissionScenarios(ImageEngineFixture fixture, ITestOutputHelper output)
 {
     /// <summary>An agent branch: its database, its login and that login's password, and the user in the database.</summary>
     private sealed record AgentBranch(string Name, string Login, string Password)
@@ -80,16 +80,24 @@ public abstract class AgentPermissionScenarios(ImageEngineFixture fixture, ITest
     /// A real branch, detached and attached again closed, with a new login for it. The database stays restricted: the
     /// caller runs the access setup and opens it.
     /// </summary>
-    private async Task<AgentBranch> AttachClosedAsync(string name, string image, Action? beforeAttach = null)
+    /// <summary>A real branch made by <c>branch create</c> and detached again: the list of its files, and a login to be.</summary>
+    private async Task<(AgentBranch Agent, string Files)> DetachedBranchAsync(string name, string image)
     {
         await Kit.CreateAsync(name, image);
         await using var sa = await SaAsync();
         var files = await sa.QueryAsync($"SELECT physical_name FROM sys.master_files WHERE database_id = DB_ID(N'{name}') ORDER BY file_id", CancellationToken.None);
         await fixture.SqlAsync($"ALTER DATABASE [{name}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE", $"EXEC sys.sp_detach_db N'{name}'");
+        return (new AgentBranch(name, AgentAccess.LoginName(name), PasswordGenerator.Generate()),
+            string.Join(", ", files.Select(f => $"(FILENAME = N'{(string)f[0]!}')")));
+    }
+
+    private async Task<AgentBranch> AttachClosedAsync(string name, string image, Action? beforeAttach = null)
+    {
+        var (agent, files) = await DetachedBranchAsync(name, image);
         beforeAttach?.Invoke();
-        await sa.ExecuteAsync(
-            AgentAccess.AttachStatement(name, string.Join(", ", files.Select(f => $"(FILENAME = N'{(string)f[0]!}')"))), CancellationToken.None);
-        return new AgentBranch(name, AgentAccess.LoginName(name), PasswordGenerator.Generate());
+        await using var sa = await SaAsync();
+        await sa.ExecuteAsync(AgentAccess.AttachStatement(name, files), CancellationToken.None);
+        return agent;
     }
 
     private async Task SetUpAccessAsync(AgentBranch agent)
@@ -101,10 +109,12 @@ public abstract class AgentPermissionScenarios(ImageEngineFixture fixture, ITest
 
     private async Task<AgentBranch> CreateAgentAsync(string name, string image)
     {
-        var agent = await AttachClosedAsync(name, image);
-        await SetUpAccessAsync(agent);
+        var (agent, files) = await DetachedBranchAsync(name, image);
         await using var sa = await SaAsync();
-        await sa.ExecuteAsync(AgentAccess.OpenStatement(name), CancellationToken.None);
+        var setup = await LockedSetup.AttachAsync(sa, agent, files);
+        Assert.Empty(await setup.UnexpectedOwnersAsync());
+        await setup.GrantAsync();
+        await setup.OpenAsync();
         Assert.True(await AgentAccess.HasAccessAsync(sa, name, agent.Login, CancellationToken.None));
         return agent;
     }
