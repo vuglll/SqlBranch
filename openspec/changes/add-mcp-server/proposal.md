@@ -8,11 +8,11 @@ Prerequisite, checked 2026-12-24: "0.2 archived (agent skill)" is met. `add-test
 
 ## What Changes
 
-- New command `sqlbranch mcp`: a Model Context Protocol server over stdin and stdout, with five tools: `list_images`, `create_branch`, `get_connection_string`, `reset_branch` and `remove_branch`.
+- New command `sqlbranch mcp`: a Model Context Protocol server over stdin and stdout, with four tools: `list_images`, `create_branch`, `get_connection_string` and `remove_branch`.
 - `create_branch` picks the branch name and returns a secret **handle**. The other branch tools take only the handle, so a tool can act only on a branch whose creator shared it. Handles work after a server restart and keep two agents apart.
 - Agent branches always expire: 4 hours by default, 24 hours at most. `sqlbranch branch prune` removes expired ones; no tool does.
 - **An agent never gets the `sa` password.** Each agent branch has its own SQL login. It can read, write and change the schema of that one database, and does not own it. `get_connection_string` returns that login with a new password.
-- `branch reset`, `branch rm` and `branch prune` in the CLI look after that login: reset keeps it working, removal deletes it. `branch prune` also removes agent logins an old client left behind, when it can prove SqlBranch made them, and `status` reports them.
+- `branch rm` and `branch prune` in the CLI also remove that login. `branch reset` refuses an agent branch; to start over, create a new one. `branch prune` also removes agent logins an old client left behind, when it can prove SqlBranch made them, and `status` reports them.
 - Tool results have their own schema version, separate from the CLI's JSON.
 - The agent skill tells an agent to prefer these tools when it has them.
 - New dependency of the `sqlbranch` tool: `ModelContextProtocol.Core` 2.5.0 (Apache-2.0).
@@ -21,6 +21,7 @@ Prerequisite, checked 2026-12-24: "0.2 archived (agent skill)" is met. `add-test
 
 - If the image has a module that runs as the database owner and calls other code, the agent can change that code and gain the owner's rights in its branch. That includes `BACKUP`, which can overwrite pool files such as another branch's record.
 - What an image denies to `public` is not a wall. A procedure the agent creates can reach such data through ownership chaining.
+- A login that an administrator made and that matches an owner inside the image can enter a new branch for a moment, until SqlBranch refuses the image.
 - An agent that also has a shell can run `sqlbranch` or `docker` itself.
 - Databases that let `guest` connect stay open to it, and it can fill the pool or slow the engine.
 - Its triggers run with the rights of whoever fires them, so opening an agent's branch as `sa` runs the agent's code as `sa`.
@@ -35,7 +36,7 @@ Prerequisite, checked 2026-12-24: "0.2 archived (agent skill)" is met. `add-test
 
 ### Modified Capabilities
 
-- `branches`: the CLI's reset, remove and prune take care of an agent branch's login.
+- `branches`: remove and prune take care of an agent branch's login, and reset refuses agent branches.
 - `engine`: `status` reports agent logins without a branch and unfinished agent creates.
 - `cli-output`: `mcp` is the one command that does not print a result document and that reads standard input.
 - `agent-skill`: the skill points to the tools when they are available.
@@ -43,18 +44,18 @@ Prerequisite, checked 2026-12-24: "0.2 archived (agent skill)" is met. `add-test
 ## Impact
 
 - `SqlBranch.Cli`: the new command and the SDK reference. Publish size grows by about 2.2 MiB, and two `Microsoft.Extensions.*` abstractions packages move from 10.0.15 to 11.0.1. `SqlBranch.Testing` gets no new dependency.
-- `SqlBranch.Core`: an optional guard and login step in create, reset, remove, prune and status. No change to pool formats, `branch.json` fields, error codes or settings. The JSON of `branch prune` gets one new list, `removedLogins`.
+- `SqlBranch.Core`: an optional guard and login step in create, remove, prune and status, and a refusal in reset. No change to pool formats, `branch.json` fields, error codes or settings. The JSON of `branch prune` gets one new list, `removedLogins`.
 - Pool formats 1 and 2 both work. The server never upgrades a pool.
-- `create_branch` refuses an image that is read-only, denies `CONNECT` to `public`, has triggers that refuse the setup, has an owner-level user that is `guest` or matches a login on the engine, or comes from an older SQL Server major version. A pool on a shared folder that does not enforce file modes is refused too. The CLI still branches it.
+- `create_branch` refuses an image that is read-only, denies `CONNECT` to `public`, has triggers that refuse the setup, or has an owner-level user that is `guest` or matches a login on the engine. The CLI still branches it.
 - `master` gets a small table with one row per agent login.
 - When reading the engine credentials fails, the CLI's message no longer quotes Docker's error output.
 - On a format-2 pool the tools refuse an image that has no version yet, instead of giving it one as `branch create` does.
-- A 0.2.x client on a format-1 pool that resets an agent branch cuts off its login until `reset_branch` runs, and one that removes it leaves an unused login until `branch prune` runs.
+- A 0.2.x client on a format-1 pool that resets an agent branch cuts off its login, so the agent has to create a new branch. One that removes it leaves an unused login until `branch prune` runs.
 
 ## Out of scope
 
-HTTP transport, a tool that runs SQL, listing branches, agent-chosen branch names or labels, extending a lifetime, `--copy` and `--latest` for agents, a limit on the number of branches, tools for the engine, pool or images, starting a stopped engine, MCP resources and prompts, installing the server into a client's configuration, removing expired branches from a tool, and a sandbox against hostile SQL. The draft `seal-pool-records` covers other pool files that SQL Server's user can overwrite. `add-github-action` is independent of this change.
+Resetting an agent branch (draft `add-mcp-reset` in `docs/feature-drafts.md`), HTTP transport, a tool that runs SQL, listing branches, agent-chosen branch names or labels, extending a lifetime, `--copy` and `--latest` for agents, a limit on the number of branches, tools for the engine, pool or images, starting a stopped engine, MCP resources and prompts, installing the server into a client's configuration, removing expired branches from a tool, and a sandbox against hostile SQL. The draft `seal-pool-records` covers other pool files that SQL Server's user can overwrite. `add-github-action` is independent of this change.
 
 ## Delivery
 
-One change in two pull requests: the login in Core with prune and status (task groups 1 and 2), then the server (groups 3 to 6). It is archived after the second.
+One change in two pull requests: the login in Core with prune and status (task groups 1 and 2), then the server (groups 3 to 5). It is archived after the second.

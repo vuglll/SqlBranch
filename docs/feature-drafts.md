@@ -255,8 +255,8 @@ with open connections.
 guardrails, instead of shell access.
 
 **Behavior sketch.**
-- `sqlbranch mcp` serves tools over stdio: list images, create, reset and
-  remove a branch, get a connection string.
+- `sqlbranch mcp` serves tools over stdio: list images, create and remove a
+  branch, get a connection string. Reset comes later (`add-mcp-reset`).
 - Agent-created branches are always short-lived and labeled.
 - No tool can touch the engine, images, or branches the agent did not create.
 
@@ -458,3 +458,36 @@ database and default settings waits for a 15 GB copy and then gets exit 1.
   file in the container layer survives until the container is recreated, so
   `status` or the next build must clean it.
 - Re-run the 9.5 bench with the default 60 GB pool.
+
+---
+
+## Follow-up draft `add-mcp-reset` (unscheduled)
+
+**Why.** An agent that wants a clean database has to remove its branch and
+create a new one, which gives it a new name and connection string. A reset
+would keep both. It was cut from the first version because replacing a database
+under a login that stays valid raised most of the review findings.
+
+**Behavior sketch.**
+- A `reset_branch` tool that takes the handle. `branch reset` in the CLI stops
+  refusing agent branches.
+- The agent's connection string works again after a reset.
+
+**Needs first.** `add-mcp-server` archived.
+
+**Problems to solve.**
+- The login must not get into the new database before its access is complete,
+  and must not stay locked out when the reset fails or is killed.
+- A failed retry must not open a half-configured database. It has to restore
+  the state and access mode it found.
+- After a lost SQL session another reset may have run. The login's SID does not
+  show that, so a reset needs its own attempt ID before it restores anything.
+- An image that cannot be used should be refused before the old database is
+  dropped. Owners in the new files can only be read after an attach.
+- A `cp` of a killed reset can still write into the files of the next one.
+- A management record must not be added for a login that already exists.
+- The image's triggers run as `sa` during the setup, and a new image version
+  can refuse it after the old database is gone.
+
+**Verify before proposing.** Whether a new branch under the same name and login
+is simpler than replacing the database, and how often agents need this at all.
