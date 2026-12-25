@@ -39,11 +39,12 @@ internal static partial class StagingFolder
     /// <summary>The same group, without the folder, for a copy that goes into the pool.</summary>
     internal const string GroupScript = "echo " + GroupTag + "$(id -g mssql 2>/dev/null || echo 10001)";
 
+    // A build may delete its file while the folder is read; that is no error.
     internal const string ListScript =
-        $"[ ! -d {Root} ] || find {Root} -maxdepth 1 -type f -printf '{FileTag}%f|%s\\n'";
+        $"[ ! -d {Root} ] || find {Root} -ignore_readdir_race -maxdepth 1 -type f -printf '{FileTag}%f|%s\\n'";
 
     internal const string ListHeadsScript =
-        $"find {HeadFolder} -maxdepth 1 -type f -name '{HeadPrefix}*' -printf '{FileTag}%f|%s\\n'";
+        $"find {HeadFolder} -ignore_readdir_race -maxdepth 1 -type f -name '{HeadPrefix}*' -printf '{FileTag}%f|%s\\n'";
 
     internal const string DeleteScript = "rm -f -- \"$1\"";
 

@@ -118,7 +118,9 @@ public sealed class KilledBuildIntegrationTests(ImageEngineFixture fixture, ITes
     /// One build that is killed during the restore. Returns false when the kill landed after the commit point (the image was already
     /// published), after checking that the image is whole: a format-2 first version is published by one rename (D5).
     /// </summary>
-    private async Task<bool> KillDuringTheRestoreAsync(string name, string bak, bool checkRunning)
+    private bool _sawRunningBuild;
+
+    private async Task<bool> KillDuringTheRestoreAsync(string name, string bak)
     {
         using var build = World.StartCli("image", "build", name, "--from-bak", bak, "--format", "json");
         try
@@ -135,10 +137,11 @@ public sealed class KilledBuildIntegrationTests(ImageEngineFixture fixture, ITes
                 return false;
             }
 
-            // A status run takes about as long as this restore, so only the first try makes it; the others kill at once.
-            if (checkRunning)
+            // A status run takes about as long as this restore, so it is made once; the other tries kill at once.
+            if (!_sawRunningBuild)
             {
                 AssertStatusSeesARunningBuild();
+                _sawRunningBuild = true;
             }
 
             var killed = await KillAndReadStatusAsync(build, name);
@@ -410,9 +413,9 @@ public sealed class KilledBuildIntegrationTests(ImageEngineFixture fixture, ITes
         output.WriteLine($"backup: {new FileInfo(bak).Length} bytes");
         try
         {
-            foreach (var (name, checkRunning) in new[] { ("killed", true), ("killed2", false), ("killed", false) })
+            foreach (var name in new[] { "killed", "killed2", "killed" })
             {
-                if (await KillDuringTheRestoreAsync(name, bak, checkRunning))
+                if (await KillDuringTheRestoreAsync(name, bak))
                 {
                     return;
                 }

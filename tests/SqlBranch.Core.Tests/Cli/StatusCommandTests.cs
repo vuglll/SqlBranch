@@ -99,7 +99,7 @@ public sealed class StatusCommandTests
         Assert.Equal(["staged_backup"], MismatchKinds(json.Json));
         var message = json.Json.GetProperty("mismatches")[0].GetProperty("message").GetString()!;
         Assert.Contains("1 GiB", message, StringComparison.Ordinal);
-        Assert.Contains("The next 'sqlbranch image build' removes it.", message, StringComparison.Ordinal);
+        Assert.Contains("The next 'sqlbranch image build' from a backup or scripts removes it.", message, StringComparison.Ordinal);
         Assert.Contains(message, text.Out, StringComparison.Ordinal);
         Assert.DoesNotContain(CopyToken, text.Out + text.Err + json.Out + json.Err, StringComparison.Ordinal);
     }

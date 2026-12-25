@@ -252,7 +252,7 @@ is not listed. A killed build also leaves its build folder, listed as `build_fol
 { "schemaVersion": 1, "command": "status", "ok": false,
   "mismatches": [
     { "kind": "build_folder", "name": "/pool/build/43e9ddd2d947", "message": "The staging folder /pool/build/43e9ddd2d947 of an image build that is not running was left behind." },
-    { "kind": "staged_backup", "name": "43e9ddd2d947", "message": "A 29.12 MiB copy of a backup from build 43e9ddd2d947, which is not running, is left on the engine's own disk. The next 'sqlbranch image build' removes it." }
+    { "kind": "staged_backup", "name": "43e9ddd2d947", "message": "A 29.12 MiB copy of a backup from build 43e9ddd2d947, which is not running, is left on the engine's own disk. The next 'sqlbranch image build' from a backup or scripts removes it." }
   ],
   "error": { "code": "mismatch", "message": "status found 2 mismatches: /pool/build/43e9ddd2d947 (build_folder); 43e9ddd2d947 (staged_backup)" } }
 ```

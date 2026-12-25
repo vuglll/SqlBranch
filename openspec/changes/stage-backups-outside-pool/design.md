@@ -133,7 +133,7 @@ A few more fixed scripts run through `ExecAsRootAsync`: create the staging folde
 
 ### D9. Ctrl+C
 
-Ctrl+C can reach the build as a `SqlException` of a cancelled `RESTORE`, or as a failed `docker cp` that got the signal too. A failure is shown as a cancel when the token is cancelled, the build did not succeed and no version was published. When it is not known whether a version was published, the failure keeps its own message.
+Ctrl+C can reach the build as a `SqlException` of a cancelled `RESTORE`, or as a failed `docker cp` that got the signal too. A failure is shown as a cancel when the token was already cancelled when the step failed, the build did not succeed and no version was published. When it is not known whether a version was published, the failure keeps its own message.
 
 A cancel whose cleanup cannot remove something names it and points to `status`. It does not say that what the build created was removed. A head file that could not be deleted is tried again in that cleanup.
 

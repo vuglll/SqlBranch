@@ -143,10 +143,6 @@ public sealed class StatusReporter
         };
     }
 
-    /// <summary>
-    /// An upgrade that did not finish, and the temporary credentials file it may have left (design D2, D11). The upgrade
-    /// lock is only tested with <c>APPLOCK_TEST</c>: held means the upgrade is running, and its temporary file belongs to it.
-    /// </summary>
     // A running build's copy is no mismatch; its build folder already shows it as in progress.
     private async Task FindStagedCopiesAsync(IEngineSession session, List<StatusMismatch> mismatches, CancellationToken cancellationToken)
     {
@@ -160,10 +156,14 @@ public sealed class StatusReporter
             }
 
             mismatches.AddRange(build.Select(copy => new StatusMismatch("staged_backup", build.Key,
-                $"A {new ByteSize(copy.Bytes).ToBinary()} copy of a backup from build {build.Key}, which is not running, is left on the engine's own disk. The next 'sqlbranch image build' removes it.")));
+                $"A {new ByteSize(copy.Bytes).ToBinary()} copy of a backup from build {build.Key}, which is not running, is left on the engine's own disk. The next 'sqlbranch image build' from a backup or scripts removes it.")));
         }
     }
 
+    /// <summary>
+    /// An upgrade that did not finish, and the temporary credentials file it may have left (design D2, D11). The upgrade
+    /// lock is only tested with <c>APPLOCK_TEST</c>: held means the upgrade is running, and its temporary file belongs to it.
+    /// </summary>
     private static async Task FindUpgradeAsync(
         IEngineSession session, CredentialsFile credentials, Listing listing, List<StatusMismatch> mismatches, List<string> inProgress, CancellationToken cancellationToken)
     {

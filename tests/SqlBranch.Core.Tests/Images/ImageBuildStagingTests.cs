@@ -940,6 +940,39 @@ public sealed partial class ImageBuildTests
         Assert.IsNotType<BuildCancelledException>(failure);
     }
 
+    [Fact]
+    public async Task A_cancel_during_the_cleanup_does_not_hide_why_the_build_failed()
+    {
+        var cancelledInCleanup = false;
+        var failure = await CancelledAsync(cancel =>
+        {
+            var inner = _world.Connector.ParameterizedExecuteHandler!;
+            _world.Connector.ParameterizedExecuteHandler = (sql, parameters) =>
+            {
+                if (sql.Contains("RESTORE DATABASE", StringComparison.Ordinal))
+                {
+                    throw new EngineSqlException("The backup set is damaged.", [3013]);
+                }
+
+                inner(sql, parameters);
+            };
+            _failScript = script =>
+            {
+                if (script == StagingFolder.DeleteScript)
+                {
+                    cancelledInCleanup = true;
+                    cancel.Cancel();
+                }
+
+                return false;
+            };
+        });
+
+        Assert.True(cancelledInCleanup);
+        var known = Assert.IsType<SqlBranchException>(failure);
+        Assert.Contains("The backup set is damaged.", known.Message, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

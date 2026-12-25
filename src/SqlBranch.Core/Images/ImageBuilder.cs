@@ -307,6 +307,7 @@ public sealed partial class ImageBuilder
         }
 
         Exception? failure = null;
+        var cancelled = false;
         try
         {
             if (request.RunsScripts)
@@ -322,6 +323,7 @@ public sealed partial class ImageBuilder
 #pragma warning restore CA1031
         {
             failure = ex;
+            cancelled = cancellationToken.IsCancellationRequested;
         }
 
         var leftovers = await CleanupAsync(session, state).ConfigureAwait(false);
@@ -332,9 +334,10 @@ public sealed partial class ImageBuilder
                 $"The version {published} of the image '{request.Name}' is published and stays current, but the build failed afterwards: " +
                 (failure is OperationCanceledException ? "the command was cancelled." : failure.Message));
         }
-        else if (failure is not null && cancellationToken.IsCancellationRequested && state.Publication is { Published: false, Unknown: false })
+        else if (failure is not null && cancelled && state.Publication is { Published: false, Unknown: false })
         {
             // Ctrl+C also reaches the engine and the docker client, so a step can fail in other ways than a cancel (design D9).
+            // A Ctrl+C during the cleanup does not hide why the build failed.
             failure = new OperationCanceledException(cancellationToken);
         }
 
