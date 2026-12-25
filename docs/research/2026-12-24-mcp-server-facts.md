@@ -441,5 +441,8 @@ SQL Server 2022 (16.0.4325.4) on the managed pool unless said otherwise.
   branch's files.
 - Files of 2022 on 2025 are refused (the upgrade cannot write).
 - A folder shared from macOS ignores file modes, and the probe says so.
-- No login of a clean 2022 engine counts as added.
+- No login of a clean engine counts as added, on 2022 and 2025.
+- All agent scenarios on SQL Server 2025, and on 2022 on the Docker volume in
+  copy mode: 29 of 30 passed in each; the removal test above failed. Pool format
+  2 was not run.
 - Not run: a native Linux host with a plain pool.
