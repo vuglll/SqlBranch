@@ -289,3 +289,30 @@ been run.** The gate is not passed.
   usable date. In a restricted database `guest` could not remove itself from
   `db_owner` (15151).
 - In ten races against the attach, the intruder never got through.
+
+## Gate of the read-only setup: stopped at question b (checked 2026-12-25)
+
+The setup: attach the clone with files the engine cannot write, let `sa` take
+the database and check its owners, then make it writable. Probed with `sqlcmd`
+on a throwaway container labeled as SqlBranch's own, same results on
+16.0.4325.4 and 17.0.5065.9. `guest` was a member of `db_owner`; the engine
+runs as `mssql` (10001).
+
+- With data and log file mode 440, attach succeeds and `is_read_only` is 1.
+- `RESTRICTED_USER` does not hold at first: right after the attach
+  `sys.databases` shows `MULTI_USER`. It shows `RESTRICTED_USER` after the
+  first failed restart of the database. The `db_owner` member could enter.
+- `SET READ_WRITE` by that member fails (5120, 5181), and every write tried
+  fails (3906). `guest` stayed in `db_owner`, so it cannot hide from the check.
+- **The member can still change the database before the check**:
+  `ENABLE_BROKER`, `DISABLE_BROKER`, `RECOVERY SIMPLE`, `AUTO_CLOSE ON`,
+  `RESTRICTED_USER`, `SINGLE_USER`, `OFFLINE` (which it cannot undo) and
+  `DROP DATABASE`, which deleted the files. `NEW_BROKER` and `QUERY_STORE`
+  were refused.
+- `sa`: `SINGLE_USER` from inside, `chmod 640`, `SET READ_WRITE` works on one
+  connection. `sa` stays in the database, another login gets 924.
+
+Not run: the tests in `AgentPermissionIntegrationTests.ReadOnly.cs` (built
+only), a clone without a log file, files of an older version, an image set
+`READ_ONLY`, a copy-mode pool, pool formats 1 and 2, a lost `sa` connection,
+an image's own code, cost, and whether changed settings survive `READ_WRITE`.
