@@ -46,7 +46,7 @@ Prerequisite, checked 2026-12-24: "0.2 archived (agent skill)" is met. `add-test
 - `SqlBranch.Core`: an optional guard and login step in create, remove, prune and status, and a refusal in reset. No change to pool formats, `branch.json` fields, error codes or settings. The JSON of `branch prune` gets one new list, `removedLogins`.
 - Pool formats 1 and 2 both work. The server never upgrades a pool.
 - `create_branch` refuses an image that is read-only, denies `CONNECT` to `public`, or has triggers that refuse the setup. The CLI still branches it.
-- `create_branch` also refuses while the engine has a login that someone added and that is not a `sysadmin`. Such a login could own the database inside an image and enter a new branch before its setup is done. The error names the logins to remove. The CLI does not check this.
+- `create_branch` also refuses while the engine has a login that someone added and that is not a `sysadmin`. Such a login could own the database inside an image and enter a new branch before its setup is done. The error names the logins to remove. It refuses for the same reason while `contained database authentication` is on, which SqlBranch never does. The CLI checks neither.
 - `master` gets a small table with one row per agent login.
 - When reading the engine credentials fails, the CLI's message no longer quotes Docker's error output.
 - On a format-2 pool the tools refuse an image that has no version yet, instead of giving it one as `branch create` does.

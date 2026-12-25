@@ -107,15 +107,16 @@ The owner stays as the attach left it, `sa`.
 
 Anything else counts as added: SQL, Windows and external logins and groups, disabled or not. A name that only looks like SqlBranch's is not enough. The logins SqlBranch makes cannot match an owner in the image, because each gets a new random SID, and a build's image gets `sa` as its owner before it is published. The exception takes three steps: an agent gains the owner's rights in its branch (see "Owner-run modules"), makes itself an owner there, and a person builds an image from a backup of that branch while it still exists.
 
+Both checks also refuse while `contained database authentication` is on (`sys.configurations`), because a user with a password inside the image then needs no login. SqlBranch never turns it on.
+
 The attach then uses `FOR ATTACH WITH RESTRICTED_USER`, and the database stays restricted through the last setup statement that can fire a database trigger. `SET MULTI_USER` comes last.
 
 *What this leaves open:*
 
 - `guest` as a member of `db_owner` in the image, which would let another agent's login in. Task 1.2 tries it on 2022 and 2025. If it gives entry, stop and ask.
 - A login that an administrator adds in the moment between the second check and the end of the setup.
-- `contained database authentication`, which SqlBranch never turns on. When an administrator did, a user with a password inside the image needs no login.
 
-`docs/mcp.md` lists the last two.
+`docs/mcp.md` lists the second one.
 
 *Rejected:* reading the image's owners after the attach. Whoever got in first can have changed what is read.
 

@@ -305,6 +305,14 @@ The login of an agent branch MUST NOT be able to enter another database, except 
 - **WHEN** login `app1` is created while `create_branch` clones files (tested with a step hook)
 - **THEN** the call fails in the same way, and no database, folder or login of the branch is left
 
+### Requirement: Contained database authentication stops a create
+`create_branch` MUST fail with "operation_failed", name the option, and leave nothing while the engine option `contained database authentication` is on, because users inside an image can then connect without a login. `error.hint` SHALL say to ask the user to turn it off.
+
+#### Scenario: Option turned on
+- **WHEN** an administrator turned `contained database authentication` on and a client calls `create_branch` with `image` "shop"
+- **THEN** the call fails with `error.code` "operation_failed" and a message that contains "contained database authentication", and no database, folder or login was created
+- **AND** `sqlbranch branch create dev1 --image shop` exits with code 0
+
 ### Requirement: A new branch is closed until it is ready
 No login of another agent or of an image build SHALL be able to enter a new branch's database until the agent's access is complete.
 
