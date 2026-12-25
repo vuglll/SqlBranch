@@ -34,11 +34,14 @@ Each build creates the folder if it is missing, as root. So this works in existi
 
 ### D2. Read the size from the first 1 MiB
 
-This comes first, because the choice of the place needs the size. The client writes the first 1 MiB of the backup to `<build folder>/head-<token>.bak` in the pool, through the existing streaming `docker exec`. `BackupInspector.InspectAsync` runs on it, and the file is deleted. The engine answered correctly from 64 KiB in every test; 1 MiB leaves a margin.
+This comes first, because the choice of the place needs the size. The client writes the first 1 MiB of the backup to `<build folder>/head-<token>.bak` in the pool, through the existing streaming `docker exec`. Only `RESTORE FILELISTONLY ... WITH FILE = 1` runs on it, the `Size` column is summed, and the file is deleted. The engine gave all files and their sizes from 64 KiB on 2022 and 2025; 1 MiB leaves a margin.
+
+The full inspection cannot run on the head: of a cut-off backup `RESTORE HEADERONLY` returns a row without type, database name or version. So the head proves neither the backup type nor the SQL Server version.
 
 - The read uses its own connection, so a failure cannot harm the session that holds the build's locks.
 - If the read works, its sizes are used for the place and the early space check, and for nothing else.
-- Every failure except a cancel is caught, and the build goes on without a size. The full inspection after the copy gives the errors a user sees, as today.
+- Every failure except a cancel is caught, and the build goes on without a size. The full inspection after the copy gives the errors a user sees.
+- Open: for a differential, log or striped backup, or one from a newer SQL Server, the early space check can report "pool_full" before that inspection runs. Awaiting a decision.
 - With `--backup-set` above 1 the step is skipped, because later sets are not at the start.
 
 A backup in the import folder is not copied, so nothing changes for it. The check after the copy stays, because free space can change during the copy.

@@ -1,3 +1,4 @@
+using System.Globalization;
 using SqlBranch.Core.Containers;
 using SqlBranch.Core.Engine;
 using SqlBranch.Core.Output;
@@ -51,9 +52,10 @@ public sealed partial class ImageBuilder
 
             // Its own connection: a failure here must not harm the session that holds the build's locks.
             await using var session = await _connector.ConnectAsync(state.Endpoint, state.SaPassword, cancellationToken).ConfigureAwait(false);
-            var (version, _) = await EngineStarter.ReadVersionAsync(session, cancellationToken).ConfigureAwait(false);
-            var inspection = await BackupInspector.InspectAsync(session, head, state.Request.BackupSet, version, cancellationToken).ConfigureAwait(false);
-            return inspection.TotalBytes;
+            // Only the file list: of a cut-off backup the engine gives no header, so the full inspection runs on the copy.
+            var parameters = new Dictionary<string, object?> { [BackupInspector.BackupParameter] = head, [BackupInspector.FileParameter] = 1 };
+            var files = await session.QueryRowsAsync(BackupInspector.FileListSql, parameters, cancellationToken).ConfigureAwait(false);
+            return files.Count == 0 ? null : files.Sum(file => Convert.ToInt64(file["Size"], CultureInfo.InvariantCulture));
         }
 #pragma warning disable CA1031 // The early size only saves time; no failure of it may fail a build that works without it.
         catch (Exception)

@@ -60,9 +60,36 @@ and takes space from the host's disk only as it fills.
 | Two compressed sets, 641 MB, set 1 | 2022 | Same | Same |
 | Compressed, 24 MB | 2025 | Same | Same |
 
-On 2022, 256 KiB, 4 MiB and 64 MiB gave the same answer, and `LABELONLY` and
-`HEADERONLY` worked too. `HEADERONLY` lists only the sets it can see. Set 2 is not
-in a 64 MiB prefix: error 4038, "Cannot find file ID 2 on device".
+On 2022, 256 KiB, 4 MiB and 64 MiB gave the same file list, and `LABELONLY` worked
+too. `HEADERONLY` does not work on a cut-off backup: it returns one row with
+`Position` 1 and an empty type, database name and version. (The first version of this
+note said that it worked.) Six measurements on 2022 (16.0.4325), a database with a
+72 MiB data file and a 136 MiB log file:
+
+| Backup | Prefix | `LABELONLY` | `HEADERONLY` | `FILELISTONLY` |
+|---|---|---|---|---|
+| Plain, 46264320 bytes | 64 KiB | Works | Empty type, name, version | Both files, right sizes |
+| Plain | 1 MiB | Works | Same | Same |
+| Plain | 16 MiB | Works | Same | Same |
+| Compressed, 37031936 bytes | 64 KiB | Works | Same | Same |
+| Compressed | 1 MiB | Works | Same | Same |
+| Compressed | 16 MiB | Works | Same | Same |
+
+Repeated on 2025 (17.0.5065) with a plain and a compressed backup at 64 KiB, 1 MiB
+and 16 MiB: the same answers, and `FILELISTONLY` gave the same sizes as on the whole
+backup.
+
+The head also answers `FILELISTONLY` with sizes for a differential, a log and a
+striped backup, and for a 2025 backup on a 2022 engine. From the head, only two of
+these showed what they are: `LABELONLY` gives `FamilyCount` 2 for two stripes, and a
+log backup has `BackupSizeInBytes` 0 for its data file. A `RESTORE DATABASE` from the
+head fails with error 3287 for full, differential, log and newer backups alike.
+
+A set that is smaller than the prefix is complete, and `HEADERONLY` then answers
+normally.
+
+`HEADERONLY` on a whole backup lists only the sets it can see. Set 2 is not in a
+64 MiB prefix: error 4038, "Cannot find file ID 2 on device".
 
 Microsoft documents `Size` as the
 [current size in bytes](https://learn.microsoft.com/en-us/sql/t-sql/statements/restore-statements-filelistonly-transact-sql?view=sql-server-ver17)
