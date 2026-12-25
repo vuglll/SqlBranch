@@ -321,6 +321,11 @@ Until SqlBranch opens a branch that `create_branch` returns, no login of another
 - **WHEN** image `open` grants `CONNECT` to `guest`, and the login of another agent branch tries in a loop, from before the attach until `create_branch` has finished, to insert a row, create a table, a user and a trigger, and grant a permission in the new database
 - **THEN** every attempt fails, the create succeeds, and the branch has the image's rows, objects and permissions, plus the agent's own user
 
+#### Scenario: Program keeps reconnecting during the setup
+- **WHEN** image `guestowner` has `guest` in `db_owner`, and another agent's login reconnects to the new database without a pause from the attach on
+- **THEN** SqlBranch waits at most 10 seconds to take the database, and the call fails with `error.code` "operation_failed" and returns no handle
+- **AND** when that login also blocks the removal, the branch stays listed as `broken` for a later `branch prune`
+
 #### Scenario: Guest owns the database
 - **WHEN** image `guestowner` has `guest` in `db_owner`, and the login of another agent branch makes the same attempts while a client calls `create_branch` with `image` "guestowner"
 - **THEN** every attempt fails, the call fails with `error.code` "operation_failed", and no database, folder or login of the branch is left
@@ -394,7 +399,7 @@ The agent's access SHALL NOT collide with a user or role of the image. The image
 - **THEN** the call succeeds, `dbo.Audit` in the branch has no new row, and the first two triggers are enabled and the third is disabled
 
 #### Scenario: Read-only image
-- **WHEN** the database of image `frozen` is `READ_ONLY` and a client calls `create_branch` with `image` "frozen"
+- **WHEN** image `frozen` was built from a backup of a `READ_ONLY` database and a client calls `create_branch` with `image` "frozen"
 - **THEN** the call succeeds, the agent can create a table in the branch, and the image is unchanged
 
 #### Scenario: Image that denies CONNECT

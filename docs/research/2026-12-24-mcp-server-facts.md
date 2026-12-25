@@ -417,15 +417,18 @@ SQL Server 2022 (16.0.4325.4) on the managed pool unless said otherwise.
   200 ms between the `KILL` and the next eviction, the removal ran out of its 30
   seconds. It now tries the eviction straight after the `KILL`, once, and then
   pauses.
-- **Open: against a login that keeps re-entering a multi-user database, no
+- **Against a login that keeps re-entering a multi-user database, no
   `ALTER DATABASE ... WITH ROLLBACK IMMEDIATE` completes.** Tried with
   `SINGLE_USER` from `master` and from inside the database, `RESTRICTED_USER`
   and `OFFLINE`, with the database `ONLINE` and `EMERGENCY`. The statement waits
   for an exclusive lock, and the returning login is let in while it waits. The
-  database stays `MULTI_USER`, so the rule that a session is ended by number
-  only while it holds the single-user database never applies. The test
-  `The_database_is_removed_while_another_login_holds_it_and_whatever_was_done_to_it`
-  fails at its `EMERGENCY` case for this reason.
+  maintainer decided to narrow the promise: the removal gives up, names the
+  login and leaves everything. `KILL` is not widened.
+- **The setup's take is not blocked the same way.** The attach is
+  `RESTRICTED_USER`, so only a login with owner rights in the image gets in.
+  Four such logins, reconnecting without a pause, made the take last about 3
+  seconds against the read-only database; it completed in five of five runs. It
+  has a limit of 10 seconds all the same.
 - SqlClient reconnects an idle connection that was lost, without saying so. The
   connector now sets `ConnectRetryCount` to 0.
 
@@ -436,9 +439,8 @@ SQL Server 2022 (16.0.4325.4) on the managed pool unless said otherwise.
   attach, take and writable, left nothing after the cleanup.
 - An image without a log is refused before the attach.
 - Files that carry the option `READ_ONLY` give a writable agent branch, and the
-  image is unchanged. `image build` from a backup of a `READ_ONLY` database gave
-  an image whose ordinary branch is writable, so the test sets the option on the
-  branch's files.
+  image is unchanged. `image build` from a backup of a `READ_ONLY` database gives
+  an image whose ordinary branch is writable too.
 - Files of 2022 on 2025 are refused (the upgrade cannot write).
 - A folder shared from macOS ignores file modes, and the probe says so.
 - No login of a clean engine counts as added, on 2022 and 2025.

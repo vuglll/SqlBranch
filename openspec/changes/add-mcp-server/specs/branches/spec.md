@@ -46,7 +46,7 @@
 - **THEN** no login is changed or removed
 
 ### Requirement: Agent branches can be removed while someone holds them
-`branch rm`, `branch prune` and `remove_branch` SHALL remove an agent branch also when another login holds its database in single-user mode or keeps trying to enter it, when the database is offline, and when the branch's own login has a session in any database. They MUST end only sessions that use that database or belong to that login. Another login's session MUST be ended by its number only when it still holds the single-user database after the eviction that the database itself does.
+`branch rm`, `branch prune` and `remove_branch` SHALL remove an agent branch also when another login holds it in single-user mode or has a connection or open transaction in it, when it is offline, and when the branch's own login has a session in any database. They MUST end only sessions that use that database or belong to that login. Another login's session MUST be ended by its number only when it still holds the single-user database after the eviction that the database itself does.
 
 #### Scenario: Another login holds the database
 - **WHEN** a `create_branch` was killed while its database was in single-user mode, another agent's login entered that database and stays in it, and the user runs `sqlbranch branch rm` with that branch's name
@@ -56,6 +56,10 @@
 #### Scenario: No session number when the eviction works
 - **WHEN** an administrator's session is in the multi-user database of `agent-0000000b`, and the user runs `sqlbranch branch rm agent-0000000b`
 - **THEN** the command exits with code 0, and no session was ended by its number (tested with a fake connector)
+
+#### Scenario: Idle connection and open transaction
+- **WHEN** another login has an open transaction in the database of `agent-0000000b` and is idle, and the user runs `sqlbranch branch rm agent-0000000b`
+- **THEN** the command exits with code 0, and the database, folder and login are gone
 
 #### Scenario: Pooled session in master
 - **WHEN** a session opened with the string of `agent-0000000b` is idle in `master`, and the user runs `sqlbranch branch rm agent-0000000b`
@@ -75,6 +79,14 @@ When the sessions, database or login of an agent branch cannot be removed within
 #### Scenario: Others are still pruned
 - **WHEN** the database of expired branch `agent-0000000a` cannot be dropped for 30 seconds (tested with a fake connector and a fake clock), `agent-0000000b` has expired too, and the user runs `sqlbranch branch prune --format json`
 - **THEN** the command exits with code 1, `failed` names `agent-0000000a`, and `removed` contains `agent-0000000b`
+
+### Requirement: A login that keeps reconnecting can block a removal
+A login that keeps reconnecting to an agent branch that is not single-user MAY block its removal. Removal SHALL then give up within the 30 seconds, name the logins seen in the database, or say that it could not read them, and say to stop that program and run the command again. It MUST drop nothing, delete no file and keep the record and expiry. `remove_branch` SHALL fail with "operation_failed", `rm` exit 1, and `prune` list it in `failed` and go on.
+
+#### Scenario: Program keeps reconnecting
+- **WHEN** another login reconnects to the multi-user database of `agent-0000000a` without a pause, and the user runs `sqlbranch branch rm agent-0000000a`
+- **THEN** the command exits with code 1 and names that login, and the database, files, record and expiry are still there
+- **AND** once the program has stopped, the same command exits with code 0 and removes them all
 
 ### Requirement: Removal finds the database by its files
 `branch rm`, `branch prune`, `remove_branch` and the cleanup of a failed create SHALL treat a database with a file in the branch's folder as the branch's only when it has the branch's name, or its primary file is the branch's own primary file there. With any other such database they MUST drop and delete nothing, fail and name it. They MUST NOT delete the folder while a database has a file in it. A database with only the branch's name SHALL be left alone.

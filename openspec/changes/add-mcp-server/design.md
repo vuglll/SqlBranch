@@ -103,7 +103,7 @@ The owner stays as the attach left it, `sa`.
 1. **Probe the pool.** In the branch's `.tmp-` folder (D4), make a file with mode 440, try to append to it as the engine's user, and delete it. Go on only when the append was clearly refused. If it worked, the pool ignores file modes: refuse before any attach.
 2. **Attach read only.** Set every data and log file of the clone to mode 440, then attach `WITH RESTRICTED_USER`. If the attach fails, refuse.
 3. **Note** the recovery model and page verify, which the next steps lose, and require `is_read_only = 1`.
-4. **Take the database.** `sa`, on one unpooled connection that is kept to the end: `USE` the branch, `SET SINGLE_USER WITH ROLLBACK IMMEDIATE`.
+4. **Take the database.** `sa`, on one unpooled connection that is kept to the end: `USE` the branch, `SET SINGLE_USER WITH ROLLBACK IMMEDIATE`. The statement is cancelled after 10 seconds and the branch is refused: a login that keeps reconnecting can make it wait, not fail. Against the read-only database four such logins made it last about 3 seconds. Only a login with the owner's rights in the image can get in here, because the attach is `RESTRICTED_USER`; a `guest` that may only connect cannot.
 5. **Check.** Refuse when any database user, whatever its roles, has the SID of a login on this engine that is not a `sysadmin`; when the owner is not `sa`; when `guest` is in any role, `db_owner` and roles nested in it included, or has any permission but `CONNECT`; and when `public` has `CONTROL`, `TAKE OWNERSHIP`, `ALTER` or `IMPERSONATE` on anything, or a database-wide `ALTER ANY` or `CREATE`.
 6. **Make it writable.** Set the files to 640, then `ALTER DATABASE CURRENT SET READ_WRITE WITH ROLLBACK IMMEDIATE`. When this fails, `sa` may already be back in `master` and the database free.
 7. **Check again**: the same database, still `SINGLE_USER`, and step 5. Then read the wanted query store state, and set all three options as the image had them.
@@ -112,13 +112,17 @@ The owner stays as the attach left it, `sa`.
 
 On a refusal, a failure or a lost connection the branch is dropped and never handed out. SqlBranch does not trust its own idea of how far it got: when the answer to `MULTI_USER` is lost, the database may be open. If the kept connection still holds the database, it leaves for `master` and drops it. Otherwise it is closed, and the removal below runs.
 
-**Removing a database that someone may hold.** `SINGLE_USER` does not work while another login has the single slot. So for an agent branch, each round does this, with a pause of 200 ms between rounds:
+**Removing a database that someone may hold.** `SINGLE_USER` does not work while another login has the single slot. So for an agent branch, each round does this, with a pause of 200 ms between rounds. Each eviction and drop is cancelled after 3 seconds, because against a held database SQL Server does not fail them, it waits:
 
 1. Find the database by its files under this branch's folder, and require that it is the branch's (D4). Any other database with a file there ends the removal before any drop or delete.
 2. `SET SINGLE_USER WITH ROLLBACK IMMEDIATE`, which disconnects exactly the connections that use this database at that moment, with no session number involved, and `DROP DATABASE`.
-3. Only when another session still holds the single-user database after that: for each such session, one batch that checks that the database is still `SINGLE_USER` and that the session still holds it, and `KILL`s it. Each has its own error handling, so one that is already gone does not stop the others.
+3. Only when another session still holds the single-user database after that: for each such session, one batch that checks that the database is still `SINGLE_USER` and that the session still holds it, and `KILL`s it. Each has its own error handling, so one that is already gone does not stop the others. After a round that ended a session this way, the eviction runs again at once, without the pause: a holder that reconnects takes the single-user database again within milliseconds, and with the pause it would win every time. Only once, so a round that ends a session without success still pauses.
 
 After a statement runs into its time limit, the database is looked up again before anything else is done.
+
+**A program that keeps reconnecting.** Against a login that comes back without a pause to a database that is not single-user, no `ALTER DATABASE ... WITH ROLLBACK IMMEDIATE` completes: the statement waits for an exclusive lock, and the login is let in while it waits. No session is ended by number then, because the database is not single-user. The removal gives up at its limit. Before that it reads which logins are in the database, after each failed round, and names them; when it could not read them, it says so. An eviction that never completes leaves the database as it was. When an eviction completed and the drop did not, the database stays single-user; SqlBranch never leaves it offline. The next removal handles both.
+
+*Accepted:* such a program delays the removal until someone stops it. *Rejected:* ending sessions of a multi-user database by number, on the maintainer's decision.
 
 This and ending the login's sessions (D4) share one limit of 30 seconds, and no statement may run past it. A large transaction that rolls back can take longer. Then the record, its expiry and everything left stay, and the next `remove_branch`, `rm` or `prune` goes on from there.
 
@@ -136,7 +140,7 @@ An event notification in the image can run its code after `MULTI_USER`, as the d
 
 **What is refused, and what the user can do.** A pool that ignores file modes, such as a folder shared from macOS: use the managed pool. An image whose files this engine would have to upgrade, or that has no log file: build the image again on this engine. An image that fails step 5: take the rights from `guest` or `public`, or drop the user, and build it again. When the user is another agent's, because the image was made from a backup of that agent's branch, removing that branch is enough. Ordinary branches work in all three cases.
 
-An image with the option `READ_ONLY` cannot be told from one that is read only because of its files, so its agent branch becomes writable. The image does not change.
+An image built from a backup of a `READ_ONLY` database gives a writable agent branch, as it gives a writable ordinary branch. The setup makes the branch writable whether or not its files carry the option, which it cannot tell from files that are read only because of their mode. The image does not change.
 
 **Added logins.** Step 5 finds a login whose SID is in the image. It does not find a person who comes in through a Windows or external group, or a login with a server permission such as `CONNECT ANY DATABASE`. So `create_branch` lists the logins before it creates anything, and again right before the attach, because one can be added during a long copy, and refuses when one is left that is none of these:
 
@@ -270,6 +274,7 @@ The skill stays for agents that have a shell, and is the only one of the two tha
 
 - [A user believes agents are sandboxed] → README and `docs/mcp.md` state the limits of D3 next to the setup steps, and advise not to give an untrusted agent a shell on the same machine.
 - [A database that lets `guest` do more than connect is refused, although `branch create` accepts it] → The error says what was found and how to change it.
+- [A program that keeps reconnecting blocks a removal, or the setup's take] → Both give up in time and say so; the removal names the login. `docs/mcp.md` says to stop the program.
 - [Another login keeps a database or a rollback takes long, so a removal runs out of time] → It fails with what is left, and running it again goes on (D3).
 - [The setup was not run on a native Linux host, or on a copy pool that honours file modes] → Task 1.2, before group 2. Stop and ask if a step does not hold there.
 - [The setup adds 0.6 to 1.1 seconds to a create] → Accepted, measured on an emulated engine. The number is recorded, not a limit.
