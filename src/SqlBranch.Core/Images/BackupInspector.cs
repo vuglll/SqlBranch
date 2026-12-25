@@ -86,7 +86,7 @@ public static partial class BackupInspector
 
     /// <summary>
     /// The size of the restored files as the first bytes of a backup give it, or null when they show a backup that is not a
-    /// full database backup in one file. A differential backup and the SQL Server version do not show there, so a size is no
+    /// full database backup in one file, or one with FILESTREAM or memory-optimized data. A differential backup and the SQL Server version do not show there, so a size is no
     /// proof that the backup can be restored.
     /// </summary>
     internal static async Task<long?> ReadHeadSizeAsync(IEngineSession session, string head, CancellationToken cancellationToken)
@@ -99,6 +99,12 @@ public static partial class BackupInspector
 
         var parameters = new Dictionary<string, object?> { [BackupParameter] = head, [FileParameter] = 1 };
         var files = await session.QueryRowsAsync(FileListSql, parameters, cancellationToken).ConfigureAwait(false);
+
+        // Type S is a FILESTREAM or memory-optimized container, which the inspection refuses.
+        if (files.Any(f => Str(f, "Type") == "S"))
+        {
+            return null;
+        }
 
         // A log backup holds no data: its data files have nothing backed up.
         var data = files.Where(f => Str(f, "Type") == "D").ToArray();

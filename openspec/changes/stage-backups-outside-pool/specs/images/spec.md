@@ -43,18 +43,6 @@ Before restoring, `image build` SHALL check that free pool space is at least the
 - **AND** no copy of `shop.bak` is left
 - **AND** the message does not say that the backup was not checked yet
 
-### Requirement: Refusals before the copy do not promise a build
-A "pool_full" refusal before the copy SHALL say, before any advice, that the backup was not checked yet and that only a full backup from the same or an older SQL Server version can be restored. It MUST NOT refuse for the restored files when the start of the backup shows that it is striped across files or is a log backup; the build SHALL then go on and fail as it would without the early size.
-
-#### Scenario: Differential or newer backup with little space
-- **WHEN** the clone mode is `thin`, `shop.bak` is a differential backup, or a full backup of a newer SQL Server than the engine, its file list totals 144 MiB, and free pool space is 120 MiB
-- **THEN** `sqlbranch image build shop --from-bak shop.bak` exits with code 1, `error.code` is "pool_full", and the message says that the backup itself was not checked yet and that SqlBranch can only restore a full backup from the same or an older SQL Server version
-- **AND** the backup was not copied
-
-#### Scenario: Striped or log backup with little space
-- **WHEN** the clone mode is `thin`, `shop.bak` is one file of a striped backup or a log backup of 21 MiB, its file list totals 144 MiB, and free pool space is 120 MiB
-- **THEN** `sqlbranch image build shop --from-bak shop.bak` exits with code 1 and `error.code` is "unsupported_backup_type"
-
 ### Requirement: Staged backups are removed
 SqlBranch SHALL delete the copy of the backup it staged as soon as the restore ends, before any post-script runs, and also when the build fails or is cancelled. A backup the user placed under the pool's import folder SHALL be kept.
 
@@ -81,6 +69,18 @@ A replacement SHALL use first-build space checks, counting retained versions as 
 - **AND** after backing space is freed, both versions have their original checksums, the same version is current, a branch of shop reads its rows and `sqlbranch status` exits 0
 
 ## ADDED Requirements
+
+### Requirement: Refusals before the copy do not promise a build
+A "pool_full" refusal before the copy SHALL say, before any advice, that the backup was not checked yet and that only a full backup from the same or an older SQL Server version can be restored. It MUST NOT refuse for the restored files when the start of the backup shows a striped or log backup, or FILESTREAM or memory-optimized data; the build SHALL then go on and fail as it would without the early size.
+
+#### Scenario: Differential or newer backup with little space
+- **WHEN** the clone mode is `thin`, `shop.bak` is a differential backup, or a full backup of a newer SQL Server than the engine, its file list totals 144 MiB, and free pool space is 120 MiB
+- **THEN** `sqlbranch image build shop --from-bak shop.bak` exits with code 1, `error.code` is "pool_full", and the message says that the backup itself was not checked yet and that SqlBranch can only restore a full backup from the same or an older SQL Server version
+- **AND** the backup was not copied
+
+#### Scenario: Striped or log backup with little space
+- **WHEN** the clone mode is `thin`, `shop.bak` is one file of a striped backup or a log backup of 21 MiB, its file list totals 144 MiB, and free pool space is 120 MiB
+- **THEN** `sqlbranch image build shop --from-bak shop.bak` exits with code 1 and `error.code` is "unsupported_backup_type"
 
 ### Requirement: Builds copy one backup at a time
 From the check of free space until its copy ends, an `image build` that copies a local backup SHALL keep other builds from doing the same. A second build SHALL wait, print one progress line on standard error, and then check free space itself. A wait that is cancelled MUST leave nothing behind.

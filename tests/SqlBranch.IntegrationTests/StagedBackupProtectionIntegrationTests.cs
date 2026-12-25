@@ -110,6 +110,13 @@ public sealed class StagedBackupProtectionIntegrationTests(ITestOutputHelper out
             output.WriteLine(path);
             Assert.Matches(inPool ? "^/pool/build/[0-9a-f]{12}/[0-9a-f]{12}-[0-9a-f]{32}\\.bak$" : "^/sqlbranch-staging/[0-9a-f]{12}-[0-9a-f]{32}\\.bak$", path);
             var hash = await AsRootAsync(world, $"sha256sum {path}", cancellationToken);
+            // Root owns both, and SQL Server's group may only pass through the folder and read the file.
+            var group = await AsRootAsync(world, "id -g mssql", cancellationToken);
+            Assert.Equal($"640 0 {group}", await AsRootAsync(world, $"stat -c '%a %u %g' {path}", cancellationToken));
+            if (!inPool)
+            {
+                Assert.Equal($"710 0 {group}", await AsRootAsync(world, "stat -c '%a %u %g' /sqlbranch-staging", cancellationToken));
+            }
 
             Refused(world, name + "-backup", $"Cannot open backup device '{path}'. Operating system error 5", $"DECLARE @d sysname = DB_NAME();\nBACKUP DATABASE @d TO DISK = N'{path}' WITH FORMAT;\n");
             // The engine refuses the file as a target before it writes to it.

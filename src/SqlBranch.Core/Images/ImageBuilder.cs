@@ -336,7 +336,8 @@ public sealed partial class ImageBuilder
                 $"The image '{request.Name}' was built{(state.Version is null ? string.Empty : $" and published as {state.Version}")}, but the build could not remove {string.Join(" and ", leftovers)}. 'sqlbranch status' lists what is left.");
         }
 
-        var mode = await CloneProbe.ProbeInEngineAsync(_runtime, cancellationToken, _engineName).ConfigureAwait(false);
+        // The image exists from here on, so a cancel must not end the command as if nothing had been built.
+        var mode = await CloneProbe.ProbeInEngineAsync(_runtime, CancellationToken.None, _engineName).ConfigureAwait(false);
         return new ImageBuildResult(state.Manifest!, mode) { ScriptTimes = state.ScriptTimes, Warnings = state.Warnings, Version = state.Version };
     }
 
@@ -777,7 +778,7 @@ public sealed partial class ImageBuilder
         catch (Exception ex)
 #pragma warning restore CA1031
         {
-            problems.Add($"the staged backup {state.StagedCopy} ({ex.Message})");
+            problems.Add($"the staged backup of build {state.Id} ({ex.Message})");
         }
 
         if (state.DatabaseMayExist)

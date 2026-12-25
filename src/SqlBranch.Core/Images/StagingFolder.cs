@@ -32,6 +32,9 @@ internal static partial class StagingFolder
         "g=$(id -g mssql 2>/dev/null || echo 10001); " +
         $"mkdir -p {Root} && chown 0:\"$g\" {Root} && chmod 710 {Root} && echo {GroupTag}$g";
 
+    /// <summary>The same group, without the folder, for a copy that goes into the pool.</summary>
+    internal const string GroupScript = "echo " + GroupTag + "$(id -g mssql 2>/dev/null || echo 10001)";
+
     internal const string ListScript =
         $"[ ! -d {Root} ] || find {Root} -maxdepth 1 -type f -printf '{FileTag}%f|%s\\n'";
 
@@ -61,6 +64,15 @@ internal static partial class StagingFolder
     public static async Task<string> CreateAsync(IContainerRuntime runtime, string engineName, CancellationToken cancellationToken)
     {
         var output = await RootAsync(runtime, engineName, ["sh", "-c", CreateScript], "creating the staging folder", cancellationToken).ConfigureAwait(false);
+        return Owner(output);
+    }
+
+    /// <summary>The owner a staged copy gets (<c>0:gid</c>), read without creating anything.</summary>
+    public static async Task<string> ReadOwnerAsync(IContainerRuntime runtime, string engineName, CancellationToken cancellationToken) =>
+        Owner(await EngineShell.RunAsync(runtime, engineName, GroupScript, "reading the engine's group", cancellationToken).ConfigureAwait(false));
+
+    private static string Owner(string output)
+    {
         var group = Lines(output, GroupTag).FirstOrDefault();
         return uint.TryParse(group, NumberStyles.None, CultureInfo.InvariantCulture, out _)
             ? "0:" + group
@@ -85,9 +97,21 @@ internal static partial class StagingFolder
         return copies;
     }
 
-    /// <summary>Deletes one staged copy, in the staging folder or in a build folder. A missing file is not an error.</summary>
-    public static async Task DeleteAsync(IContainerRuntime runtime, string engineName, string path, CancellationToken cancellationToken) =>
-        await RootAsync(runtime, engineName, ["sh", "-c", DeleteScript, "sh", Checked(path)], "removing the staged backup", cancellationToken).ConfigureAwait(false);
+    /// <summary>
+    /// Deletes one staged copy, in the staging folder or in a build folder. A missing file is not an error. A failure does not
+    /// name the file, because its name holds the token.
+    /// </summary>
+    public static async Task DeleteAsync(IContainerRuntime runtime, string engineName, string path, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await RootAsync(runtime, engineName, ["sh", "-c", DeleteScript, "sh", Checked(path)], "removing the staged backup", cancellationToken).ConfigureAwait(false);
+        }
+        catch (SqlBranchException ex) when (ex.Message.Contains(path, StringComparison.Ordinal))
+        {
+            throw new SqlBranchException(ex.Code, ex.Message.Replace(path, "the staged backup", StringComparison.Ordinal));
+        }
+    }
 
     /// <summary>One <c>df</c> call for the engine's own disk and the pool.</summary>
     public static async Task<(Disk Engine, Disk Pool)> ReadDisksAsync(IContainerRuntime runtime, string engineName, CancellationToken cancellationToken)

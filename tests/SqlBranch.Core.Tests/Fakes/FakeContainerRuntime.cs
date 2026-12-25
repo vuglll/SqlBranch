@@ -85,6 +85,8 @@ internal sealed class FakeContainerRuntime : IContainerRuntime
 
     public Task<ContainerResult> ExecAsync(string container, IReadOnlyList<string> command, CancellationToken cancellationToken)
     {
+        // Like the real runtime, nothing runs for a command that is already cancelled.
+        cancellationToken.ThrowIfCancellationRequested();
         Calls.Add($"exec {container}");
         Require(container);
         return Task.FromResult(ExecHandler(container, command));

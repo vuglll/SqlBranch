@@ -17,9 +17,9 @@
 
 ## 3. Leftovers
 
-- [ ] 3.1 Remove dead copies at the start of `image build` (design D7). Verify: unit tests for a dead build, a running build, the current build's own id, a file with another name, and a failed delete that only warns.
+- [ ] 3.1 Remove dead copies at the start of `image build` (design D7). Verify: unit tests for a dead build, a running build, the current build's own id, a file with another name, and a failed delete that only warns. Name the head file `/tmp/sqlbranch-head-<build id>-<token>.bak` and remove it in the same sweep under the same build-lock test. A cancel also reports leftovers it could not remove, and a failure caused by Ctrl+C is shown as a cancel when nothing was published.
 - [ ] 3.2 List them in `status` as `staged_backup`. Verify: unit tests for the text and JSON output, a running build, a missing folder, a failed listing (`operation_failed`), and no token in the output.
-- [ ] 3.3 Extend `KilledBuildIntegrationTests`: kill the client during the copy, look for a `docker cp` process that is still running, check `status`, stop and start the engine, run another build, check `status` again. After that build, assert that no `staged_backup` entry is left, not exit code 0, because the dead build's `build_folder` entry stays. Tests that count mismatches after a kill during the restore expect one more. Verify: green with `SQLBRANCH_IT=1`, and the result for `docker cp` is in the facts note. If it survives, the test waits for it to end before the second build.
+- [ ] 3.3 Add a SIGINT integration test for `--from-bak`. Extend `KilledBuildIntegrationTests`: kill the client during the copy, look for a `docker cp` process that is still running, check `status`, stop and start the engine, run another build, check `status` again. After that build, assert that no `staged_backup` entry is left, not exit code 0, because the dead build's `build_folder` entry stays. Tests that count mismatches after a kill during the restore expect one more. Verify: green with `SQLBRANCH_IT=1`, and the result for `docker cp` is in the facts note. If it survives, the test waits for it to end before the second build.
 - [ ] 3.4 Document the new kind in `docs/engine.md` and `docs/cli-output.md`. Verify: the JSON example matches real output.
 
 ## 4. Integration checks

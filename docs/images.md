@@ -179,14 +179,15 @@ docker exec --user 0 sqlbranch-engine rm /pool/engine/credentials.json.new
   goes into the pool and the pool needs room for both. `pool_full` names the
   bytes needed and available. A URL build copies nothing, so it needs room for
   the restored files only.
-- **What a refusal before the copy does not know.** Only the start of the
-  backup has been read then. A striped or log backup shows there and ends in
-  `unsupported_backup_type`. A differential backup and a backup from a newer
-  SQL Server do not show, so with too little space they get `pool_full` first;
-  the message says that the backup itself was not checked yet.
   Every build also keeps a 64 MiB reserve file in its build folder while it
   runs. If a script or a restore fills the pool, the cleanup deletes that file
   first, so SQL Server has room to drop the temporary database.
+- **What a refusal before the copy does not know.** Only the start of the
+  backup has been read then. A striped or log backup shows there and ends in
+  `unsupported_backup_type`, and one with FILESTREAM or memory-optimized data
+  ends in `unsupported_feature`. A differential backup and a backup from a newer
+  SQL Server do not show, so with too little space they get `pool_full` first;
+  the message says that the backup itself was not checked yet.
 
 ### The recovery model
 

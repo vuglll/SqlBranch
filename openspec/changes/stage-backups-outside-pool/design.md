@@ -41,7 +41,7 @@ The full inspection cannot run on the head: of a cut-off backup `RESTORE HEADERO
 - The read uses its own connection, so a failure cannot harm the session that holds the build's locks.
 - If the read works, its sizes are used for the place and the early space check, and for nothing else.
 - Every failure except a cancel is caught, and the build goes on without a size. The full inspection after the copy gives the errors a user sees.
-- No size is used when the head shows a backup that cannot be restored: `FamilyCount` above 1 (striped) or data files with `BackupSizeInBytes` 0 (log). The build then goes on as without the read and ends in the error of the full inspection.
+- No size is used when the head shows a backup that cannot be restored: `FamilyCount` above 1 (striped), data files with `BackupSizeInBytes` 0 (log), or a file of type `S` (FILESTREAM or memory-optimized). The build then goes on as without the read and ends in the error of the full inspection.
 - A differential backup and a backup from a newer SQL Server cannot be told from a full one by the head. With too little space they are refused with "pool_full" before the copy, so that message says that the backup was not checked (D4).
 - With `--backup-set` above 1 the step is skipped, because later sets are not at the start.
 
@@ -60,6 +60,8 @@ One `df` call reads `/` and `/pool`. A `loop-xfs` pool is a sparse file on the c
 | Separate disk (`plain`) | known or not | backup + 1 GiB |
 
 Otherwise the copy goes to the pool. The 1 GiB keeps Docker's disk from filling to the last block.
+
+The staging folder is created only when the engine's disk is chosen. If creating it fails, the build stages in the pool: nothing has been copied yet. A copy that goes to the pool needs only the engine group, which is read without creating anything.
 
 Without a size, a shared disk could fill during the restore in a build that today stops with `pool_full`. Staging in the pool is what happens today, so it is never worse. This includes `--backup-set 2` on a managed pool.
 
@@ -120,6 +122,11 @@ A gap of moments remains between the end of the restore and the delete, in which
 A build takes its lock before it creates any file and holds it until it ends. SQL Server frees the lock when the client dies or the engine stops. File names that do not match `<12 hex>-<32 hex>.bak` are ignored.
 
 Leftovers in the pool are in the build folder, which `status` lists already. The next build does not remove that folder, as today.
+
+Group 3 also covers:
+- The head file becomes `/tmp/sqlbranch-head-<build id>-<token>.bak`, and the sweep removes it under the same test of the build's lock.
+- A cancel also reports the leftovers it could not remove.
+- A failure that Ctrl+C causes (a `SqlException`, or a `docker cp` killed by the signal) is shown as a cancel when nothing was published.
 
 *Alternative:* clean up in `status` or `engine start`. Rejected: `status` changes nothing today, and `engine start` would need its own rules for a case the next build covers.
 

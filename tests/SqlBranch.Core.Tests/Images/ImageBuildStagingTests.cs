@@ -418,10 +418,12 @@ public sealed partial class ImageBuildTests
         var release = _timeline.IndexOf("release: " + EngineLocks.Staging);
         Assert.True(take >= 0 && release > take);
         var held = _timeline.Skip(take + 1).Take(release - take - 1).ToList();
-        Assert.Equal(copyFails ? 2 : 3, held.Count);
+        // Free space, the staging folder, the build folder, then the copy.
+        Assert.Equal(copyFails ? 3 : 4, held.Count);
         Assert.Contains("SQLBRANCH_DF=", held[0], StringComparison.Ordinal);
-        Assert.Contains("mkdir", held[1], StringComparison.Ordinal);
-        Assert.Equal(!copyFails, held.Count == 3 && held[2].StartsWith("cp:", StringComparison.Ordinal));
+        Assert.Equal("sh: " + StagingFolder.CreateScript, held[1]);
+        Assert.Contains("mkdir '/pool/build/", held[2], StringComparison.Ordinal);
+        Assert.Equal(!copyFails, held.Count == 4 && held[3].StartsWith("cp:", StringComparison.Ordinal));
     }
 
     [Theory]
@@ -575,5 +577,106 @@ public sealed partial class ImageBuildTests
         Assert.Equal(1, run.Exit);
         Assert.Contains("could not remove", ErrorMessage(run.Json), StringComparison.Ordinal);
         Assert.False(Ran("base64 -d"));
+    }
+
+    // ---- the staging folder, a late shortage, FILESTREAM and a late cancel ----
+
+    [Theory]
+    [InlineData(0L)]
+    [InlineData(2000L)]
+    public void A_staging_folder_that_cannot_be_made_does_not_fail_a_build_that_stages_in_the_pool(long engineFreeGiB)
+    {
+        _engineFree = engineFreeGiB * Gib;
+        _failScript = script => script == StagingFolder.CreateScript;
+
+        var run = Build();
+
+        Assert.Equal(0, run.Exit);
+        Assert.StartsWith("/pool/build/", Copy().ContainerPath, StringComparison.Ordinal);
+        Assert.Equal("0:10001", Copy().Owner);
+        // With no room on the engine's disk the folder is not even tried.
+        Assert.Equal(engineFreeGiB > 0, _timeline.Contains("sh: " + StagingFolder.CreateScript));
+    }
+
+    [Fact]
+    public void A_pool_that_shrinks_during_the_copy_to_the_engines_disk_is_pool_full_after_it()
+    {
+        Sizes(20 * Gib, 50 * Gib);
+        _free = 200 * Gib;
+        _engineFree = 100 * Gib;
+        _world.Runtime.OnCopy = (host, container) =>
+        {
+            _timeline.Add($"cp: {host} -> {container}");
+            _free = 40 * Gib;
+        };
+
+        var run = Build();
+
+        Assert.Equal(1, run.Exit);
+        Assert.Equal("pool_full", ErrorCode(run.Json));
+        Assert.Contains("40 GiB", ErrorMessage(run.Json), StringComparison.Ordinal);
+        Assert.DoesNotContain("not checked yet", ErrorMessage(run.Json), StringComparison.Ordinal);
+        Assert.True(CopiedToEngineDisk());
+        Assert.True(Deleted(Copy().ContainerPath));
+        Assert.False(Ran("RESTORE DATABASE"));
+    }
+
+    [Fact]
+    public void A_filestream_backup_with_little_space_is_not_refused_early()
+    {
+        Sizes(Gib, 50 * Gib);
+        _files =
+        [
+            FileRow("Shop", @"C:\Data\Shop.mdf", "D", "PRIMARY", 50 * Gib),
+            FileRow("Blobs", @"C:\Data\Blobs", "S", "BlobGroup", 0),
+            FileRow("Shop_log", @"C:\Data\Shop_log.ldf", "L", string.Empty, 0),
+        ];
+        _free = 40 * Gib;
+        _engineFree = 100 * Gib;
+
+        var run = Build();
+
+        Assert.Equal(1, run.Exit);
+        Assert.Equal("unsupported_feature", ErrorCode(run.Json));
+        Assert.Single(_world.Runtime.Copies);
+    }
+
+    [Fact]
+    public async Task A_cancel_while_the_build_folder_is_removed_after_the_seal_still_succeeds()
+    {
+        using var cancel = new CancellationTokenSource();
+        var inner = _world.Runtime.ExecHandler;
+        _world.Runtime.ExecHandler = (container, command) =>
+        {
+            if (command.Count > 2 && command[2].StartsWith("rm -rf '/pool/build/", StringComparison.Ordinal))
+            {
+                cancel.Cancel();
+            }
+
+            return inner(container, command);
+        };
+
+        var failure = await BuildDirectAsync(DirectBuilder(), token: cancel.Token);
+
+        Assert.True(cancel.IsCancellationRequested);
+        Assert.Null(failure);
+        Assert.DoesNotContain(RemovedFolders(), l => l.Contains("/pool/images/shop", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void A_copy_that_stays_behind_is_named_by_its_build_and_never_by_its_token()
+    {
+        var inner = _world.Runtime.ExecHandler;
+        _world.Runtime.ExecHandler = (container, command) =>
+            command.Count > 4 && command[2] == StagingFolder.DeleteScript
+                ? FakeContainerRuntime.Fail(1, $"rm: cannot remove '{command[4]}': Read-only file system")
+                : inner(container, command);
+
+        var run = Build();
+
+        Assert.Equal(1, run.Exit);
+        var name = Path.GetFileNameWithoutExtension(Copy().ContainerPath).Split('-');
+        Assert.Contains($"the staged backup of build {name[0]}", ErrorMessage(run.Json), StringComparison.Ordinal);
+        Assert.DoesNotContain(name[1], run.Json.GetRawText() + run.Err, StringComparison.Ordinal);
     }
 }

@@ -84,7 +84,6 @@ public sealed partial class ImageBuilder
     {
         var request = state.Request;
         var restored = await ReadRestoredSizeAsync(state, cancellationToken).ConfigureAwait(false);
-        var owner = await StagingFolder.CreateAsync(_runtime, _engineName, cancellationToken).ConfigureAwait(false);
 
         // df does not see a copy that another build is about to make.
         await TakeStagingLockAsync(session, cancellationToken).ConfigureAwait(false);
@@ -92,6 +91,21 @@ public sealed partial class ImageBuilder
         {
             var (engine, pool) = await StagingFolder.ReadDisksAsync(_runtime, _engineName, cancellationToken).ConfigureAwait(false);
             var onEngineDisk = StagingFolder.UseEngineDisk(state.Pool!.Kind == PoolKind.ManagedMount, engine, pool, request.BackupBytes, restored);
+            // Made only for a copy that goes there: a full Docker disk must not fail a build that stages in the pool.
+            string? owner = null;
+            if (onEngineDisk)
+            {
+                try
+                {
+                    owner = await StagingFolder.CreateAsync(_runtime, _engineName, cancellationToken).ConfigureAwait(false);
+                }
+                catch (SqlBranchException)
+                {
+                    // Nothing was copied yet, so the pool is still a place for it (design D3).
+                    onEngineDisk = false;
+                }
+            }
+
             var file = Path.GetFileName(request.BackupHostPath);
             var (needed, what) = (onEngineDisk, restored) switch
             {
@@ -110,6 +124,7 @@ public sealed partial class ImageBuilder
             // Only now: a full pool must fail the check above, not the creation of the folder.
             await MakeBuildFolderAsync(state, cancellationToken).ConfigureAwait(false);
 
+            owner ??= await StagingFolder.ReadOwnerAsync(_runtime, _engineName, cancellationToken).ConfigureAwait(false);
             state.BackupPath = StagingFolder.CopyPath(onEngineDisk ? StagingFolder.Root : state.BuildDirectory, state.Id, StagingFolder.NewToken());
             // Set before the copy, so that a copy that fails or is cancelled half way is deleted too.
             state.StagedCopy = state.BackupPath;

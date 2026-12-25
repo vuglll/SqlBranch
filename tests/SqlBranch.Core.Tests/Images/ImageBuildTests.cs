@@ -91,7 +91,7 @@ public sealed partial class ImageBuildTests
                 return FakeContainerRuntime.Fail(1, "boom");
             }
 
-            if (script == StagingFolder.CreateScript)
+            if (script == StagingFolder.CreateScript || script == StagingFolder.GroupScript)
             {
                 return FakeContainerRuntime.Ok("SQLBRANCH_GROUP=10001");
             }
@@ -395,7 +395,7 @@ public sealed partial class ImageBuildTests
 
         var order = new[]
         {
-            "SQLBRANCH_EXISTS", "LABELONLY", "FILELISTONLY", "/head-", "SQLBRANCH_GROUP", "SQLBRANCH_DF", "mkdir '/pool/build/", "cp:", "SQLBRANCH_SHA256",
+            "SQLBRANCH_EXISTS", "LABELONLY", "FILELISTONLY", "/head-", "SQLBRANCH_DF", "SQLBRANCH_GROUP", "mkdir '/pool/build/", "cp:", "SQLBRANCH_SHA256",
             "LABELONLY", "HEADERONLY", "FILELISTONLY", "SQLBRANCH_FREE", "RESTORE DATABASE", "rm -f -- ", "SET RECOVERY SIMPLE", "CHECKPOINT", "sys.master_files", "sp_detach_db",
             "rm -f '/pool/build/", "ATTACH_REBUILD_LOG", "MODIFY FILE", "sp_detach_db", "mkdir '/pool/images/", "base64 -d", "rm -rf '/pool/build/",
         };
