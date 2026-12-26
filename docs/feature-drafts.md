@@ -548,3 +548,20 @@ cleanup) and a folder whose credential record is still needed. A failure is a wa
 
 **Verify before proposing.** What SQL Server does with a database that was still
 restoring when the client died, and that dropping it is safe at that point.
+
+## Follow-up from add-branch-snapshots: a build on a full pool can leave its database
+
+**Why.** On a full thin pool an engine error can close the connection that ran
+the failed statement (operating system error 31, measured with `branch
+snapshot`). `branch snapshot` then drops its temporary database over a new
+connection and reports `pool_full`. `image build` and `image import` still clean
+up over the lost connection, so they could leave `sqlbranch_build_<id>` and its
+folder behind, and report `operation_failed`.
+
+**Behavior sketch.** Use the new connection and the free-space check for every
+source of an image.
+
+**Needs first.** `add-branch-snapshots` archived.
+
+**Verify before proposing.** Whether a restore on a full pool can fail this way;
+none has been seen.
