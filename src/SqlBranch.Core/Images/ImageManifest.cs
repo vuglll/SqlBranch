@@ -49,6 +49,10 @@ public sealed record ImageManifest(
 
     public IReadOnlyList<string> DdlTriggers { get; init; } = [];
 
+    /// <summary>The branch and its recorded base at the time of a snapshot.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ImageParent? Parent { get; init; }
+
     /// <summary>
     /// Fields this version does not know (for example one a later feature added), kept exactly as read and written back, so an image
     /// that is exported, imported and exported again holds the same manifest except its name.
@@ -74,3 +78,6 @@ public sealed record ImageManifest(
         JsonSerializer.Deserialize<ImageManifest>(json, Options)
         ?? throw new JsonException("The manifest is empty.");
 }
+
+/// <summary>The origin of a snapshot. The named branch and image may no longer exist.</summary>
+public sealed record ImageParent(string Branch, string Image, string? ImageVersion);

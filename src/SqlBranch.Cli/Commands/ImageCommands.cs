@@ -616,7 +616,12 @@ internal static partial class ImageCommands
             var rows = listing.Images.Select(i => new[]
             {
                 i.Name,
-                i.Manifest?.SourceType == "scripts" ? $"scripts ({i.Manifest!.Scripts.Count.ToString(CultureInfo.InvariantCulture)} files)" : i.Manifest?.BacpacFile ?? i.Manifest?.BackupUrl ?? i.Manifest?.BackupFile ?? "-",
+                i.Manifest?.SourceType switch
+                {
+                    "branch" => $"branch {i.Manifest.SourceDatabase}",
+                    "scripts" => $"scripts ({i.Manifest.Scripts.Count.ToString(CultureInfo.InvariantCulture)} files)",
+                    _ => i.Manifest?.BacpacFile ?? i.Manifest?.BackupUrl ?? i.Manifest?.BackupFile ?? "-",
+                },
                 i.Manifest?.SourceDatabase ?? "-",
                 i.Manifest is null ? "-" : new ByteSize(Math.Max(i.Manifest.TotalBytes, 1)).ToBinary(),
                 i.Manifest?.BuiltAt.UtcDateTime.ToString("yyyy-MM-dd HH:mm 'UTC'", CultureInfo.InvariantCulture) ?? "-",
@@ -837,6 +842,12 @@ internal static partial class ImageCommands
         ["backupUrl"] = manifest?.BackupUrl,
         ["backupSha256"] = manifest?.BackupSha256,
         ["sourceType"] = manifest?.SourceType,
+        ["parent"] = manifest is { SourceType: "branch", Parent: { } parent } ? new JsonObject
+        {
+            ["branch"] = parent.Branch,
+            ["image"] = parent.Image,
+            ["imageVersion"] = parent.ImageVersion,
+        } : null,
         ["bacpacFile"] = manifest?.BacpacFile,
         ["bacpacSha256"] = manifest?.BacpacSha256,
         ["bacpacUrl"] = manifest?.BacpacUrl,

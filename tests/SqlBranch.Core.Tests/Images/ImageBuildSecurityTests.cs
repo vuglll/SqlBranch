@@ -11,6 +11,7 @@ public sealed partial class ImageBuildTests
     {
         var old = ImageManifest.FromJson("""{"format":1,"name":"shop","backupFile":"shop.bak","files":[]}""");
         Assert.Equal("backup", old.SourceType);
+        Assert.Null(old.Parent);
         Assert.Empty(old.Scripts);
         Assert.Empty(old.PostScripts);
         Assert.Empty(old.DdlTriggers);

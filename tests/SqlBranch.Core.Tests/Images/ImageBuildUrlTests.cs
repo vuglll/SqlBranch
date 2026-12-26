@@ -1101,6 +1101,7 @@ public sealed partial class ImageBuildUrlTests
         Assert.Equal("shop.bak", image.GetProperty("backupFile").GetString());
         Assert.Equal(JsonValueKind.Null, image.GetProperty("backupSha256").ValueKind);
         Assert.Equal("backup", image.GetProperty("sourceType").GetString());
+        Assert.Equal(JsonValueKind.Null, image.GetProperty("parent").ValueKind);
 
         var json = _manifests["shop"];
         var manifest = ImageManifest.FromJson(json);

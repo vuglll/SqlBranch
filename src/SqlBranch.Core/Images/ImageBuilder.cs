@@ -220,6 +220,8 @@ public sealed partial class ImageBuilder
 
         public CloneMode? SnapshotMode { get; set; }
 
+        public ImageParent? Parent { get; set; }
+
         public string? SnapshotCleanupNote { get; set; }
 
         /// <summary>The file name of the log of the branch a snapshot is made of; the image's log keeps it.</summary>
@@ -857,6 +859,7 @@ public sealed partial class ImageBuilder
                 BackupUrl = state.Inspection is null ? null : state.Request.Url?.Url,
                 Scripts = state.Request.SourceScripts.Select(s => s.File).ToArray(),
                 PostScripts = state.Request.PostScripts.Select(s => s.File).ToArray(),
+                Parent = state.Parent,
             };
         state.Manifest = manifest;
     }

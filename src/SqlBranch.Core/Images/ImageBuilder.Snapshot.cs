@@ -17,7 +17,9 @@ public sealed partial class ImageBuilder
     private async Task BuildSnapshotSourceAsync(IEngineSession session, State state, CancellationToken cancellationToken)
     {
         var branch = state.Request.Branch!;
-        var first = await SnapshotSource.CheckAsync(_runtime, _engineName, session, branch, cancellationToken).ConfigureAwait(false);
+        var (first, record) = await SnapshotSource.CheckAsync(_runtime, _engineName, session, branch, cancellationToken).ConfigureAwait(false);
+        state.Parent = new ImageParent(branch, record.Image,
+            state.PoolFormat == 2 && record.BaseKnown != false ? record.ImageVersion : null);
         (state.EngineVersion, _) = await EngineStarter.ReadVersionAsync(session, cancellationToken).ConfigureAwait(false);
         await StepDoneAsync("check-branch", cancellationToken).ConfigureAwait(false);
 
@@ -130,7 +132,7 @@ public sealed partial class ImageBuilder
     private static string FileNameOf(string path) => path[(path.LastIndexOf('/') + 1)..];
 
     /// <summary>
-    /// Whether an engine error of a snapshot came from a lack of space, at the attach or at any later step on the copy. A full
+    /// How the message of a snapshot that failed from a lack of space begins, or null when something else failed it. A full
     /// thin pool does not always say so: SQL Server can report a failed read of the file instead (operating system error 31),
     /// so the free space is looked at too, while the build still holds its reserve.
     /// </summary>

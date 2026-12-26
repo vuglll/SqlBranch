@@ -57,7 +57,7 @@ internal static class SnapshotSource
     /// Refuses, before any write is paused, a source that is not a branch, is broken or unusable, or holds what a
     /// snapshot cannot take. Returns what it read.
     /// </summary>
-    internal static async Task<SnapshotState> CheckAsync(
+    internal static async Task<(SnapshotState State, BranchRecord Record)> CheckAsync(
         IContainerRuntime runtime, string engineName, IEngineSession session, string branch, CancellationToken cancellationToken)
     {
         var (exists, record) = await BranchEngine.ReadRecordAsync(runtime, engineName, branch, cancellationToken).ConfigureAwait(false);
@@ -83,7 +83,7 @@ internal static class SnapshotSource
             ?? throw Failed($"Branch '{branch}' is broken: the engine has no database for it, so it cannot be snapshotted.");
         Refuse(branch, state);
         await PauseTriggers.RefuseAsync(session, branch, cancellationToken).ConfigureAwait(false);
-        return state;
+        return (state, record);
     }
 
     /// <summary>

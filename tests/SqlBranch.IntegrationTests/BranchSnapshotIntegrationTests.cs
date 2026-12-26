@@ -1,7 +1,9 @@
 using System.Globalization;
+using System.Text.Json;
 using Microsoft.Data.SqlClient;
 using SqlBranch.Core;
 using SqlBranch.Core.Images;
+using SqlBranch.Core.Images.Archive;
 using SqlBranch.Core.Output;
 using Xunit.Abstractions;
 
@@ -317,6 +319,95 @@ public abstract class BranchSnapshotIntegrationTests(SnapshotFixture fixture, IT
         {
             await kit.SqlAsync("master", $"IF SUSER_ID(N'{login}') IS NOT NULL DROP LOGIN [{login}]");
             File.Delete(archive);
+        }
+    }
+
+    [IntegrationFact]
+    public async Task A_snapshot_can_be_branched_from_and_imported_after_its_parent_is_removed()
+    {
+        var kit = _kit;
+        var shop = kit.NewImage();
+        var image = kit.NewImage();
+        var archive = Path.Combine(fixture.ClientFolder, image + ".sbimg");
+        var reexport = Path.Combine(fixture.ClientFolder, image + "-again.sbimg");
+        var script = Path.Combine(fixture.ClientFolder, shop + "-mask.sql");
+        var backup = await fixture.MakeBackupAsync(shop);
+        try
+        {
+            await File.WriteAllTextAsync(script, "UPDATE dbo.Item SET Name = N'masked';");
+            var built = Run("image", "build", shop, "--from-bak", backup, "--post-script", script).GetProperty("image");
+            Assert.Single(built.GetProperty("postScripts").EnumerateArray());
+            var version = built.GetProperty("version").GetString();
+            if (EngineWorld.RequestedPoolFormat == 2)
+            {
+                Assert.NotNull(version);
+                Assert.StartsWith(shop + "@", version, StringComparison.Ordinal);
+            }
+            else
+            {
+                Assert.Null(version);
+            }
+
+            var dev = await kit.BranchAsync(version ?? shop);
+            await kit.SqlAsync(dev, "INSERT dbo.Item (Id, Name) VALUES (101, N'branch row')");
+            var snapshot = kit.SnapshotOk(dev, image);
+            Assert.Equal("branch", snapshot.GetProperty("sourceType").GetString());
+            Assert.Equal(dev, snapshot.GetProperty("sourceDatabase").GetString());
+            Assert.Equal(JsonValueKind.Null, snapshot.GetProperty("backupFile").ValueKind);
+            Assert.Empty(snapshot.GetProperty("postScripts").EnumerateArray());
+            var parent = snapshot.GetProperty("parent");
+            Assert.Equal(dev, parent.GetProperty("branch").GetString());
+            Assert.Equal(shop, parent.GetProperty("image").GetString());
+            Assert.Equal(version, parent.GetProperty("imageVersion").GetString());
+            var expected = new ImageParent(dev, shop, version);
+            AssertListedParent(parent);
+
+            Run("image", "export", image, "--to", archive);
+            Assert.Equal(expected, await ReadParentAsync(archive));
+            Run("branch", "rm", dev);
+            Run("image", "rm", shop);
+            Assert.False(kit.Listed(shop));
+            var beforeImport = await kit.BranchAsync(image);
+            Run("branch", "rm", beforeImport);
+            Run("image", "rm", image);
+            Assert.False(kit.Listed(image));
+
+            var imported = Run("image", "import", archive).GetProperty("image");
+            Assert.True(JsonElement.DeepEquals(parent, imported.GetProperty("parent")));
+            AssertListedParent(parent);
+            var copy = await kit.BranchAsync(image);
+            Assert.Equal(100, await kit.CountAsync(copy, "SELECT COUNT(*) FROM dbo.Item WHERE Name = N'masked'"));
+            Assert.Equal("branch row", await kit.TextAsync(copy, "SELECT Name FROM dbo.Item WHERE Id = 101"));
+            Run("image", "export", image, "--to", reexport);
+            Assert.Equal(expected, await ReadParentAsync(reexport));
+        }
+        finally
+        {
+            File.Delete(archive);
+            File.Delete(reexport);
+            File.Delete(script);
+            File.Delete(backup);
+        }
+
+        JsonElement Run(params string[] args)
+        {
+            var result = World.RunCli([.. args, "--format", "json"]);
+            Assert.True(result.Exit == 0, result.Out + result.Err);
+            return BranchKit.Parse(result.Out);
+        }
+
+        void AssertListedParent(JsonElement expected)
+        {
+            var listed = Assert.Single(Run("image", "list").GetProperty("images").EnumerateArray(),
+                entry => entry.GetProperty("name").GetString() == image);
+            Assert.True(JsonElement.DeepEquals(expected, listed.GetProperty("parent")));
+        }
+
+        static async Task<ImageParent?> ReadParentAsync(string path)
+        {
+            await using var input = File.OpenRead(path);
+            await using var reader = await ImageArchiveReader.OpenAsync(input, CancellationToken.None);
+            return reader.Head.Manifest.Parent;
         }
     }
 

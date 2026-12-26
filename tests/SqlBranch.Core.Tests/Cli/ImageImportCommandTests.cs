@@ -59,10 +59,15 @@ public sealed class ImageImportCommandTests : IDisposable
         }
     }
 
-    private async Task WriteArchiveAsync(string engineVersion = "16.0.4135.4")
+    private async Task WriteArchiveAsync(string engineVersion = "16.0.4135.4", ImageParent? parent = null)
     {
         var manifest = ArchiveCrafter.Manifest("shop",
             new ImageFile("Shop", "shop.mdf", "data", _data.Length), new ImageFile("Shop_log", "shop_log.ldf", "log", _log.Length)) with { EngineVersion = engineVersion };
+        if (parent is not null)
+        {
+            manifest = manifest with { SourceType = "branch", SourceDatabase = parent.Branch, Parent = parent };
+        }
+
         await File.WriteAllBytesAsync(Path.Combine(_folder, "shop.sbimg"), await ArchiveCrafter.ValidAsync(manifest, _data, _log));
     }
 
@@ -94,10 +99,30 @@ public sealed class ImageImportCommandTests : IDisposable
         var image = json.GetProperty("image");
         Assert.Equal("shop2", image.GetProperty("name").GetString());
         Assert.Equal("Shop", image.GetProperty("sourceDatabase").GetString());
+        Assert.Equal(JsonValueKind.Null, image.GetProperty("parent").ValueKind);
         Assert.Equal(_data.Length + _log.Length, image.GetProperty("sizeBytes").GetInt64());
         Assert.Equal(["shop.mdf", "shop_log.ldf"], image.GetProperty("files").EnumerateArray().Select(f => f.GetProperty("fileName").GetString()));
         Assert.Equal(0, image.GetProperty("branches").GetInt32());
         Assert.Empty(image.GetProperty("branchNames").EnumerateArray());
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("unlisted@20261201T020000000Z")]
+    public async Task A_snapshot_import_keeps_its_parent_when_the_pool_has_no_parent_image(string? version)
+    {
+        await WriteArchiveAsync(parent: new ImageParent("dev1", "unlisted", version));
+
+        var run = Run("shop.sbimg", "--as", "base1", "--format", "json");
+
+        Assert.True(run.Exit == 0, run.Out + run.Err);
+        using var json = JsonDocument.Parse(run.Out);
+        var image = json.RootElement.GetProperty("image");
+        Assert.Equal("base1", image.GetProperty("name").GetString());
+        var parent = image.GetProperty("parent");
+        Assert.Equal("dev1", parent.GetProperty("branch").GetString());
+        Assert.Equal("unlisted", parent.GetProperty("image").GetString());
+        Assert.Equal(version, parent.GetProperty("imageVersion").GetString());
     }
 
     [Fact]

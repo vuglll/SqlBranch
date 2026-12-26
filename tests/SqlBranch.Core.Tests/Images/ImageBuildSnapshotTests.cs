@@ -44,9 +44,14 @@ public class ImageBuildSnapshotTests
         Assert.Equal(524_288, manifest.OriginalLogSizeBytes);
         Assert.Equal("disabled", manifest.ServiceBroker);
         Assert.Null(manifest.BackupFile);
+        Assert.Null(manifest.BackupUrl);
         Assert.Null(manifest.BackupSha256);
+        Assert.Null(manifest.BacpacFile);
+        Assert.Null(manifest.BacpacUrl);
+        Assert.Null(manifest.BacpacSha256);
         Assert.Empty(manifest.Scripts);
         Assert.Empty(manifest.PostScripts);
+        Assert.Equal(new ImageParent("dev1", "shop", null), manifest.Parent);
         // The recovery model is kept, and set again after the new log.
         Assert.False(Sent("SET RECOVERY SIMPLE"));
         Assert.True(Sent("SET RECOVERY FULL"));
@@ -76,6 +81,25 @@ public class ImageBuildSnapshotTests
         var result = await _world.SnapshotAsync(_world.Builder(time: new PublicationClock()));
 
         Assert.Equal(version, result.Version);
+    }
+
+    [Theory]
+    [InlineData(true, "shop@20261201T020000000Z", "shop@20261201T020000000Z")]
+    [InlineData(false, null, null)]
+    [InlineData(true, null, null)]
+    public async Task A_snapshot_records_the_base_from_before_the_pause(bool known, string? version, string? expected)
+    {
+        Format2Pool.Apply(_world.World.World);
+        _world.World.Manifest = _world.World.Manifest with { PostScripts = [new ScriptFile("mask.sql", new string('a', 64))] };
+        _world.World.AddBranch("dev1", imageVersion: version, baseKnown: known);
+        _world.OnPause = () => _world.World.AddBranch("dev1", "other");
+
+        var manifest = (await _world.SnapshotAsync()).Manifest;
+
+        Assert.Equal(1, manifest.Format);
+        Assert.Equal(new ImageParent("dev1", "shop", expected), manifest.Parent);
+        Assert.Empty(manifest.PostScripts);
+        Assert.Equal(manifest.Parent, ImageManifest.FromJson(manifest.ToJson()).Parent);
     }
 
     [Fact]

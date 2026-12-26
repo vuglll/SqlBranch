@@ -449,6 +449,7 @@ public sealed partial class ImageBuildTests
         Assert.Equal(0, run.Exit);
         var manifest = WrittenManifest();
         Assert.Equal("shop", manifest.Name);
+        Assert.Null(manifest.Parent);
         Assert.Equal("Shop", manifest.SourceDatabase);
         Assert.Equal("16.0.4325.4", manifest.EngineVersion);
         Assert.Equal(CliWorld.EngineImage, manifest.EngineImage);
@@ -464,6 +465,7 @@ public sealed partial class ImageBuildTests
             [new ImageFile("Shop", "Shop.mdf", "data", 8 * 1024 * 1024), new ImageFile("Shop_log", "Shop_log.ldf", "log", 524_288)],
             manifest.Files);
         var image = run.Json.GetProperty("image");
+        Assert.Equal(JsonValueKind.Null, image.GetProperty("parent").ValueKind);
         Assert.Equal(2, image.GetProperty("files").GetArrayLength());
         Assert.Equal(8 * 1024 * 1024 + 524_288, image.GetProperty("sizeBytes").GetInt64());
     }

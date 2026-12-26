@@ -12,7 +12,8 @@ public class SnapshotSourceTests
     private async Task<SnapshotState> CheckAsync(string branch = SnapshotWorld.Branch)
     {
         await using var session = await _world.Connector.ConnectAsync(EngineEndpoint.Loopback(14330), CliWorld.StoredPassword, CancellationToken.None);
-        return await SnapshotSource.CheckAsync(_world.World.World.Runtime, "sqlbranch-engine", session, branch, CancellationToken.None);
+        var (state, _) = await SnapshotSource.CheckAsync(_world.World.World.Runtime, "sqlbranch-engine", session, branch, CancellationToken.None);
+        return state;
     }
 
     private async Task RefusedAsync(ErrorCode code, string message, string branch = SnapshotWorld.Branch, bool namesBranch = true)

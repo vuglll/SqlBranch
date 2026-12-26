@@ -40,6 +40,10 @@ public class BranchSnapshotCommandTests
         Assert.Equal("thin", image.GetProperty("cloneMode").GetString());
         Assert.Equal("branch", image.GetProperty("sourceType").GetString());
         Assert.Equal("dev1", image.GetProperty("sourceDatabase").GetString());
+        var parent = image.GetProperty("parent");
+        Assert.Equal("dev1", parent.GetProperty("branch").GetString());
+        Assert.Equal("shop", parent.GetProperty("image").GetString());
+        Assert.Equal(JsonValueKind.Null, parent.GetProperty("imageVersion").ValueKind);
         Assert.Equal(JsonValueKind.Null, image.GetProperty("backupFile").ValueKind);
         Assert.Equal(0, image.GetProperty("postScripts").GetArrayLength());
     }

@@ -72,7 +72,30 @@ public static class ArchiveManifestChecks
             throw ArchiveHeadJson.Invalid($"its manifest has the engine version '{Printable(manifest.EngineVersion)}', which is not a version number.");
         }
 
+        if (manifest.Parent is { } parent)
+        {
+            CheckParent(parent);
+        }
+
         return target;
+    }
+
+    private static void CheckParent(ImageParent parent)
+    {
+        if (NameRules.Problem(parent.Branch, forBranch: true) is { } branchProblem)
+        {
+            throw ArchiveHeadJson.Invalid($"its manifest has the parent branch '{Printable(parent.Branch)}', which cannot be used. {branchProblem}");
+        }
+
+        if (NameRules.Problem(parent.Image, forBranch: false) is { } imageProblem)
+        {
+            throw ArchiveHeadJson.Invalid($"its manifest has the parent image '{Printable(parent.Image)}', which cannot be used. {imageProblem}");
+        }
+
+        if (parent.ImageVersion is { } version && ImageVersions.TimeOf(parent.Image, version) is null)
+        {
+            throw ArchiveHeadJson.Invalid($"its manifest has the parent image version '{Printable(version)}', which is not a version ID for '{parent.Image}'.");
+        }
     }
 
     /// <summary>Why a file name is not a plain name (a name, not a path), or null when it is.</summary>
