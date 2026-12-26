@@ -38,7 +38,7 @@ internal sealed class SnapshotCopy(
 
     internal static string[] Command(string buildDirectory, CloneMode mode, TimeSpan limit, IReadOnlyList<SnapshotFile> files) =>
     [
-        "sh", "-c", "echo $$ > \"$1\" && shift && exec timeout -k 5 \"$@\"", "sh", PidFile(buildDirectory),
+        "sh", "-c", "echo $$ > \"$1\" && [ ! -e \"$1.stop\" ] && shift && exec timeout -k 5 \"$@\"", "sh", PidFile(buildDirectory),
         ((long)limit.TotalSeconds).ToString(CultureInfo.InvariantCulture), "cp",
         .. mode == CloneMode.Thin ? new[] { "--reflink=always" } : [],
         "--", .. files.Select(f => f.Path), buildDirectory + "/",
@@ -90,14 +90,16 @@ internal sealed class SnapshotCopy(
         }
     }
 
+    // Mark the folder first so a late exec cannot start a copy after the process scan.
+    // Without the mark, as on a full pool, a running copy is still stopped, but it is not reported as gone.
     // TERM goes to 'timeout', which passes it on to 'cp'. After 5 s whatever still copies is killed.
     internal const string StopScript =
-        "f=\"$1\"; d=\"$2\"; " +
+        "f=\"$1\"; d=\"$2\"; marked=1; if [ -d \"$d\" ]; then true 2>/dev/null > \"$f.stop\" || marked=0; fi; " +
         "is_copy() { tr '\\0' '\\n' 2>/dev/null < \"$1/cmdline\" | { while IFS= read -r a; do [ \"$a\" = \"$d/\" ] && exit 0; done; exit 1; }; }; " +
         "copies() { for p in /proc/[0-9]*; do is_copy \"$p\" && echo \"${p#/proc/}\"; done; }; " +
         "pid=$(cat \"$f\" 2>/dev/null); case \"$pid\" in ''|*[!0-9]*) ;; *) is_copy \"/proc/$pid\" && kill -TERM \"$pid\" 2>/dev/null;; esac; " +
         "i=0; while found=$(copies); [ -n \"$found\" ]; do " +
         "[ \"$i\" -ge 50 ] && kill -KILL $found 2>/dev/null; " +
         "[ \"$i\" -ge 80 ] && { echo SQLBRANCH_COPY=running; exit 1; }; sleep 0.1; i=$((i+1)); done; " +
-        "rm -f \"$f\"; echo SQLBRANCH_COPY=gone";
+        "[ \"$marked\" = 1 ] || { echo SQLBRANCH_COPY=unmarked; exit 1; }; rm -f \"$f\"; echo SQLBRANCH_COPY=gone";
 }

@@ -31,6 +31,7 @@ internal sealed partial class SnapshotWorld
         connector.ParameterizedScalarHandler = (sql, parameters) =>
             sql == BranchPause.HoldsSql ? 1 :
             sql.Contains("recovery_model_desc", StringComparison.Ordinal) ? "FULL" :
+            sql == "SELECT DB_ID(@n)" ? connector.Databases.ContainsKey((string)parameters["n"]!) ? 8 : null :
             sql == BranchPause.OwnerSql ? null : scalar(sql, parameters);
 
         connector.ParameterizedExecuteHandler = (sql, parameters) =>

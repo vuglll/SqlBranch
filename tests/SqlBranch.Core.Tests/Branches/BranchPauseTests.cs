@@ -570,6 +570,25 @@ public class BranchPauseTests
         }
     }
 
+    [Fact]
+    public async Task A_control_connection_that_cannot_open_says_how_to_recover_if_the_engine_stopped()
+    {
+        var world = new PauseWorld { OnRelease = null };
+        world.Copy.OnRun = () =>
+        {
+            world.DeadMain = true;
+            world.Engine.OnConnect = () => throw new InvalidOperationException("The engine stopped.");
+            world.Answer(null);
+            return world.Copy.UntilStopped();
+        };
+
+        var error = await world.FailsAsync();
+
+        Assert.Contains("The engine cannot be reached", error.Message, StringComparison.Ordinal);
+        Assert.Contains("If it stopped, the pause ended with it and 'sqlbranch engine start' is enough.", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("sqlbranch engine stop", error.Message, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

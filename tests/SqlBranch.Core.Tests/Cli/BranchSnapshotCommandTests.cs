@@ -73,6 +73,7 @@ public class BranchSnapshotCommandTests
     [InlineData("usage_error", "branch", "snapshot", "dev1")]
     [InlineData("invalid_name", "branch", "snapshot", "../images/shop", "--as", "base1")]
     [InlineData("invalid_name", "branch", "snapshot", "dev1", "--as", "../images/shop")]
+    [InlineData("invalid_name", "branch", "snapshot", "dev1", "--as", "shop@20261201T020000000Z")]
     public void A_missing_or_bad_name_exits_2_before_any_docker_command(string code, params string[] args)
     {
         var run = Run([.. args, "--format", "json"]);

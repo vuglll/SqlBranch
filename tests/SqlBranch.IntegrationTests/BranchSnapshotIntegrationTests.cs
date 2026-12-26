@@ -1,6 +1,7 @@
 using System.Globalization;
 using Microsoft.Data.SqlClient;
 using SqlBranch.Core;
+using SqlBranch.Core.Images;
 using SqlBranch.Core.Output;
 using Xunit.Abstractions;
 
@@ -62,6 +63,27 @@ public abstract class BranchSnapshotIntegrationTests(SnapshotFixture fixture, IT
         Assert.Equal(0, await kit.CountAsync("master", $"SELECT CAST(is_broker_enabled AS int) FROM sys.databases WHERE name = N'{copy}'"));
         await kit.CheckDbAsync(copy);
         await kit.AssertUsableAsync(dev);
+    }
+
+    [IntegrationFact]
+    public async Task Service_Broker_and_trustworthy_stay_on_in_the_source_and_are_off_in_the_copy()
+    {
+        var kit = _kit;
+        var dev = await kit.BranchAsync();
+        await kit.SqlAsync("master",
+            $"ALTER DATABASE [{dev}] SET ENABLE_BROKER",
+            $"ALTER DATABASE [{dev}] SET TRUSTWORTHY ON");
+        var image = kit.NewImage();
+
+        kit.SnapshotOk(dev, image);
+
+        var copy = await kit.BranchAsync(image);
+        var manifest = ImageManifest.FromJson(await kit.Kit.InPoolAsync($"cat /pool/images/{image}/manifest.json"));
+        Assert.Equal("disabled", manifest.ServiceBroker);
+        Assert.Equal(0, await kit.CountAsync("master", $"SELECT CAST(is_broker_enabled AS int) FROM sys.databases WHERE name = N'{copy}'"));
+        Assert.Equal(0, await kit.CountAsync("master", $"SELECT CAST(is_trustworthy_on AS int) FROM sys.databases WHERE name = N'{copy}'"));
+        Assert.Equal(1, await kit.CountAsync("master", $"SELECT CAST(is_broker_enabled AS int) FROM sys.databases WHERE name = N'{dev}'"));
+        Assert.Equal(1, await kit.CountAsync("master", $"SELECT CAST(is_trustworthy_on AS int) FROM sys.databases WHERE name = N'{dev}'"));
     }
 
     [IntegrationFact]

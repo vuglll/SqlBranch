@@ -79,6 +79,25 @@ public class ImageBuildSnapshotTests
     }
 
     [Fact]
+    public async Task A_published_snapshot_returns_the_mode_of_its_only_probe()
+    {
+        Format2Pool.Apply(_world.World.World);
+        var runtime = _world.World.World.Runtime;
+        var exec = runtime.ExecHandler;
+        var probes = 0;
+        runtime.ExecHandler = (container, command) =>
+            command[2].Contains("SQLBRANCH_PROBE=", StringComparison.Ordinal) && ++probes > 1
+                ? FakeContainerRuntime.Ok()
+                : exec(container, command);
+
+        var result = await _world.SnapshotAsync(_world.Builder(time: new PublicationClock()));
+
+        Assert.NotNull(result.Version);
+        Assert.Equal(CloneMode.Thin, result.Mode);
+        Assert.Equal(1, probes);
+    }
+
+    [Fact]
     public async Task Prune_skips_an_expired_branch_while_it_is_snapshotted()
     {
         _world.Connector.TrackSessionLocks = true;
@@ -169,6 +188,8 @@ public class ImageBuildSnapshotTests
         Assert.Equal(ErrorCodes.OperationFailed, error.Code);
         Assert.Contains("outside its build folder", error.Message, StringComparison.Ordinal);
         Assert.Contains("/pool/branches/dev1/data/Shop.mdf", error.Message, StringComparison.Ordinal);
+        Assert.Contains("These files belong to branch dev1, were not touched and must not be deleted", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("The cleanup could not remove", error.Message, StringComparison.Ordinal);
         Assert.False(Sent("DROP DATABASE"));
         Assert.True(Sent("sp_detach_db"));
         Assert.DoesNotContain(Temporary, _world.Connector.Databases.Keys);
@@ -185,6 +206,21 @@ public class ImageBuildSnapshotTests
 
         Assert.Contains("1 files after it was attached, and 2 were copied", error.Message, StringComparison.Ordinal);
         Assert.True(Sent("DROP DATABASE"));
+    }
+
+    [Fact]
+    public async Task An_existing_database_with_no_file_list_keeps_its_database_and_folder()
+    {
+        _world.AttachedFiles = _ => [];
+
+        var error = await FailsAsync();
+
+        Assert.Contains("file list is empty", error.Message, StringComparison.Ordinal);
+        Assert.Contains($"the temporary database {Temporary} and its build folder {BuildFolder}", error.Message, StringComparison.Ordinal);
+        Assert.Contains(Temporary, _world.Connector.Databases.Keys);
+        Assert.False(Sent("DROP DATABASE"));
+        Assert.False(Sent("sp_detach_db"));
+        Assert.False(_world.Ran($"rm -rf '{BuildFolder}'"));
     }
 
     [Theory]
@@ -336,6 +372,45 @@ public class ImageBuildSnapshotTests
     }
 
     [Fact]
+    public async Task A_full_pool_refuses_before_the_probe_can_make_a_file()
+    {
+        _world.World.FreeBytes = 0;
+        var runtime = _world.World.World.Runtime;
+        var exec = runtime.ExecHandler;
+        var probed = false;
+        runtime.ExecHandler = (container, command) =>
+        {
+            if (command[2].Contains("SQLBRANCH_PROBE=", StringComparison.Ordinal))
+            {
+                probed = true;
+                return FakeContainerRuntime.Ok();
+            }
+
+            return exec(container, command);
+        };
+
+        var error = await FailsAsync();
+
+        Assert.Equal(ErrorCodes.PoolFull, error.Code);
+        Assert.Contains("needs 128 MiB and 0 B is available", error.Message, StringComparison.Ordinal);
+        Assert.False(probed);
+        Assert.False(_world.Ran("mkdir '/pool/build/"));
+    }
+
+    [Fact]
+    public async Task A_copy_that_does_not_fit_names_the_needed_and_available_space()
+    {
+        _world.World.World.Host.EngineProbe = "copy";
+        _world.World.FreeBytes = 130L << 20;
+
+        var error = await FailsAsync();
+
+        Assert.Equal(ErrorCodes.PoolFull, error.Code);
+        Assert.Contains("needs 136.5 MiB and 130 MiB is available", error.Message, StringComparison.Ordinal);
+        Assert.False(_world.Ran("mkdir '/pool/build/"));
+    }
+
+    [Fact]
     public async Task Copy_mode_says_that_writes_wait_before_the_pause_and_requireThin_is_ignored()
     {
         _world.World.World.Host.EngineProbe = "copy";
@@ -397,6 +472,8 @@ public class ImageBuildSnapshotTests
         var error = await FailsAsync();
 
         Assert.Equal(ErrorCodes.PoolFull, error.Code);
+        Assert.Contains("The pool ran out of space", error.Message, StringComparison.Ordinal);
+        Assert.Contains("cp: error writing: No space left on device", error.Message, StringComparison.Ordinal);
         Assert.True(_world.Ran($"rm -rf '{BuildFolder}'"));
     }
 
@@ -417,17 +494,104 @@ public class ImageBuildSnapshotTests
         Assert.True(_world.Ran($"rm -rf '{BuildFolder}'"));
     }
 
+    [Theory]
+    [InlineData(1101, 2L << 20, false, true)]
+    [InlineData(1105, 2L << 20, false, true)]
+    [InlineData(1105, 2L << 30, false, false)]
+    [InlineData(1105, 2L << 20, true, false)]
+    public async Task A_file_allocation_error_needs_low_free_space_to_be_pool_full(int number, long free, bool freeReadFails, bool full)
+    {
+        var original = new EngineSqlException("Could not allocate space in the filegroup.", [number], 17);
+        _world.OnStatement = sql =>
+        {
+            if (sql.EndsWith(" FOR ATTACH;", StringComparison.Ordinal))
+            {
+                _world.World.FreeBytes = free;
+                _world.World.FailScript = script => freeReadFails && script.Contains("SQLBRANCH_FREE=", StringComparison.Ordinal);
+                throw original;
+            }
+        };
+
+        if (full)
+        {
+            var error = await FailsAsync();
+
+            Assert.Equal(ErrorCodes.PoolFull, error.Code);
+            Assert.Contains("The pool is almost full (2 MiB free), which probably caused the failure", error.Message, StringComparison.Ordinal);
+            Assert.Contains(original.Message, error.Message, StringComparison.Ordinal);
+        }
+        else
+        {
+            Assert.Same(original, await Assert.ThrowsAsync<EngineSqlException>(() => _world.SnapshotAsync()));
+        }
+    }
+
     [Fact]
-    public async Task An_attach_that_breaks_the_connection_on_a_full_pool_is_cleaned_up_on_a_new_one()
+    public async Task A_raw_sql_error_reading_the_attached_files_can_be_pool_full()
+    {
+        var original = ImageBuildUrlTests.RealSqlException(823, 24, "The operating system returned error 31.");
+        var rows = _world.Connector.RowsHandler!;
+        var readFailed = false;
+        _world.Connector.RowsHandler = (sql, parameters) =>
+        {
+            if (!readFailed && sql.StartsWith("SELECT name, physical_name, type_desc", StringComparison.Ordinal))
+            {
+                readFailed = true;
+                _world.World.FreeBytes = 2L << 20;
+                throw original;
+            }
+
+            return rows(sql, parameters);
+        };
+
+        var error = await FailsAsync();
+
+        Assert.Equal(ErrorCodes.PoolFull, error.Code);
+        Assert.Contains("The pool is almost full (2 MiB free)", error.Message, StringComparison.Ordinal);
+        Assert.Contains(original.Message, error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Low_free_space_does_not_relabel_a_snapshot_error_without_no_space_left()
+    {
+        _world.Copy = () =>
+        {
+            _world.World.FreeBytes = 0;
+            return FakeContainerRuntime.Fail(1, "cp: Permission denied");
+        };
+
+        var error = await FailsAsync();
+
+        Assert.Equal(ErrorCodes.OperationFailed, error.Code);
+        Assert.Contains("Permission denied", error.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task An_attach_that_breaks_the_connection_waits_for_the_old_build_lock_before_cleanup(bool released)
     {
         var lost = false;
         var sessions = 0;
+        var clock = new AdvancingClock();
+        var lockName = EngineLocks.Build("7f3a");
         _world.OnStatement = sql =>
         {
             if (sql.EndsWith(" FOR ATTACH;", StringComparison.Ordinal))
             {
                 // Severity 20 and above closes the connection; the database is left behind.
                 _world.Connector.Databases[Temporary] = [$"{BuildFolder}/Shop.mdf"];
+                _world.Connector.HeldLocks.Add(lockName);
+                clock.OnDelay = () =>
+                {
+                    Assert.False(Sent("DROP DATABASE"));
+                    Assert.False(Sent("sp_detach_db"));
+                    Assert.DoesNotContain($"sh: rm -f '{BuildFolder}/.reserve'", _world.Timeline);
+                    if (released && clock.Elapsed >= TimeSpan.FromSeconds(1))
+                    {
+                        _world.Connector.HeldLocks.Remove(lockName);
+                    }
+                };
                 _world.World.FreeBytes = 256 << 10;
                 _world.Connector.ScalarHandler = probe =>
                 {
@@ -444,14 +608,24 @@ public class ImageBuildSnapshotTests
             }
         };
 
-        var error = await FailsAsync();
+        var error = await FailsAsync(_world.Builder(time: clock));
 
         Assert.Equal(ErrorCodes.PoolFull, error.Code);
         Assert.Contains("error 31", error.Message, StringComparison.Ordinal);
         Assert.Equal(sessions + 1, _world.Connector.SessionsOpened);
         Assert.Equal(_world.Connector.SessionsOpened, _world.Connector.SessionsDisposed);
-        Assert.DoesNotContain(Temporary, _world.Connector.Databases.Keys);
-        Assert.True(_world.Ran($"rm -rf '{BuildFolder}'"));
+        Assert.Equal(TimeSpan.FromSeconds(released ? 1 : 30), clock.Elapsed);
+        Assert.Equal(released, _world.Ran($"rm -rf '{BuildFolder}'"));
+        Assert.Equal(released, Sent("DROP DATABASE"));
+        Assert.Equal(!released, _world.Connector.Databases.ContainsKey(Temporary));
+        Assert.Equal(released ? 2 : 1, _world.Connector.TakenLocks.Count(resource => resource == lockName));
+        if (!released)
+        {
+            Assert.Contains($"the temporary database {Temporary} and its build folder {BuildFolder}", error.Message, StringComparison.Ordinal);
+            Assert.Contains("the build lock could not be taken within 30 seconds", error.Message, StringComparison.Ordinal);
+            Assert.False(Sent("sp_detach_db"));
+            Assert.DoesNotContain($"sh: rm -f '{BuildFolder}/.reserve'", _world.Timeline);
+        }
     }
 
     [Theory]
@@ -463,7 +637,7 @@ public class ImageBuildSnapshotTests
         _world.Copy = () =>
         {
             cancel.Cancel();
-            return exit == 0 ? FakeContainerRuntime.Ok() : FakeContainerRuntime.Fail(exit);
+            return exit == 0 ? FakeContainerRuntime.Ok() : FakeContainerRuntime.Fail(exit, "cp: No space left on device");
         };
 
         var error = await Assert.ThrowsAsync<OperationCanceledException>(() => _world.SnapshotAsync(cancellationToken: cancel.Token));

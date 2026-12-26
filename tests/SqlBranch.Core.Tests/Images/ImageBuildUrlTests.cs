@@ -574,7 +574,7 @@ public sealed partial class ImageBuildUrlTests
     // ---- the real mapping of a SqlClient error ----
 
     /// <summary>A real <see cref="Microsoft.Data.SqlClient.SqlException"/>, built the way SqlClient builds one.</summary>
-    private static Microsoft.Data.SqlClient.SqlException RealSqlException(int number, byte severity, string message)
+    internal static Microsoft.Data.SqlClient.SqlException RealSqlException(int number, byte severity, string message)
     {
         const System.Reflection.BindingFlags All = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic;
         var sqlClient = typeof(Microsoft.Data.SqlClient.SqlException).Assembly;

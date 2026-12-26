@@ -1114,4 +1114,32 @@ public sealed partial class ImageBuildTests
         Assert.Equal("data.ndf", first);
         Assert.Equal("2_DATA.ndf", second);
     }
+
+    [Fact]
+    public void A_file_name_tries_again_if_the_first_fallback_is_taken()
+    {
+        var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        Assert.Equal("x_y.ndf", ImageBuilder.UniqueFileName("/a/x_y.ndf", 1, used));
+        Assert.Equal("4_x_y.ndf", ImageBuilder.UniqueFileName("/a/4_x_y.ndf", 2, used));
+        Assert.Equal("4_2_x_y.ndf", ImageBuilder.UniqueFileName("/a/4_2_x_y.ndf", 3, used));
+
+        var name = ImageBuilder.UniqueFileName("/a/x+y.ndf", 4, used);
+
+        Assert.Equal("4_3_x_y.ndf", name);
+        Assert.Contains(name, used);
+    }
+
+    [Fact]
+    public async Task The_sealer_refuses_duplicate_target_names_before_moving_any_file()
+    {
+        var runtime = new FakeContainerRuntime();
+        var sealer = new ImageSealer(runtime, "engine", "/pool/images/base1");
+
+        var error = await Assert.ThrowsAsync<SqlBranchException>(() => sealer.SealAsync(
+            [new("/pool/build/id/first.ndf", "data.ndf"), new("/pool/build/id/second.ndf", "data.ndf")], CancellationToken.None));
+
+        Assert.Contains("data.ndf", error.Message, StringComparison.Ordinal);
+        Assert.Empty(runtime.Calls);
+        Assert.False(sealer.ImageDirectoryCreated);
+    }
 }

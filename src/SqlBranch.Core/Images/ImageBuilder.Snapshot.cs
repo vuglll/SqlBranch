@@ -1,4 +1,5 @@
 using System.Globalization;
+using Microsoft.Data.SqlClient;
 using SqlBranch.Core.Branches;
 using SqlBranch.Core.Configuration;
 using SqlBranch.Core.Engine;
@@ -20,7 +21,10 @@ public sealed partial class ImageBuilder
         (state.EngineVersion, _) = await EngineStarter.ReadVersionAsync(session, cancellationToken).ConfigureAwait(false);
         await StepDoneAsync("check-branch", cancellationToken).ConfigureAwait(false);
 
+        await PoolFreeSpace.RequireAsync(_runtime, _engineName, SnapshotCopy.BaseSpace,
+            $"a snapshot of branch '{branch}'", cancellationToken).ConfigureAwait(false);
         var mode = await CloneProbe.ProbeInEngineAsync(_runtime, cancellationToken, _engineName, state.Id).ConfigureAwait(false);
+        state.SnapshotMode = mode;
         await SnapshotCopy.RequireSpaceAsync(_runtime, _engineName, mode, first.TotalBytes, branch, cancellationToken).ConfigureAwait(false);
         var limit = PauseLimit.For(mode, first.TotalBytes);
         if (mode == CloneMode.Copy)
@@ -130,35 +134,48 @@ public sealed partial class ImageBuilder
     /// thin pool does not always say so: SQL Server can report a failed read of the file instead (operating system error 31),
     /// so the free space is looked at too, while the build still holds its reserve.
     /// </summary>
-    private async Task<bool> IsOutOfSpaceAsync(EngineSqlException error)
+    private async Task<string?> SnapshotSpaceFailureAsync(Exception error)
     {
-        if (error.Message.Contains("No space left", StringComparison.OrdinalIgnoreCase) || error.Has(1101) || error.Has(1105))
+        if (error is not (EngineSqlException or SqlException or SqlBranchException))
         {
-            return true;
+            return null;
+        }
+
+        if (error.Message.Contains("No space left", StringComparison.OrdinalIgnoreCase))
+        {
+            return "The pool ran out of space";
+        }
+
+        if (error is SqlBranchException)
+        {
+            return null;
         }
 
         try
         {
-            return await PoolFreeSpace.FreeBytesAsync(_runtime, _engineName, CancellationToken.None).ConfigureAwait(false) < SnapshotCopy.BaseSpace / 8;
+            var free = await PoolFreeSpace.FreeBytesAsync(_runtime, _engineName, CancellationToken.None).ConfigureAwait(false);
+            return free < SnapshotCopy.BaseSpace / 8
+                ? string.Create(CultureInfo.InvariantCulture, $"The pool is almost full ({(decimal)free / (1 << 20):0.##} MiB free), which probably caused the failure")
+                : null;
         }
 #pragma warning disable CA1031 // The attach failure is what gets reported then.
         catch (Exception)
 #pragma warning restore CA1031
         {
-            return false;
+            return null;
         }
     }
 
     /// <summary>
-    /// An attach that fails badly, as on a full pool, closes the connection that ran it. The temporary database still has to
-    /// be dropped, so the cleanup then gets a connection of its own; null when the old one still answers or none can be made.
+    /// An attach can still run after its connection is lost. Wait for the old session to release the build lock before
+    /// touching the database or its folder from a new connection.
     /// </summary>
-    private async Task<IEngineSession?> ReconnectIfLostAsync(IEngineSession session, State state)
+    private async Task<(IEngineSession? Session, string? Problem)> ReconnectIfLostAsync(IEngineSession session, State state)
     {
         try
         {
             await session.ScalarAsync("SELECT 1", CancellationToken.None).ConfigureAwait(false);
-            return null;
+            return (null, null);
         }
 #pragma warning disable CA1031 // Any failure to answer means the connection cannot be used.
         catch (Exception)
@@ -166,15 +183,38 @@ public sealed partial class ImageBuilder
         {
         }
 
+        IEngineSession? control = null;
         try
         {
-            return await _connector.ConnectAsync(state.Endpoint, state.SaPassword, CancellationToken.None).ConfigureAwait(false);
+            control = await _connector.ConnectAsync(state.Endpoint, state.SaPassword, CancellationToken.None).ConfigureAwait(false);
+            var start = _time.GetTimestamp();
+            var limit = TimeSpan.FromSeconds(30);
+            var interval = TimeSpan.FromMilliseconds(100);
+            var resource = EngineLocks.Build(state.Id);
+            var remaining = limit;
+            while (remaining > TimeSpan.Zero)
+            {
+                if (await EngineLocks.TryTakeAsync(control, resource, CancellationToken.None)
+                    .WaitAsync(remaining, _time).ConfigureAwait(false))
+                {
+                    return (control, null);
+                }
+
+                remaining = limit - _time.GetElapsedTime(start);
+                if (remaining > TimeSpan.Zero)
+                {
+                    await Task.Delay(remaining < interval ? remaining : interval, _time).ConfigureAwait(false);
+                    remaining = limit - _time.GetElapsedTime(start);
+                }
+            }
+
+            return (control, "the build lock could not be taken within 30 seconds");
         }
 #pragma warning disable CA1031 // The cleanup then reports what it could not remove.
-        catch (Exception)
+        catch (Exception ex)
 #pragma warning restore CA1031
         {
-            return null;
+            return (control, $"the cleanup connection could not take the build lock: {ex.Message}");
         }
     }
 }

@@ -4,6 +4,7 @@ using SqlBranch.Core.Engine;
 using SqlBranch.Core.Output;
 using SqlBranch.Core.Pools;
 using SqlBranch.Core.Tests.Fakes;
+using SqlBranch.Core.Tests.Images;
 
 namespace SqlBranch.Core.Tests.Branches;
 
@@ -66,6 +67,7 @@ public class SnapshotCopyTests
 
         Assert.Equal(ErrorCodes.PoolFull, error.Code);
         Assert.Contains("a snapshot of branch 'dev1'", error.Message, StringComparison.Ordinal);
+        Assert.Contains(mode == CloneMode.Copy ? "10.12 GiB is available" : "128 MiB is available", error.Message, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -85,11 +87,62 @@ public class SnapshotCopyTests
         Assert.Equal(0, await copy.RunAsync(CancellationToken.None));
 
         Assert.Equal(
-            ["sh", "-c", "echo $$ > \"$1\" && shift && exec timeout -k 5 \"$@\"", "sh", "/pool/build/7f3a/.copy.pid", "60", "cp", .. options,
+            ["sh", "-c", "echo $$ > \"$1\" && [ ! -e \"$1.stop\" ] && shift && exec timeout -k 5 \"$@\"", "sh", "/pool/build/7f3a/.copy.pid", "60", "cp", .. options,
                 "/pool/branches/dev1/data/Shop.mdf", "/pool/branches/dev1/data/Shop_log.ldf", "/pool/build/7f3a/"],
             command);
         Assert.True(copy.Started);
         Assert.Equal(Files, copy.Copied);
+    }
+
+    [UnixFact]
+    public async Task A_stop_with_no_process_prevents_a_late_copy_from_starting()
+    {
+        var root = Directory.CreateTempSubdirectory("sqlbranch-stop-");
+        try
+        {
+            var build = root.CreateSubdirectory("build").FullName;
+            var source = Path.Combine(root.FullName, "Shop.mdf");
+            await File.WriteAllTextAsync(source, "source");
+            var pid = SnapshotCopy.PidFile(build);
+            var runner = new SystemProcessRunner();
+
+            var stop = await runner.RunAsync("/bin/sh", ["-c", SnapshotCopy.StopScript, "sh", pid, build], null, CancellationToken.None);
+
+            Assert.Equal(0, stop.ExitCode);
+            Assert.Contains("SQLBRANCH_COPY=gone", stop.StdOut, StringComparison.Ordinal);
+            Assert.True(File.Exists(pid + ".stop"));
+            var command = SnapshotCopy.Command(build, CloneMode.Copy, TimeSpan.FromSeconds(60), [Files[0] with { Path = source }]);
+            var copy = await runner.RunAsync("/bin/sh", command[1..], null, CancellationToken.None);
+
+            Assert.Equal(1, copy.ExitCode);
+            Assert.Empty(copy.StdErr);
+            Assert.True(File.Exists(pid));
+            Assert.False(File.Exists(Path.Combine(build, "Shop.mdf")));
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task A_stop_that_cannot_mark_the_folder_goes_on_and_does_not_confirm_the_end()
+    {
+        var build = Directory.CreateTempSubdirectory("sqlbranch-stop-");
+        try
+        {
+            var pid = SnapshotCopy.PidFile(build.FullName);
+            Directory.CreateDirectory(pid + ".stop");
+
+            var stop = await new SystemProcessRunner().RunAsync("/bin/sh", ["-c", SnapshotCopy.StopScript, "sh", pid, build.FullName], null, CancellationToken.None);
+
+            Assert.Equal(1, stop.ExitCode);
+            Assert.Contains("SQLBRANCH_COPY=unmarked", stop.StdOut, StringComparison.Ordinal);
+        }
+        finally
+        {
+            build.Delete(recursive: true);
+        }
     }
 
     [Theory]
