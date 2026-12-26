@@ -80,4 +80,9 @@ public sealed record ImageManifest(
 }
 
 /// <summary>The origin of a snapshot. The named branch and image may no longer exist.</summary>
-public sealed record ImageParent(string Branch, string Image, string? ImageVersion);
+public sealed record ImageParent(string Branch, string Image, string? ImageVersion)
+{
+    /// <summary>Fields of this entry that this version does not know, kept as read so an import and a re-export do not lose them.</summary>
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? UnknownFields { get; init; }
+}

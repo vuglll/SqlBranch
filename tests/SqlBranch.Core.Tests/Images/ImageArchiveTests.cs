@@ -93,7 +93,10 @@ public sealed class ImageArchiveTests
             manifest = manifest with
             {
                 SourceType = "branch", SourceDatabase = "dev1", BackupFile = null, BackupSha256 = null,
-                Parent = new ImageParent("dev1", "original", "original@20261201T020000000Z"),
+                Parent = new ImageParent("dev1", "original", "original@20261201T020000000Z")
+                {
+                    UnknownFields = new() { ["later"] = System.Text.Json.JsonSerializer.SerializeToElement("kept") },
+                },
             };
         }
 
@@ -103,7 +106,7 @@ public sealed class ImageArchiveTests
 
         Assert.Equal(ImageArchive.CurrentFormat, reader.Head.ArchiveFormat);
         Assert.Equal(manifest.ToJson(), reader.Head.Manifest.ToJson());
-        Assert.Equal(manifest.Parent, reader.Head.Manifest.Parent);
+        Assert.Equal(snapshot ? "kept" : null, reader.Head.Manifest.Parent?.UnknownFields?["later"].GetString());
         Assert.Equal(["data/shop.mdf", "data/shop_log.ldf", "sqlbranch-checksums.json"], entries.Select(e => e.Name));
         Assert.Equal(data, entries[0].Data);
         Assert.Equal(log, entries[1].Data);

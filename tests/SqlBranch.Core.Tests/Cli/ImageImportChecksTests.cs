@@ -228,6 +228,8 @@ public sealed class ImageImportChecksTests : IDisposable
     [InlineData("""{"branch":"dev1","image":"shop","imageVersion":"shop@20261301T020000000Z"}""", "parent image version")]
     [InlineData("""{"branch":"dev1"}""", "parent image")]
     [InlineData("""["dev1","shop"]""", "manifest")]
+    [InlineData("""{"branch":"dev2","image":"shop","imageVersion":null}""", "source branch 'dev1'")]
+    [InlineData("""{"branch":"dev1","image":"sh\u202eop","imageVersion":null}""", "parent image 'sh?op'")]
     public void A_malformed_parent_is_archive_invalid_before_any_docker_command(string parent, string message)
     {
         var manifest = Good() with { SourceType = "branch", SourceDatabase = "dev1" };
@@ -239,6 +241,27 @@ public sealed class ImageImportChecksTests : IDisposable
         Assert.Equal(1, run.Exit);
         Assert.Equal("archive_invalid", Code(run.Json));
         Assert.Contains(message, run.Out, StringComparison.Ordinal);
+        AssertNoDocker();
+    }
+
+    [Theory]
+    [InlineData("backup", "Shop", "dev1", "not made from a branch")]
+    [InlineData("branch", "dev1\u001b[31m", null, "source branch 'dev1?[31m'")]
+    public void A_source_that_does_not_fit_a_snapshot_is_archive_invalid(string sourceType, string source, string? parentBranch, string message)
+    {
+        var manifest = Good() with
+        {
+            SourceType = sourceType, SourceDatabase = source, Parent = parentBranch is null ? null : new ImageParent(parentBranch, "shop", null),
+        };
+        var head = $$"""{ "archiveFormat": 1, "manifest": {{manifest.ToJson()}} }""";
+        Write("source.sbimg", ArchiveCrafter.Craft(CraftEntry.Text(ImageArchive.HeadEntry, head)));
+
+        var run = RunReal("source.sbimg", "--as", "base1");
+
+        Assert.Equal(1, run.Exit);
+        Assert.Equal("archive_invalid", Code(run.Json));
+        using var json = JsonDocument.Parse(run.Out);
+        Assert.Contains(message, json.RootElement.GetProperty("error").GetProperty("message").GetString(), StringComparison.Ordinal);
         AssertNoDocker();
     }
 
