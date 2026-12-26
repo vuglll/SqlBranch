@@ -203,6 +203,10 @@ public abstract class BranchSnapshotIntegrationTests(SnapshotFixture fixture, IT
         await using var writer = await kit.Kit.ConnectAsync(dev);
         await using var other = await kit.Kit.ConnectAsync(dev);
         await using var same = await kit.Kit.ConnectAsync(dev);
+        // A read that first has to create or update statistics writes, and would wait like any write.
+        await kit.SqlAsync(dev, "UPDATE STATISTICS dbo.t WITH FULLSCAN");
+        Assert.Equal(0, await BranchKit.CountAsync(other, "SELECT v FROM dbo.t WHERE id = 6"));
+        Assert.Equal(0, await BranchKit.CountAsync(same, "SELECT v FROM dbo.t WHERE id = 5"));
         var image = kit.NewImage();
         var gate = $"/tmp/gate-{image}";
         using var client = World.StartCli(

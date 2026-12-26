@@ -101,10 +101,14 @@ internal sealed class SnapshotKit(ImageEngineFixture fixture, ITestOutputHelper 
         return Convert.ToString(await command.ExecuteScalarAsync(), CultureInfo.InvariantCulture) ?? string.Empty;
     }
 
-    /// <summary>With <c>NO_INFOMSGS</c> only errors come back, and they fail the command.</summary>
+    /// <summary>
+    /// With <c>NO_INFOMSGS</c> only errors come back, and they fail the command. On a plain pool folder the sparse snapshot
+    /// CHECKDB reads by default cannot be made (docs/branches.md), so it checks the live database under locks there.
+    /// </summary>
     public async Task CheckDbAsync(string database)
     {
-        await SqlAsync("master", $"DBCC CHECKDB ([{database}]) WITH NO_INFOMSGS, ALL_ERRORMSGS");
+        var tablock = EngineWorld.PlainRequested ? ", TABLOCK" : string.Empty;
+        await SqlAsync("master", $"DBCC CHECKDB ([{database}]) WITH NO_INFOMSGS, ALL_ERRORMSGS{tablock}");
         output.WriteLine($"DBCC CHECKDB of {database}: no errors.");
     }
 
