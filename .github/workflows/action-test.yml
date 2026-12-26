@@ -36,7 +36,7 @@ jobs:
       - name: Pack the tool from this ref
         run: dotnet pack src/SqlBranch.Cli --configuration Release -p:Version=0.0.0-ci --output packages
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: sqlbranch-ci
           path: packages/*.nupkg
