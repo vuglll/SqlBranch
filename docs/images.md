@@ -351,6 +351,7 @@ same facts, plus the number of branches.
 | `ddlTriggers` | Database-scoped DDL trigger names from the restored backup, including disabled triggers. Older manifests default to an empty list. |
 | `backupUrl` | The `https://` or `s3://` URL a URL build restored from, or `null`; older manifests read as `null` |
 | `backupSha256` | The SHA-256 of the backup, computed in the engine; `null` for a URL build |
+| `parent` | For an image made by `branch snapshot`: `branch`, `image` and `imageVersion` of the branch it was made of. Other images do not have the field |
 | `labels` | Free-form labels, empty for now |
 
 ## Images from a branch
@@ -361,6 +362,20 @@ gets a new minimal log like any other and keeps the recovery model the branch
 has. Its manifest has `sourceType` "branch", the branch name as
 `sourceDatabase`, empty backup, BACPAC and script fields, and `serviceBroker`
 "disabled".
+
+`parent` records the branch, and the image and version the branch was based on:
+
+```json
+"sourceType": "branch",
+"parent": { "branch": "dev1", "image": "shop", "imageVersion": "shop@20261201T020000000Z" }
+```
+
+`imageVersion` is null on a format-1 pool, and when the version the branch was
+based on is not known. The parent is information only. A snapshot does not
+count as a use of the parent image, and keeps working when the parent branch or
+image is removed. `image export` and `image import` keep `parent` as it is, also
+on a pool that never had the parent. `image list` shows `branch dev1` as the
+source.
 
 | Travels with the image | Does not |
 |---|---|

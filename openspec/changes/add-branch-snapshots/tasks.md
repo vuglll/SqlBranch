@@ -26,9 +26,9 @@ Group 1 is the first pull request. It has no command yet. Groups 2 and 3 are the
 
 ## 3. The parent
 
-- [ ] 3.1 Add `parent` to the manifest (D8), to the JSON of `image build`, `image import` and `image list`, and `branch <name>` as the source in the text list. Verify: unit tests for all image kinds, a base that is not known, and a manifest without the field.
+- [x] 3.1 Add `parent` to the manifest (D8), to the JSON of `image build`, `image import` and `image list`, and `branch <name>` as the source in the text list. Verify: unit tests for all image kinds, a base that is not known, and a manifest without the field.
 - [ ] 3.2 Add an integration test: export a snapshot, import it on a pool without the parent, create a branch, export again. Verify: `parent` is the same each time; green with `SQLBRANCH_IT=1`.
-- [ ] 3.3 Document `parent` in `docs/images.md` and `docs/cli-output.md`. Verify: the JSON example matches real output.
+- [x] 3.3 Document `parent` in `docs/images.md` and `docs/cli-output.md`. Verify: the JSON example matches real output.
 
 ## 4. Integration checks
 
