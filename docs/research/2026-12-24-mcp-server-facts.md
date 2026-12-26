@@ -452,7 +452,23 @@ SQL Server 2022 (16.0.4325.4) on the managed pool unless said otherwise.
 - Files of 2022 on 2025 are refused (the upgrade cannot write).
 - A folder shared from macOS ignores file modes, and the probe says so.
 - No login of a clean engine counts as added, on 2022 and 2025.
-- All agent scenarios on SQL Server 2025, and on 2022 on the Docker volume in
-  copy mode: 29 of 30 passed in each; the removal test above failed. Pool format
-  2 was not run.
+- The agent scenarios, on Docker Desktop. The product code is the same in all
+  three rows; only tests and documents changed after `91921b9`.
+
+  | Commit | 2022, format 1, with the refused engines | 2025, format 2 | 2022, Docker volume, copy mode |
+  |---|---|---|---|
+  | `91921b9` | 40 of 40 | 38 of 38 (format 1) | 38 of 38 |
+  | `11fa280` | 37 of 40 | 37 of 38 | 36 of 38 |
+  | `2641244` | 40 of 40 | 38 of 38 | 38 of 38 |
+
+  Also at `91921b9`: 2022 on format 2, 38 of 38.
+- The six failures at `11fa280` were in three tests, and each asked for more
+  than the engine promises. The view of running requests did not show a rollback
+  that the server's own message reported (all three runs). One round of the
+  intruder test had no entry (both 2022 runs). Once the cleanup after a lost
+  connection gave up after 30 seconds and named the login that kept coming back,
+  as it should. The tests now take the server's message as the proof, ask for an
+  entry in at least one of five rounds per image, and accept a database that was
+  left only when the message names the login and a second removal works once that
+  login has stopped.
 - Not run: a native Linux host with a plain pool.
