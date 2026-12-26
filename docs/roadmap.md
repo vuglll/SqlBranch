@@ -109,8 +109,8 @@ in `docs/feature-drafts.md`.
 | F4a | `add-pool-format-upgrade` | 0.3 | 0.2 archived. **Archived 2026-11-28.** Split out of F4 on 2026-11-24: pool format 2, `sqlbranch pool upgrade --yes`, the image catalog, version IDs and branch bases. Ships together with F4 in 0.3, one CHANGELOG entry (maintainer, 2026-11-24). Draft in `docs/feature-drafts.md` |
 | F4 | `add-image-refresh` | 0.3 | 0.1 archived; F4a archived. **Archived 2026-11-29.** `--replace`, `--versions`, `image prune`, `branch reset --latest`; ships with F4a in 0.3 |
 | F5 | `add-github-action` | 0.3 | 0.2 archived (gate G4 passed). **Archived 2026-12-24.** The 0.3.0 release pull request must set the default version in `action.yml` (steps in the header of `release.yml`) |
-| F6 | `add-branch-snapshots` | 0.3 | 0.1 archived |
-| F6a | `add-branch-from-branch` | 0.3 | `add-branch-snapshots` archived. Split out of F6 on 2026-12-25; next after it |
+| F6 | `add-branch-snapshots` | 0.3 | 0.1 archived. **Archived 2026-12-26.** `branch snapshot <branch> --as <image>` |
+| F6a | `add-branch-from-branch` | 0.3 | `add-branch-snapshots` archived (2026-12-26). Split out of F6 on 2026-12-25; next after it |
 | F7 | `add-mcp-server` | 0.3 | 0.2 archived (agent skill) |
 | F8 | `add-aspire-integration` | 0.4 | 0.2 archived |
 | F9 | `add-windows-refs-backend` | 0.4 | 0.1 archived; a Windows spike |
