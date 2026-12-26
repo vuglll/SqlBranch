@@ -11,7 +11,7 @@
     <InternalsVisibleTo Include="SqlBranch.Core.Tests" />
     <InternalsVisibleTo Include="SqlBranch.IntegrationTests" />
     <InternalsVisibleTo Include="SqlBranch.CliHarness" />
-    <PackageReference Include="AWSSDK.S3" Version="4.1.4.3" />
+    <PackageReference Include="AWSSDK.S3" Version="4.1.100.2" />
     <PackageReference Include="Azure.Storage.Blobs" Version="12.30.2" />
     <PackageReference Include="Microsoft.Bcl.Cryptography" Version="10.0.16" />
     <PackageReference Include="Microsoft.Data.SqlClient" Version="8.0.0" />
