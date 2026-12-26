@@ -276,9 +276,9 @@ Use the updated tool for listing and exporting too.
 
 ## The pause of a snapshot
 
-A snapshot of a branch pauses the branch's writes while its files are cloned.
-The command that takes one, `branch snapshot`, is not part of this release yet;
-this is how its pause behaves.
+`sqlbranch branch snapshot` pauses the branch's writes while its files are
+cloned (see [branches.md](branches.md#branch-snapshot)). This is how its pause
+behaves.
 
 SqlBranch pauses with `ALTER DATABASE ... SET SUSPEND_FOR_SNAPSHOT_BACKUP = ON
 (MODE = COPY_ONLY)`, which needs SQL Server 2022 or later. It leaves the

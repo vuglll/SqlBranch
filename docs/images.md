@@ -353,6 +353,28 @@ same facts, plus the number of branches.
 | `backupSha256` | The SHA-256 of the backup, computed in the engine; `null` for a URL build |
 | `labels` | Free-form labels, empty for now |
 
+## Images from a branch
+
+`sqlbranch branch snapshot <branch> --as <image>` seals the current data of a
+branch as an image (see [branches.md](branches.md#branch-snapshot)). The image
+gets a new minimal log like any other and keeps the recovery model the branch
+has. Its manifest has `sourceType` "branch", the branch name as
+`sourceDatabase`, empty backup, BACPAC and script fields, and `serviceBroker`
+"disabled".
+
+| Travels with the image | Does not |
+|---|---|
+| All tables and data of the branch, also data loaded after masking | Logins of the engine and their passwords |
+| Database users with their SIDs, roles and grants | Jobs, linked servers and other data in `master` and `msdb` |
+| Password hashes of contained users | Transactions that were open |
+| Deleted rows that are still in the data files | The old log |
+
+> **Warning.** A snapshot is not masked. Data that was added to the branch after
+> the base image was masked is in the image as it is, no post-build scripts run,
+> and rows that were deleted can still be in the files. SqlBranch cannot know
+> whether data is masked. Check what the branch holds before you export the
+> image and hand it on.
+
 ## Listing images
 
 ```

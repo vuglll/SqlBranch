@@ -1,4 +1,4 @@
-# Branches: create, list, conn, reset, remove and prune
+# Branches: create, snapshot, list, conn, reset, remove and prune
 
 A branch is a writable database attached to the engine. Its files are clones of
 an image's files, so changes in a branch never reach the image or another
@@ -32,6 +32,11 @@ sqlbranch branch conn pr-142                            # exit 0
 sqlbranch branch conn pr-142 --quiet                    # exit 0
 sqlbranch branch conn nope                              # exit 1
 sqlbranch branch reset pr-142                           # exit 0
+sqlbranch branch snapshot pr-142 --as pr-seeded         # exit 0
+sqlbranch branch create pr-143 --from pr-seeded         # exit 0
+sqlbranch branch snapshot pr-142 --as pr-seeded         # exit 1
+sqlbranch branch rm pr-143                              # exit 0
+sqlbranch image rm pr-seeded                            # exit 0
 sqlbranch branch reset nope                             # exit 1
 sqlbranch branch rm ../images/shop                      # exit 2
 sqlbranch branch rm bench1                              # exit 0
@@ -50,7 +55,9 @@ is a reserved name, so it exits 2. `branch conn` is the only command that
 prints the engine password. `image rm shop` fails while branches use the image
 (`image_in_use`); after `--force` the list marks `pr-142` as having a removed
 image, and its reset fails because there is nothing to clone (`branch reset`
-exits 1 and the branch is unchanged).
+exits 1 and the branch is unchanged). `branch snapshot` saves the state of
+`pr-142` as the image `pr-seeded`, and `pr-143` starts from it; the second
+snapshot fails because that image name is taken (`image_exists`).
 
 The benchmark setup, also run as written:
 
@@ -171,6 +178,134 @@ in the pool when the create started is never deleted by it.
 A client that is killed in the middle leaves the folder. `branch.json` is
 written before the attach, so a branch that never got its database has a record
 and no database, and `sqlbranch status` reports it as a folder with no database.
+
+## branch snapshot
+
+```
+sqlbranch branch snapshot <branch> --as <image>
+```
+
+Seals the data the branch has now as a new image. The branch stays online with
+its data, and later changes in it do not change the image. To branch from a
+branch, take a snapshot and create from it:
+
+```
+sqlbranch branch snapshot dev1 --as dev1-seeded
+sqlbranch branch create dev2 --from dev1-seeded
+```
+
+The image is like any other: it can be listed, exported, imported and removed,
+and it does not depend on the branch or on the image the branch came from. A
+snapshot never replaces an image; a name that is taken exits 1 `image_exists`.
+It needs SQL Server 2022 or later. What the image holds is in
+[images.md](images.md#images-from-a-branch).
+
+### Writes wait, reads go on
+
+The command pauses the branch's writes while its files are cloned. Connections
+stay open and no transaction is rolled back. A write waits until the pause is
+over, and a client fails if it waits longer than its own command timeout. A
+read goes on, unless it has to write or needs a row that a waiting write has
+locked.
+
+The snapshot holds every transaction whose commit was durable before the pause,
+and nothing of a transaction that was open. It can miss commits made with
+delayed durability shortly before the pause.
+
+On a thin pool the clone takes a moment, and the pause is ended at 30 seconds.
+**In copy mode the files are copied in full and writes wait for all of it.**
+The command says so on standard error before the pause:
+
+```
+Copying 10 GiB. Writes to branch dev1 wait until the copy ends. The copy limit is 1024 s. Clients with a shorter command timeout (often 30 s) can fail.
+```
+
+The copy limit is the size of the files at 10 MiB/s, at least 60 seconds. It is
+not the longest possible pause (see
+[engine.md](engine.md#the-pause-of-a-snapshot)). At the limit the copy is
+discarded and writes go on; a thin pool is the way out. A copy also needs the
+size of the files free in the pool, and every snapshot needs 128 MiB.
+`requireThin` does not apply to a snapshot.
+
+### Output
+
+```
+Image base1 is a snapshot of branch dev1.
+Data added to the branch, masked or not, is now in the image, and no post-build scripts ran.
+Source database: dev1
+Files: 2, 8.49 MiB
+Recovery model: FULL
+Clone mode: thin
+```
+
+With `--format json` the result has the `image` object of `image build`, with
+`sourceType` "branch" and the branch name as `sourceDatabase`, and `branch`
+with the name of the source. `--quiet` prints the image name.
+
+```json
+{
+  "schemaVersion": 1,
+  "command": "branch snapshot",
+  "image": { "name": "base1", "sourceDatabase": "dev1", "sourceType": "branch", "cloneMode": "thin", "version": null },
+  "branch": { "name": "dev1" }
+}
+```
+
+The example leaves out the other fields of `image`, and the fields every
+command has.
+
+### What is refused
+
+Nothing is paused for any of these:
+
+| Case | Error code |
+|---|---|
+| The source is not a branch SqlBranch created | `branch_not_found` |
+| The branch is broken, not ONLINE, read-only or not in MULTI_USER mode | `operation_failed` |
+| Another command is creating, resetting, removing or snapshotting the branch | `operation_failed` |
+| The engine is older than SQL Server 2022 | `unsupported_feature` |
+| A database encryption key (TDE), also one left after TDE was turned off | `unsupported_feature` |
+| A FILESTREAM or memory-optimized filegroup | `unsupported_feature` |
+| A database file that is not in the branch's own data folder | `unsupported_feature` |
+| An enabled server trigger on `ALTER DATABASE`, or a server event notification for it with its queue in the branch | `unsupported_feature` |
+| The image name is taken, or that image is being built or imported | `image_exists` |
+| The pool has no room | `pool_full` |
+
+A pause of the branch that another session holds, or a backup of it that is
+running, exits 1 `operation_failed` too, and is left alone. So does a branch
+whose files change while the snapshot starts; run the command again.
+
+Change data capture and full-text indexes in a snapshot are not tested.
+
+### When a snapshot is cut off
+
+A failed or cancelled (Ctrl+C) snapshot leaves writes going on, and removes what
+it made. A killed client, `engine stop` and a killed engine need no repair of
+the branch either (after `engine start` in the last two cases). What the command
+had made stays: `sqlbranch status` lists a folder `/pool/build/<id>` as
+`build_folder`, and sometimes a database `sqlbranch_build_<id>` as
+`build_database`. Delete them only once `status` lists them as mismatches, not
+while it shows them as in progress:
+
+```
+docker exec sqlbranch-engine rm -rf /pool/build/<id>
+```
+
+A database is dropped with `DROP DATABASE [sqlbranch_build_<id>]` through the
+engine connection, **before** its folder is deleted.
+
+While the client of a snapshot is stopped (not killed), `branch reset` and
+`branch rm` of the branch exit 1 until it goes on or ends. The engine ends the
+pause by itself in that time.
+
+**A blocked pause** is possible in one case: a server trigger or event
+notification that appears between the check and the pause, while the client is
+also stopped, killed or cut off. Writes then stay blocked, and disabling the
+trigger does not free them. There are two ways out: `sqlbranch engine stop` and
+`sqlbranch engine start`, or `KILL` of the session that
+`sys.dm_server_suspend_status` names, after checking that it is a stuck
+SqlBranch snapshot and not a backup. The statements are in
+[engine.md](engine.md#the-pause-of-a-snapshot).
 
 ## branch list
 
