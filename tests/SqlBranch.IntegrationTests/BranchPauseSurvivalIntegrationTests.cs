@@ -24,6 +24,7 @@ public sealed class BranchPauseSurvival2025IntegrationTests(PauseFixture2025 fix
 /// <remarks>
 /// Under x86-64 emulation on a Mac the engine has exited with code 139 in this situation, about 6 to 10 minutes after
 /// its start, when it loaded <c>dbghelp.dll</c>. So the pause lasts until the engine is well past that age.
+/// Native x86-64 Linux passes. A failure on a Mac with code 139 is that known problem of the emulation.
 /// </remarks>
 public abstract class BranchPauseSurvivalIntegrationTests(PauseFixture fixture, ITestOutputHelper output)
 {

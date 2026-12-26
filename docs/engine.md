@@ -344,6 +344,14 @@ act. Ending the client is not enough, and
   A SqlBranch session has `program_name` `sqlbranch`. A backup tool can hold a
   pause too.
 
+**On a Mac with Apple Silicon** the engine runs under x86-64 emulation and has
+crashed (exit code 139) during a pause in some of our test runs. Each time it
+was about 6 to 10 minutes after the engine started, at the moment SQL Server
+loaded its `dbghelp.dll`. A pause that is not running at that moment was not
+affected in our runs. Long pauses meet it more often, so this matters most for
+large branches in copy mode. If it happens, run `sqlbranch engine start`. The
+same test on native x86-64 Linux did not crash.
+
 ## How later commands find the pool
 
 In order: the engine container's labels, `/var/lib/sqlbranch/pool.xfs`, the

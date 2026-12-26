@@ -254,3 +254,30 @@ and its files attached twice, as `b1` and `b2`. The event notification for
 
 In all rounds the containers, the pool files and the empty pool folder of these runs were
 removed. No other container, volume or pool was touched.
+
+## The engine crash during a pause under emulation (2026-12-25 and 26)
+
+On an Apple Silicon Mac, engines exited with code 139 during a pause, 21 to
+26 s after the error log line `Using 'dbghelp.dll' version '4.0.5'`. SQL
+Server's own telemetry session (`SQLServerCEIP`) loads it, about 6 to 10
+minutes after the engine started. It came once per start in runs of up to
+20 minutes.
+
+Engines with a pause running at that moment:
+
+| Host | Pause | Another client calls `xp_msver` | Crashed |
+|---|---|---|---|
+| Mac, emulated | normal | no | 0 of 3 |
+| Mac, emulated | normal | yes | 3 of 5 |
+| Mac, emulated | held by a blocking trigger | one yes, one only SQL Server's own calls | 2 of 2 |
+| Native Linux (GitHub runner), 2022 and 2025, both pools | normal, 12 minutes | yes | 0 of 8 |
+
+- One of the three crashes in the second row has no captured exit code.
+- Two emulated engines without a pause at that moment survived it, and later
+  pauses on two others did too.
+- In the first four Linux runs the test failed after the pause for a reason of
+  its own: its waiting write had a client timeout of 600 s. The engine had
+  answered every call for 722 s. The next four passed and also checked that
+  `dbghelp.dll` was loaded before the end of the pause.
+- Not known: why it crashes, and whether the databases come back clean after
+  this crash. Two attempts to cause it for that check did not crash.

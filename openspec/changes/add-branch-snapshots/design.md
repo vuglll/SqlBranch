@@ -223,6 +223,7 @@ SQL Server gives the same error 5069 for a pause by someone else, a running back
 
 - **Unmasked data** can get into an image that is then exported (D7).
 - **Long pause in copy mode.** 82 s for 6.5 GiB on a Mac. The notice, the copy limit and the documentation say so.
+- **Engine crash under emulation on a Mac.** The engine sometimes exits with code 139 when it loads `dbghelp.dll` during a pause, once per start, about 6 to 10 minutes after it. Native x86-64 Linux did not crash in 8 of 8 runs. It is documented, not prevented: SqlBranch cannot see the moment coming, and a refusal by engine age would block the usual short pause too. Numbers are in the facts note; what a killed engine leaves is covered by task 2.7.
 - **A slow disk** below 10 MiB/s cannot take a snapshot in copy mode. It fails safely, at the limit.
 - **More copy-on-write.** After a clone on a thin pool, the source's next writes to shared blocks need new space, as for any branch.
 
