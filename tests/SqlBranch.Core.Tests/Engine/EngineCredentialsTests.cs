@@ -210,8 +210,16 @@ public sealed class EngineCredentialsTests
         start.ArgumentList.Add(script);
         start.Environment["PATH"] = shims + ":/bin:/usr/bin";
         using var process = Process.Start(start)!;
-        process.StandardInput.Write(input ?? CredentialsFile.Format2("New#Secret2", new UpgradeRecord(DateTimeOffset.UnixEpoch, UpgradeRecord.Running)).ToJson());
-        process.StandardInput.Close();
+        try
+        {
+            process.StandardInput.Write(input ?? CredentialsFile.Format2("New#Secret2", new UpgradeRecord(DateTimeOffset.UnixEpoch, UpgradeRecord.Running)).ToJson());
+            process.StandardInput.Close();
+        }
+        catch (IOException)
+        {
+            // A script that fails at an early step can end before it reads its input. The exit code and the files are what counts.
+        }
+
         process.StandardOutput.ReadToEnd();
         process.StandardError.ReadToEnd();
         process.WaitForExit();
