@@ -765,7 +765,8 @@ internal static partial class ImageCommands
         }
     }
 
-    internal static CommandResult Describe(ImageBuildResult result, BacpacBuildProgress? progress = null)
+    /// <summary>The result of <c>image build</c>, and with <paramref name="branch"/> that of <c>branch snapshot</c>.</summary>
+    internal static CommandResult Describe(ImageBuildResult result, BacpacBuildProgress? progress = null, string? branch = null)
     {
         var manifest = result.Manifest;
         var mode = CloneModeNames.Of(result.Mode);
@@ -773,6 +774,7 @@ internal static partial class ImageCommands
 
         var text = new List<string>
         {
+            branch is not null ? $"Image {manifest.Name} is a snapshot of branch {branch}." :
             manifest.SourceType == "scripts" ? $"Image {manifest.Name} is built from scripts." : $"Image {manifest.Name} is built from {manifest.BacpacFile ?? manifest.BackupUrl ?? manifest.BackupFile}.",
             $"Source database: {manifest.SourceDatabase}",
             $"Files: {manifest.Files.Count.ToString(CultureInfo.InvariantCulture)}, {total}",
@@ -786,6 +788,11 @@ internal static partial class ImageCommands
             text.Add("Branch creation will copy every file in full.");
         }
 
+        if (branch is not null)
+        {
+            text.Insert(1, "Data added to the branch, masked or not, is now in the image, and no post-build scripts ran.");
+        }
+
         text.AddRange(result.ScriptTimes.Select(t => FormattableString.Invariant($"{t.Name}: {t.Duration.TotalMilliseconds:F0} ms")));
         var image = ImageJson(manifest);
         image["version"] = result.Version;
@@ -795,7 +802,12 @@ internal static partial class ImageCommands
         {
             AddBacpacProgress(progress, payload, text);
         }
-        return CommandResult.Success("image build", payload, text, [manifest.Name], result.Warnings);
+        if (branch is not null)
+        {
+            payload["branch"] = new JsonObject { ["name"] = branch };
+        }
+
+        return CommandResult.Success(branch is null ? "image build" : "branch snapshot", payload, text, [manifest.Name], result.Warnings);
     }
 
     private static JsonArray ScriptJson(IReadOnlyList<ScriptFile> files) =>

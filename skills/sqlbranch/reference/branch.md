@@ -12,6 +12,18 @@ sqlbranch branch create agent-run42 --from shop --ephemeral --ttl 1h
 
 **Destroys** nothing
 
+## sqlbranch branch snapshot
+
+Seal the current data of a branch as a new image.
+
+Keep a prepared state, such as seeded test data, to create more branches from it.
+
+```sh
+sqlbranch branch snapshot agent-run42 --as shop-seeded
+```
+
+**Destroys** nothing
+
 ## sqlbranch branch list
 
 List branches, labels and expiry times.
