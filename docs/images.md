@@ -370,7 +370,7 @@ has. Its manifest has `sourceType` "branch", the branch name as
 "parent": { "branch": "dev1", "image": "shop", "imageVersion": "shop@20261201T020000000Z" }
 ```
 
-`imageVersion` is null on a format-1 pool, and when the version the branch was
+`imageVersion` is null for a snapshot made on a format-1 pool, and when the version the branch was
 based on is not known. The parent is information only. A snapshot does not
 count as a use of the parent image, and keeps working when the parent branch or
 image is removed. `image export` and `image import` keep `parent` as it is, also

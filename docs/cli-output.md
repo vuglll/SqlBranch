@@ -133,7 +133,7 @@ and null for the unrecorded broker state.
 Each image in the output of `image build`, `image import`, `image list` and
 `branch snapshot` has `parent`. For an image made by `branch snapshot` it is an
 object with `branch`, `image` and `imageVersion` (null when the version is not
-known, and always on a format-1 pool); for every other image it is null. See
+known, and for a snapshot made on a format-1 pool); for every other image it is null. See
 [images.md](images.md#images-from-a-branch).
 
 For `image build --from-bacpac`, `detachedUsers` lists the names of database users
