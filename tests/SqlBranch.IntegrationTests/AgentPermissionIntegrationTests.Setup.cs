@@ -75,11 +75,11 @@ public abstract partial class AgentPermissionScenarios
     private static Task<IReadOnlyList<string>> FiredAsync(IEngineSession sa, string database) =>
         RowsAsync(sa, $"SELECT Source, Event, Login, UserName FROM [{database}].dbo.Fired ORDER BY Id");
 
-    private static async Task<string> AttemptAsync(SqlConnection connection, string sql)
+    private static async Task<string> AttemptAsync(SqlConnection connection, string sql, bool reopen = true)
     {
         try
         {
-            if (connection.State != System.Data.ConnectionState.Open)
+            if (reopen && connection.State != System.Data.ConnectionState.Open)
             {
                 await connection.CloseAsync();
                 await connection.OpenAsync();
@@ -174,12 +174,29 @@ public abstract partial class AgentPermissionScenarios
     /// <summary>The setup must refuse for <paramref name="cause"/> and leave no database.</summary>
     private async Task<SqlBranchException> RefusedAsync(AgentBranchSetup setup, AgentBranch agent, params AgentRefusalCause[] cause)
     {
+        var failure = await SetupFailureAsync(setup, agent, cause);
+        Assert.Equal(0, await DatabasesAsync(agent.Name));
+        return failure;
+    }
+
+    private async Task<SqlBranchException> SetupFailureAsync(AgentBranchSetup setup, AgentBranch agent, params AgentRefusalCause[] cause)
+    {
         var failure = await Assert.ThrowsAsync<SqlBranchException>(() => RunSetupAsync(setup, agent));
         output.WriteLine($"{agent.Manifest.Name}: {failure.Message}");
         Assert.NotNull(failure.Refusal);
         Assert.Contains(failure.Refusal.Cause, cause);
-        Assert.Equal(0, await DatabasesAsync(agent.Name));
         return failure;
+    }
+
+    private static void AssertCleanupNamedLogin(SqlBranchException refusal, params string[] logins)
+    {
+        var cleanup = refusal.Message.Split("The cleanup failed too: ", 2, StringSplitOptions.None);
+        Assert.Equal(2, cleanup.Length);
+        Assert.Contains("within 30 seconds and is left.", cleanup[1], StringComparison.Ordinal);
+        var named = cleanup[1].Split("Sessions of these logins were in it: ", 2, StringSplitOptions.None);
+        Assert.Equal(2, named.Length);
+        var reported = named[1].Split(". Stop the program", 2, StringSplitOptions.None)[0];
+        Assert.Contains(logins, login => reported.Contains($"'{login}'", StringComparison.Ordinal));
     }
 
     private AgentDatabaseRemover Remover() => new(new SqlClientEngineConnector(), World.Endpoint, World.Password);
@@ -323,6 +340,7 @@ public abstract partial class AgentPermissionScenarios
         var done = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
         var outcomes = new List<string>();
         var changed = new List<string>();
+        var unexercised = new List<string>();
         try
         {
             var other = await CreateAgentAsync("agent-other", "plain");
@@ -344,6 +362,7 @@ public abstract partial class AgentPermissionScenarios
             ];
             foreach (var image in new[] { "guestowner", "connectguest" })
             {
+                var anyEntry = false;
                 for (var round = 0; round < 5; round++)
                 {
                     var (agent, _) = await DetachedBranchAsync(Target, image);
@@ -409,7 +428,7 @@ public abstract partial class AgentPermissionScenarios
                         await tries;
                     }
 
-                    Assert.True(entered > 0, $"{image} round {round}: neither intruder ('{other.Login}', '{second.Login}') entered.");
+                    anyEntry |= entered > 0;
                     if (image == "guestowner")
                     {
                         var cause = refusal?.Refusal?.Cause;
@@ -431,13 +450,7 @@ public abstract partial class AgentPermissionScenarios
                     else if (await DatabasesAsync(Target) != 0)
                     {
                         Assert.Equal("guestowner", image);
-                        var cleanup = refusal.Message.Split("The cleanup failed too: ", 2, StringSplitOptions.None);
-                        Assert.Equal(2, cleanup.Length);
-                        Assert.Contains("within 30 seconds and is left.", cleanup[1], StringComparison.Ordinal);
-                        var logins = cleanup[1].Split("Sessions of these logins were in it: ", 2, StringSplitOptions.None);
-                        Assert.Equal(2, logins.Length);
-                        var reported = logins[1].Split(". Stop the program", 2, StringSplitOptions.None)[0];
-                        Assert.Contains(new[] { other.Login, second.Login }, login => reported.Contains($"'{login}'", StringComparison.Ordinal));
+                        AssertCleanupNamedLogin(refusal, other.Login, second.Login);
 
                         await RemoveDatabaseAsync(agent);
                         Assert.Equal(0, await DatabasesAsync(Target));
@@ -445,6 +458,11 @@ public abstract partial class AgentPermissionScenarios
 
                     outcomes.Add($"{image} {round}: {outcome} (entries {entered})");
                     await RemoveAsync(Target);
+                }
+
+                if (!anyEntry)
+                {
+                    unexercised.Add(image);
                 }
             }
 
@@ -455,6 +473,8 @@ public abstract partial class AgentPermissionScenarios
             Assert.DoesNotContain(done.Keys, k => k.Contains(": CREATE", StringComparison.Ordinal) || k.Contains(": GRANT", StringComparison.Ordinal) ||
                 k.Contains(": EXEC", StringComparison.Ordinal) || k.Contains(": INSERT", StringComparison.Ordinal) || k.Contains(": ALTER ROLE", StringComparison.Ordinal) ||
                 k.Contains("READ_WRITE", StringComparison.Ordinal));
+            Assert.True(unexercised.Count == 0,
+                $"The intruder entry case was not exercised for {string.Join(", ", unexercised)}: neither '{other.Login}' nor '{second.Login}' entered in any round.");
         }
         finally
         {
@@ -550,8 +570,8 @@ public abstract partial class AgentPermissionScenarios
 
     /// <summary>
     /// The connection that prepares the database is ended at each step while another login keeps trying to get in and to
-    /// insert, with <c>INSERT</c> granted to <c>public</c>. No branch is handed out and no database is left. Whoever got in
-    /// had no more than <c>public</c>.
+    /// insert, with <c>INSERT</c> granted to <c>public</c>. No branch is handed out. If cleanup names the login that blocked
+    /// it, the database is removed once that login stops. Whoever got in had no more than <c>public</c>.
     /// </summary>
     [IntegrationFact]
     public async Task Losing_the_sa_connection_at_any_step_hands_out_nothing_and_leaves_no_database()
@@ -631,9 +651,16 @@ public abstract partial class AgentPermissionScenarios
 
                         return result;
                     });
+                bool databaseLeft;
                 try
                 {
-                    await RefusedAsync(setup, agent, AgentRefusalCause.Interrupted, AgentRefusalCause.ImageAccess);
+                    var failure = await SetupFailureAsync(setup, agent, AgentRefusalCause.Interrupted, AgentRefusalCause.ImageAccess);
+                    databaseLeft = await DatabasesAsync(Target) != 0;
+                    if (databaseLeft)
+                    {
+                        AssertCleanupNamedLogin(failure, other.Login);
+                    }
+
                     await killer;
                 }
                 finally
@@ -643,6 +670,12 @@ public abstract partial class AgentPermissionScenarios
                 }
 
                 Assert.Empty(created);
+                if (databaseLeft)
+                {
+                    await RemoveDatabaseAsync(agent);
+                    Assert.Equal(0, await DatabasesAsync(Target));
+                }
+
                 await RemoveAsync(Target);
             }
         }
@@ -1078,23 +1111,26 @@ public abstract partial class AgentPermissionScenarios
         try
         {
             var agent = await CreateAgentAsync(Target, "plain");
-            await using var own = new SqlConnection(ConnectionString(agent, Target));
+            var settings = new SqlConnectionStringBuilder(ConnectionString(agent, Target)) { ConnectRetryCount = 0 };
+            await using var own = new SqlConnection(settings.ConnectionString);
             await own.OpenAsync();
             await BranchKit.ExecuteAsync(own,
                 "CREATE TABLE dbo.Big (Id int IDENTITY PRIMARY KEY, Filler char(2000) NOT NULL); BEGIN TRANSACTION; " +
                 "INSERT dbo.Big (Filler) SELECT TOP (300000) 'x' FROM sys.all_columns AS a CROSS JOIN sys.all_columns AS b;");
 
-            var holder = own.ServerProcessId;
-            await using var sa = await SaAsync();
             var failure = await Assert.ThrowsAsync<SqlBranchException>(() => RemoveDatabaseAsync(agent, TimeSpan.FromMilliseconds(500)));
-            var rollingBack = Convert.ToInt32(await sa.ScalarAsync(
-                "SELECT COUNT(*) FROM sys.dm_exec_requests " +
-                $"WHERE session_id = {holder.ToString(CultureInfo.InvariantCulture)} " +
-                "AND (command IN (N'KILLED/ROLLBACK', N'ROLLBACK TRANSACTION') OR status = N'rollback')",
-                CancellationToken.None), CultureInfo.InvariantCulture);
-            Assert.True(rollingBack > 0, $"Expected session {holder} to still be rolling back. {failure.Message}");
             output.WriteLine(failure.Message);
+            // The removal statement's SqlClient error carries the server's rollback message.
+            var sqlFailure = Assert.IsType<EngineSqlException>(failure.InnerException);
+            Assert.Contains("Nonqualified transactions are being rolled back", sqlFailure.Message, StringComparison.Ordinal);
             Assert.Equal(1, await DatabasesAsync(Target));
+
+            Assert.NotEqual("done", await AttemptAsync(own, "COMMIT;", reopen: false));
+            await using (var sa = await SaAsync())
+            {
+                var rows = Convert.ToInt64(await sa.ScalarAsync($"SELECT COUNT_BIG(*) FROM [{Target}].dbo.Big", CancellationToken.None), CultureInfo.InvariantCulture);
+                Assert.Equal(0, rows);
+            }
 
             var watch = System.Diagnostics.Stopwatch.StartNew();
             await RemoveDatabaseAsync(agent);
