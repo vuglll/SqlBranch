@@ -348,7 +348,7 @@ public abstract class BranchSnapshotIntegrationTests(SnapshotFixture fixture, IT
                 Assert.Null(version);
             }
 
-            var dev = await kit.BranchAsync(version ?? shop);
+            var dev = await kit.BranchAsync(shop);
             await kit.SqlAsync(dev, "INSERT dbo.Item (Id, Name) VALUES (101, N'branch row')");
             var snapshot = kit.SnapshotOk(dev, image);
             Assert.Equal("branch", snapshot.GetProperty("sourceType").GetString());
