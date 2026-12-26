@@ -244,9 +244,10 @@ internal sealed class BranchPause(IEngineConnector connector, TimeProvider clock
 
     private static SqlBranchException Failed(string message) => new(ErrorCodes.OperationFailed, message);
 
-    private static string Recovery(Attempt attempt) => attempt.ControlUnavailable
-        ? "The engine cannot be reached. If it stopped, the pause ended with it and 'sqlbranch engine start' is enough."
-        : string.Create(CultureInfo.InvariantCulture,
+    private static string Recovery(Attempt attempt) =>
+        (attempt.ControlUnavailable
+            ? "The engine cannot be reached. If it stopped, the pause ended with it and 'sqlbranch engine start' is enough. If it still runs: "
+            : string.Empty) + string.Create(CultureInfo.InvariantCulture,
             $"That its session {attempt.Identity.SessionId} ended could not be confirmed, so writes may still wait. See sys.dm_server_suspend_status, then run 'sqlbranch engine stop' and 'sqlbranch engine start', or KILL the session after you checked that it is this one.");
 
     /// <summary>

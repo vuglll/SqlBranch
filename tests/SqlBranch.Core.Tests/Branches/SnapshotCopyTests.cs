@@ -125,7 +125,7 @@ public class SnapshotCopyTests
         }
     }
 
-    [Fact]
+    [UnixFact]
     public async Task A_stop_that_cannot_mark_the_folder_goes_on_and_does_not_confirm_the_end()
     {
         var build = Directory.CreateTempSubdirectory("sqlbranch-stop-");

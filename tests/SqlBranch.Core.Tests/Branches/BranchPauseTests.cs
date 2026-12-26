@@ -586,7 +586,8 @@ public class BranchPauseTests
 
         Assert.Contains("The engine cannot be reached", error.Message, StringComparison.Ordinal);
         Assert.Contains("If it stopped, the pause ended with it and 'sqlbranch engine start' is enough.", error.Message, StringComparison.Ordinal);
-        Assert.DoesNotContain("sqlbranch engine stop", error.Message, StringComparison.Ordinal);
+        Assert.Contains("If it still runs: That its session 57 ended could not be confirmed", error.Message, StringComparison.Ordinal);
+        Assert.Contains("sqlbranch engine stop", error.Message, StringComparison.Ordinal);
     }
 
     [Theory]
