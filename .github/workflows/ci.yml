@@ -40,15 +40,28 @@ jobs:
 
   # The full Docker suite gates releases: it runs on pull requests into main
   # (the dev-to-main release PR) and by hand from the Actions tab on any branch.
-  integration:
+  integration-part:
     needs: build-and-test
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.base_ref == 'main')
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         pool: [loop-xfs, plain]
+        # Three parts of about the same length, by test class. "rest" is all that the other two leave out, so a new
+        # test class always runs. A change of one filter needs the same change in "rest".
+        part: [pause, images, rest]
+        include:
+          - part: pause
+            filter: >-
+              FullyQualifiedName~IntegrationTests.BranchPause|FullyQualifiedName~IntegrationTests.BranchSnapshot
+          - part: images
+            filter: >-
+              FullyQualifiedName~IntegrationTests.Bacpac|FullyQualifiedName~IntegrationTests.Script|FullyQualifiedName~IntegrationTests.Image|FullyQualifiedName~IntegrationTests.Stag
+          - part: rest
+            filter: >-
+              FullyQualifiedName!~IntegrationTests.BranchPause&FullyQualifiedName!~IntegrationTests.BranchSnapshot&FullyQualifiedName!~IntegrationTests.Bacpac&FullyQualifiedName!~IntegrationTests.Script&FullyQualifiedName!~IntegrationTests.Image&FullyQualifiedName!~IntegrationTests.Stag
     env:
       SQLBRANCH_IT: "1"
       SQLBRANCH_IT_IMAGE: ubuntu:24.04
@@ -68,5 +81,25 @@ jobs:
       - name: Build
         run: dotnet build SqlBranch.slnx --configuration Release
 
-      - name: Integration tests (${{ matrix.pool }} pool)
-        run: dotnet test tests/SqlBranch.IntegrationTests --no-build --configuration Release --logger "console;verbosity=normal"
+      - name: Integration tests (${{ matrix.pool }} pool, ${{ matrix.part }})
+        env:
+          FILTER: ${{ matrix.filter }}
+        run: dotnet test tests/SqlBranch.IntegrationTests --no-build --configuration Release --filter "$FILTER" --logger "console;verbosity=normal"
+
+  # The branch rules of main require these two names. A skipped job would count as passed there, so this one always runs
+  # with the parts and fails unless every part of both pools passed.
+  integration:
+    needs: integration-part
+    if: always() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.base_ref == 'main'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      matrix:
+        pool: [loop-xfs, plain]
+    steps:
+      - name: Every part passed
+        env:
+          RESULT: ${{ needs.integration-part.result }}
+        run: |
+          echo "integration parts: $RESULT"
+          test "$RESULT" = success
