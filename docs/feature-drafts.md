@@ -256,8 +256,8 @@ Re-check that `sudo mount -o loop` still works on hosted runners.
 
 **Why.** "Save this state" makes branches feel like git.
 
-**Proposed 2026-12-25** as `openspec/changes/add-branch-snapshots`. That change is now
-the source: `branch snapshot <branch> --as <image>`, and image manifests that record
+**Done.** Built as `add-branch-snapshots`, archived 2026-12-26 in
+`openspec/changes/archive/2026-12-26-add-branch-snapshots`. That change is the source: `branch snapshot <branch> --as <image>`, and image manifests that record
 their parent. Its writes are paused; the branch is not detached. `--from-branch`
 moved to the next draft.
 
@@ -309,7 +309,7 @@ the image later.
 - A source whose image was removed can still be copied; `branch reset` of the copy then
   fails with `image_not_found`.
 
-**Needs first.** `add-branch-snapshots` archived (the pause and its checks).
+**Needs first.** `add-branch-snapshots` archived (2026-12-26); it has the pause and its checks.
 
 **Verify before proposing.** That a one-step command is still wanted once snapshots are
 in use. How 0.2.3 treats a record with `baseCreatedAt`.
@@ -561,7 +561,7 @@ folder behind, and report `operation_failed`.
 **Behavior sketch.** Use the new connection and the free-space check for every
 source of an image.
 
-**Needs first.** `add-branch-snapshots` archived.
+**Needs first.** `add-branch-snapshots` archived (2026-12-26).
 
 **Verify before proposing.** Whether a restore on a full pool can fail this way;
 none has been seen.
@@ -575,7 +575,7 @@ can delay the resumption of writes by about 10 seconds.
 **Behavior sketch.** Let the release run without waiting behind the second
 read or sharing the connection with it.
 
-**Needs first.** `add-branch-snapshots` archived.
+**Needs first.** `add-branch-snapshots` archived (2026-12-26).
 
 **Verify before proposing.** Cancel during the second check and measure the
 time until a waiting write resumes.
@@ -589,7 +589,7 @@ leave a published image with incomplete files.
 **Behavior sketch.** Sync the data files before publishing the image. Treat a
 failed sync as a build or import failure.
 
-**Needs first.** `add-branch-snapshots` archived.
+**Needs first.** `add-branch-snapshots` archived (2026-12-26).
 
 **Verify before proposing.** Check the required sync ordering for data files
 and publication on each pool backend.
