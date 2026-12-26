@@ -58,6 +58,49 @@ public class ImageBuildSnapshotTests
         Assert.False(_world.Ran("rm -rf '/pool/images/base1'"));
     }
 
+    private sealed class PublicationClock : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => new(2026, 12, 26, 10, 0, 0, TimeSpan.Zero);
+    }
+
+    [Theory]
+    [InlineData(1, null)]
+    [InlineData(2, "base1@20261226T100000000Z")]
+    public async Task The_version_of_a_snapshot_depends_on_the_pool_format(int format, string? version)
+    {
+        if (format == 2)
+        {
+            Format2Pool.Apply(_world.World.World);
+        }
+
+        var result = await _world.SnapshotAsync(_world.Builder(time: new PublicationClock()));
+
+        Assert.Equal(version, result.Version);
+    }
+
+    [Fact]
+    public async Task Prune_skips_an_expired_branch_while_it_is_snapshotted()
+    {
+        _world.Connector.TrackSessionLocks = true;
+        _world.World.Records["dev1"] = (_world.World.RecordOf("dev1") with
+        {
+            Ephemeral = true,
+            ExpiresAt = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero),
+        }).ToJson();
+        (int Exit, string Out, string Err) prune = default;
+        _world.Copy = () =>
+        {
+            prune = _world.World.Run("branch", "prune", "--format", "json");
+            return FakeContainerRuntime.Ok();
+        };
+
+        await _world.SnapshotAsync();
+
+        Assert.Equal(0, prune.Exit);
+        using var json = System.Text.Json.JsonDocument.Parse(prune.Out!);
+        Assert.Equal("dev1", Assert.Single(json.RootElement.GetProperty("skipped").EnumerateArray()).GetString());
+    }
+
     [Fact]
     public async Task Every_file_is_named_at_the_first_attach_logs_too()
     {
