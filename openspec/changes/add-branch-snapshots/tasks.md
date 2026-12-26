@@ -32,7 +32,7 @@ Group 1 is the first pull request. It has no command yet. Groups 2 and 3 are the
 
 ## 4. Integration checks
 
-- [ ] 4.1 Run the full suite with `SQLBRANCH_IT=1` on native x86-64 Linux with `loop-xfs` and with `plain`, on pool formats 1 and 2, and on Docker Desktop. Verify: green, with skips listed in the facts note.
-- [ ] 4.2 On a thin pool, snapshot a branch of the 50 GB bench image under load. Verify: the length of the pause and the total time are in the facts note, and no connection was dropped.
-- [ ] 4.3 List and branch from a snapshot with the released 0.2.3 tool on a format-1 pool. Verify: exit code 0, result in the facts note.
-- [ ] 4.4 Clean build with warnings as errors, all unit tests green, and `openspec validate add-branch-snapshots --strict` passes. Verify: commands and results recorded.
+- [x] 4.1 Run the full suite with `SQLBRANCH_IT=1` on native x86-64 Linux with `loop-xfs` and with `plain`, on pool formats 1 and 2, and on Docker Desktop. Verify: green, with skips listed in the facts note.
+- [x] 4.2 On a thin pool, snapshot a branch of the 50 GB bench image under load. Verify: the length of the pause and the total time are in the facts note, and no connection was dropped.
+- [x] 4.3 List and branch from a snapshot with the released 0.2.3 tool on a format-1 pool. Verify: exit code 0, result in the facts note.
+- [x] 4.4 Clean build with warnings as errors, all unit tests green, and `openspec validate add-branch-snapshots --strict` passes. Verify: commands and results recorded.
