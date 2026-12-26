@@ -120,6 +120,54 @@ internal sealed partial class FakeEngineConnector : IEngineConnector
 
     public Func<string, IReadOnlyList<object?[]>>? QueryHandler { get; set; }
 
+    /// <summary>
+    /// A scalar query or lock release that does not answer at once: when it returns a task, the statement is that task.
+    /// </summary>
+    public Func<string, Task<object?>?>? Stall { get; set; }
+
+    /// <summary>Runs when a pause session is disposed.</summary>
+    public Func<ValueTask>? OnPauseDispose { get; set; }
+
+    /// <summary>What <c>sp_releaseapplock</c> returns.</summary>
+    public int ReleaseResult { get; set; }
+
+    /// <summary>The identity of the next pause session.</summary>
+    public PauseSessionId PauseIdentity { get; set; } = new(57, "2026-12-25 10:00:00.000");
+
+    /// <summary>
+    /// Answers the batch of a pause session with the task the real connector would give: its result is the message
+    /// that ended the session, as the engine words it, or null for a lost connection.
+    /// </summary>
+    public Func<string, Task<string?>>? PauseBatch { get; set; }
+
+    public int PauseSessionsOpened { get; private set; }
+
+    public int PauseSessionsDisposed { get; private set; }
+
+    public Task<IEnginePauseSession> ConnectPauseAsync(EngineEndpoint endpoint, string password, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        PauseSessionsOpened++;
+        return Task.FromResult<IEnginePauseSession>(new PauseSession(this));
+    }
+
+    private sealed class PauseSession(FakeEngineConnector owner) : IEnginePauseSession
+    {
+        public Task<PauseSessionId> IdentifyAsync(CancellationToken cancellationToken) => Task.FromResult(owner.PauseIdentity);
+
+        public Task<string?> RunToEndAsync(string sql)
+        {
+            owner.Statements.Add(sql);
+            return owner.PauseBatch!(sql);
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            owner.PauseSessionsDisposed++;
+            return owner.OnPauseDispose?.Invoke() ?? ValueTask.CompletedTask;
+        }
+    }
+
     public Task<IEngineSession> ConnectLoginAsync(EngineEndpoint endpoint, string login, string password, string database, CancellationToken cancellationToken)
     {
         Assert.Equal(database, login);
@@ -149,6 +197,11 @@ internal sealed partial class FakeEngineConnector : IEngineConnector
         {
             owner.Statements.Add(sql);
             owner.Parameters.Add(new Dictionary<string, object?>(parameters));
+            if (owner.Stall?.Invoke(sql) is { } stalled)
+            {
+                return stalled;
+            }
+
             if (sql.Contains("APPLOCK_TEST", StringComparison.Ordinal))
             {
                 // Looks at the lock and never takes it: 1 when it could be granted, 0 when another session holds it.
@@ -166,7 +219,7 @@ internal sealed partial class FakeEngineConnector : IEngineConnector
                 {
                     owner.HeldLocks.Remove(resource);
                 }
-                return Task.FromResult<object?>(0);
+                return Task.FromResult<object?>(owner.ReleaseResult);
             }
 
             if (sql.Contains("sp_getapplock", StringComparison.Ordinal))

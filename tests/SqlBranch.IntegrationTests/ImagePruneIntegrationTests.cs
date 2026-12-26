@@ -395,6 +395,9 @@ public sealed class ImagePruneIntegrationTests(ImageEngineFixture fixture, ITest
         public Task<IEngineSession> ConnectLoginAsync(EngineEndpoint endpoint, string login, string password, string database, CancellationToken cancellationToken) =>
             _inner.ConnectLoginAsync(endpoint, login, password, database, cancellationToken);
 
+        public Task<IEnginePauseSession> ConnectPauseAsync(EngineEndpoint endpoint, string password, CancellationToken cancellationToken) =>
+            _inner.ConnectPauseAsync(endpoint, password, cancellationToken);
+
         private sealed class Session(IEngineSession inner) : Forwarding(inner)
         {
             public override Task ExecuteAsync(string sql, CancellationToken cancellationToken) =>
@@ -417,6 +420,9 @@ public sealed class ImagePruneIntegrationTests(ImageEngineFixture fixture, ITest
 
         public Task<IEngineSession> ConnectLoginAsync(EngineEndpoint endpoint, string login, string password, string database, CancellationToken cancellationToken) =>
             _inner.ConnectLoginAsync(endpoint, login, password, database, cancellationToken);
+
+        public Task<IEnginePauseSession> ConnectPauseAsync(EngineEndpoint endpoint, string password, CancellationToken cancellationToken) =>
+            _inner.ConnectPauseAsync(endpoint, password, cancellationToken);
 
         private sealed class Session(IEngineSession inner, HoldTimer owner) : Forwarding(inner)
         {

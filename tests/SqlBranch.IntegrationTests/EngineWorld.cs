@@ -199,12 +199,20 @@ public sealed class EngineWorld : IAsyncDisposable
     internal CliProcess StartCliInterruptible(IReadOnlyDictionary<string, string> overrides, params string[] args) =>
         Start(interruptible: true, args, overrides);
 
-    private CliProcess Start(bool interruptible, string[] args, IReadOnlyDictionary<string, string>? overrides = null)
+    /// <summary>
+    /// Like <see cref="StartCli"/>, for a test that sends SIGSTOP (Linux and macOS). The tool is started by a shell, so it is
+    /// not a child of the test process: on macOS a .NET process that has a stopped child spins in its own child reaping and
+    /// never sees another child end.
+    /// </summary>
+    public CliProcess StartCliStoppable(params string[] args) => Start(interruptible: false, args, stoppable: true);
+
+    private CliProcess Start(bool interruptible, string[] args, IReadOnlyDictionary<string, string>? overrides = null, bool stoppable = false)
     {
         var baseDirectory = AppContext.BaseDirectory.Replace("SqlBranch.IntegrationTests", "SqlBranch.CliHarness", StringComparison.Ordinal);
         var dll = System.IO.Path.Combine(baseDirectory, "SqlBranch.CliHarness.dll");
         Assert.True(File.Exists(dll), $"The harness is not built: {dll}");
-        var info = new ProcessStartInfo(interruptible ? "perl" : "dotnet")
+        var pidFile = stoppable ? System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"sqlbranch-it-pid-{DockerHost.NewId()}") : null;
+        var info = new ProcessStartInfo(pidFile is not null ? "sh" : interruptible ? "perl" : "dotnet")
         {
             RedirectStandardOutput = true,
             RedirectStandardError = true,
@@ -216,6 +224,13 @@ public sealed class EngineWorld : IAsyncDisposable
             info.ArgumentList.Add("-e");
             info.ArgumentList.Add("$SIG{INT} = 'DEFAULT'; exec @ARGV or die \"exec failed: $!\"");
             info.ArgumentList.Add("dotnet");
+        }
+
+        if (pidFile is not null)
+        {
+            info.ArgumentList.Add("-c");
+            info.ArgumentList.Add("dotnet \"$@\" & echo $! > \"$0\"; wait $!");
+            info.ArgumentList.Add(pidFile);
         }
 
         info.ArgumentList.Add(dll);
@@ -241,7 +256,7 @@ public sealed class EngineWorld : IAsyncDisposable
             }
         }
 
-        return new CliProcess(Process.Start(info)!);
+        return new CliProcess(Process.Start(info)!, pidFile);
     }
 
     /// <summary>The pool the lookup of the tool finds for this world, for tests that build the objects of the tool directly.</summary>
@@ -325,10 +340,12 @@ public sealed class CliProcess : IDisposable
     private readonly Process _process;
     private readonly Task<string> _out;
     private readonly Task<string> _err;
+    private readonly string? _pidFile;
     private bool _disposed;
 
-    public CliProcess(Process process)
+    public CliProcess(Process process, string? pidFile = null)
     {
+        _pidFile = pidFile;
         _process = process;
         _process.StandardInput.Close();
         _out = _process.StandardOutput.ReadToEndAsync();
@@ -344,11 +361,31 @@ public sealed class CliProcess : IDisposable
         kill!.WaitForExit();
     }
 
+    /// <summary>Sends a signal by name, such as <c>STOP</c> or <c>CONT</c> (Linux and macOS).</summary>
+    public void Signal(string name)
+    {
+        var id = _pidFile is null ? _process.Id.ToString(System.Globalization.CultureInfo.InvariantCulture) : File.ReadAllText(_pidFile).Trim();
+        using var kill = Process.Start(new ProcessStartInfo("kill") { ArgumentList = { "-" + name, id }, UseShellExecute = false });
+        kill!.WaitForExit();
+        // A test that believes it stopped a client, and did not, would pass for the wrong reason.
+        Assert.True(kill.ExitCode == 0, $"kill -{name} {id} exited {kill.ExitCode}.");
+    }
+
     /// <summary>Ends the process at once, as a crash or a closed terminal would.</summary>
     public void Kill() => _process.Kill(entireProcessTree: true);
 
     /// <summary>Ends the tool's own process only, as a crash would: the programs it started keep running.</summary>
-    public void KillClientOnly() => _process.Kill(entireProcessTree: false);
+    public void KillClientOnly()
+    {
+        if (_pidFile is null)
+        {
+            _process.Kill(entireProcessTree: false);
+        }
+        else
+        {
+            Signal("KILL");
+        }
+    }
 
     public async Task<(int Exit, string Out, string Err)> WaitAsync(TimeSpan timeout)
     {
@@ -371,6 +408,10 @@ public sealed class CliProcess : IDisposable
         }
 
         _process.Dispose();
+        if (_pidFile is not null)
+        {
+            File.Delete(_pidFile);
+        }
     }
 }
 
