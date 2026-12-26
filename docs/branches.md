@@ -205,8 +205,8 @@ It needs SQL Server 2022 or later. What the image holds is in
 The command pauses the branch's writes while its files are cloned. Connections
 stay open and no transaction is rolled back. A write waits until the pause is
 over, and a client fails if it waits longer than its own command timeout. A
-read goes on, unless it has to write or needs a row that a waiting write has
-locked.
+read goes on, unless it has to write (also to create or update statistics) or
+needs a row that a waiting write has locked.
 
 The snapshot holds every transaction whose commit was durable before the pause,
 and nothing of a transaction that was open. It can miss commits made with
@@ -234,7 +234,7 @@ Image base1 is a snapshot of branch dev1.
 Data added to the branch, masked or not, is now in the image, and no post-build scripts ran.
 Source database: dev1
 Files: 2, 8.49 MiB
-Recovery model: FULL
+Recovery model: SIMPLE
 Clone mode: thin
 ```
 
