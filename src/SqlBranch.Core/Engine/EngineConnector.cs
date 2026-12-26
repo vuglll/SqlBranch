@@ -94,6 +94,27 @@ public sealed class EngineSqlException : Exception
     public bool Has(int number) => Numbers.Contains(number);
 }
 
+/// <summary>Which session of the engine a pause session is. SQL Server uses session ids again, so the login time goes with it.</summary>
+public sealed record PauseSessionId(int SessionId, string LoginTime);
+
+/// <summary>
+/// The session that pauses the writes of a database for a snapshot (design D2). It is used for one batch only, which
+/// ends the session itself. The batch has no time limit and cannot be cancelled: a cancel would stop the batch and
+/// leave the session open with the pause.
+/// </summary>
+public interface IEnginePauseSession : IAsyncDisposable
+{
+    /// <summary>Reads the id and login time of this session.</summary>
+    Task<PauseSessionId> IdentifyAsync(CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Runs the batch and waits until it ends. Returns the message of the <c>RAISERROR</c> of severity 20 or above that
+    /// ended the session, or null when the session ended without one: the connection was lost, the session was killed,
+    /// or the batch returned. A SQL Server error that left the session open is thrown as <see cref="EngineSqlException"/>.
+    /// </summary>
+    Task<string?> RunToEndAsync(string sql);
+}
+
 /// <summary>Opens sessions as <c>sa</c>. Unit tests use a fake; the real one is <see cref="SqlClientEngineConnector"/>.</summary>
 public interface IEngineConnector
 {
@@ -108,6 +129,9 @@ public interface IEngineConnector
 
     internal Task<IEngineSession> ConnectKeptLoginAsync(EngineEndpoint endpoint, string login, string password, string database, CancellationToken cancellationToken) =>
         ConnectLoginAsync(endpoint, login, password, database, cancellationToken);
+
+    /// <summary>Opens a pause session in <c>master</c>: not pooled, and never reconnected behind the caller's back.</summary>
+    Task<IEnginePauseSession> ConnectPauseAsync(EngineEndpoint endpoint, string password, CancellationToken cancellationToken);
 }
 
 /// <summary>The connector over Microsoft.Data.SqlClient. The password goes into the connection, never onto a command line.</summary>
@@ -119,14 +143,31 @@ public sealed class SqlClientEngineConnector : IEngineConnector
         ConnectLoginAsync(endpoint, "sa", password, "master", cancellationToken);
 
     public Task<IEngineSession> ConnectLoginAsync(EngineEndpoint endpoint, string login, string password, string database, CancellationToken cancellationToken) =>
-        OpenAsync(ConnectionSettings(endpoint, login, password, database, keepSession: false), cancellationToken);
+        OpenSessionAsync(ConnectionSettings(endpoint, login, password, database, keepSession: false), cancellationToken);
 
     Task<IEngineSession> IEngineConnector.ConnectKeptAsync(EngineEndpoint endpoint, string password, CancellationToken cancellationToken) =>
-        OpenAsync(ConnectionSettings(endpoint, "sa", password, "master", keepSession: true), cancellationToken);
+        OpenSessionAsync(ConnectionSettings(endpoint, "sa", password, "master", keepSession: true), cancellationToken);
 
     Task<IEngineSession> IEngineConnector.ConnectKeptLoginAsync(
         EngineEndpoint endpoint, string login, string password, string database, CancellationToken cancellationToken) =>
-        OpenAsync(ConnectionSettings(endpoint, login, password, database, keepSession: true), cancellationToken);
+        OpenSessionAsync(ConnectionSettings(endpoint, login, password, database, keepSession: true), cancellationToken);
+
+    public async Task<IEnginePauseSession> ConnectPauseAsync(EngineEndpoint endpoint, string password, CancellationToken cancellationToken) =>
+        new PauseSession(await OpenAsync(PauseConnectionString(endpoint, password), cancellationToken).ConfigureAwait(false));
+
+    /// <summary>
+    /// The connection of a pause session. It is not pooled, so disposing it ends the engine session and with it the
+    /// pause, and it never reconnects: a new connection would be a session that holds no pause.
+    /// </summary>
+    internal static string PauseConnectionString(EngineEndpoint endpoint, string password) =>
+        ConnectionSettings(endpoint, "sa", password, "master", keepSession: true).ConnectionString;
+
+    /// <summary>The command of the pause batch: no time limit, the engine ends it.</summary>
+    internal static SqlCommand PauseCommand(string sql, SqlConnection? connection) => new(sql, connection) { CommandTimeout = 0 };
+
+    /// <summary>The message of the <c>RAISERROR</c> (error 50000) of severity 20 or above, which is how the pause batch answers.</summary>
+    internal static string? EndingMessage(IEnumerable<(int Number, byte Class, string Message)> errors) =>
+        errors.Where(e => e.Number == 50000 && e.Class >= 20).Select(e => e.Message).FirstOrDefault();
 
     internal static SqlConnectionStringBuilder ConnectionSettings(EngineEndpoint endpoint, string login, string password, string database, bool keepSession)
     {
@@ -152,9 +193,12 @@ public sealed class SqlClientEngineConnector : IEngineConnector
         return builder;
     }
 
-    private static async Task<IEngineSession> OpenAsync(SqlConnectionStringBuilder builder, CancellationToken cancellationToken)
+    private static async Task<IEngineSession> OpenSessionAsync(SqlConnectionStringBuilder settings, CancellationToken cancellationToken) =>
+        new Session(await OpenAsync(settings.ConnectionString, cancellationToken).ConfigureAwait(false));
+
+    private static async Task<SqlConnection> OpenAsync(string connectionString, CancellationToken cancellationToken)
     {
-        var connection = new SqlConnection(builder.ConnectionString);
+        var connection = new SqlConnection(connectionString);
         try
         {
             await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
@@ -165,7 +209,52 @@ public sealed class SqlClientEngineConnector : IEngineConnector
             throw;
         }
 
-        return new Session(connection);
+        return connection;
+    }
+
+    private sealed class PauseSession(SqlConnection connection) : IEnginePauseSession
+    {
+        public async Task<PauseSessionId> IdentifyAsync(CancellationToken cancellationToken)
+        {
+            try
+            {
+                await using var command = new SqlCommand(
+                    "SELECT session_id, CONVERT(varchar(27), login_time, 121) FROM sys.dm_exec_sessions WHERE session_id = @@SPID;", connection);
+                await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+                await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+                return new PauseSessionId(reader.GetInt16(0), reader.GetString(1));
+            }
+            catch (SqlException ex)
+            {
+                throw EngineSqlException.From(ex);
+            }
+        }
+
+        public async Task<string?> RunToEndAsync(string sql)
+        {
+            try
+            {
+                await using var command = PauseCommand(sql, connection);
+                await command.ExecuteNonQueryAsync(CancellationToken.None).ConfigureAwait(false);
+                return null;
+            }
+            catch (SqlException ex)
+            {
+                if (EndingMessage(ex.Errors.Cast<SqlError>().Select(e => (e.Number, e.Class, e.Message))) is { } message)
+                {
+                    return message;
+                }
+
+                if (ex.Class >= 20)
+                {
+                    return null;
+                }
+
+                throw EngineSqlException.From(ex);
+            }
+        }
+
+        public ValueTask DisposeAsync() => connection.DisposeAsync();
     }
 
     private sealed class Session(SqlConnection connection) : IEngineSession

@@ -1,8 +1,9 @@
 using System.Globalization;
 using SqlBranch.Cli;
+using SqlBranch.Core;
 using SqlBranch.Core.Branches;
-using SqlBranch.Core.Configuration;
 using SqlBranch.Core.Engine;
+using SqlBranch.Core.Configuration;
 using SqlBranch.Testing;
 using SqlBranch.Core.Pools;
 using SqlBranch.Core.Containers;
@@ -67,6 +68,36 @@ if (args is ["agent-setup", var branch, var manifestPath, var step, var stepRead
     return 0;
 }
 
+// A test of a snapshot names a path in the engine container: the copy then writes "<path>.ready" and waits for "<path>",
+// for at most two minutes, so that the test can act while the branch is paused.
+if (Environment.GetEnvironmentVariable("SQLBRANCH_HARNESS_COPY_GATE") is { Length: > 0 } copyGate)
+{
+    services = services with { Runtime = new DockerRuntime(new GatedCopyRunner(copyGate), redactor) };
+}
+
+// The pause of a snapshot (design D2) with a plain cp, for a client that a test stops or kills: no command takes a
+// snapshot yet. After the copy the program keeps the pause for the given seconds, so the test can act during it.
+if (args is ["pause-probe", var database, var limitSeconds, var holdSeconds])
+{
+    var endpoint = EngineEndpoint.Loopback(int.Parse(Required("SQLBRANCH_PORT"), CultureInfo.InvariantCulture));
+    var password = Required("SQLBRANCH_SA_PASSWORD");
+    await using var main = await services.Connector.ConnectAsync(endpoint, password, CancellationToken.None);
+    var request = new PauseRequest(database, Guid.NewGuid().ToString("N")[..8], 0, CloneMode.Thin,
+        TimeSpan.FromSeconds(int.Parse(limitSeconds, CultureInfo.InvariantCulture)));
+    var copy = new ProbeCopy(services.Runtime, engine, database, TimeSpan.FromSeconds(int.Parse(holdSeconds, CultureInfo.InvariantCulture)));
+    try
+    {
+        await new BranchPause(services.Connector, TimeProvider.System)
+            .RunAsync(main, endpoint, password, request, copy, _ => Task.FromResult(false), CancellationToken.None);
+        Console.WriteLine("held");
+        return 0;
+    }
+    catch (SqlBranchException ex)
+    {
+        Console.WriteLine(ex.Message);
+        return 1;
+    }
+}
 if (args is ["fixture-create", var image])
 {
     var sources = new SettingsSources { WorkingDirectory = services.WorkingDirectory, HomeDirectory = home, Environment = services.Environment };
@@ -142,6 +173,36 @@ sealed class PausedDownloadSource(IBacpacReadSource inner, string ready) : IBacp
         public override void SetLength(long value) => throw new NotSupportedException();
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
+}
+
+sealed class ProbeCopy(IContainerRuntime runtime, string engine, string database, TimeSpan hold) : IPauseCopy
+{
+    public async Task<int> RunAsync(CancellationToken cancellationToken)
+    {
+        var result = await runtime.ExecAsync(engine,
+            ["sh", "-c", "mkdir -p \"/tmp/probe-$1\" && cp /var/opt/mssql/data/\"$1\"* \"/tmp/probe-$1/\"", "sh", database], cancellationToken);
+        await Task.Delay(hold, cancellationToken);
+        return result.ExitCode;
+    }
+
+    public Task StopAsync() => Task.CompletedTask;
+}
+
+sealed class GatedCopyRunner(string gate) : IProcessRunner
+{
+    private readonly SystemProcessRunner _inner = new();
+
+    public Task<ProcessOutput> RunAsync(string fileName, IReadOnlyList<string> arguments, IReadOnlyDictionary<string, string>? environment,
+        CancellationToken cancellationToken, string? standardInput = null) =>
+        _inner.RunAsync(fileName, [.. arguments.Select(Gate)], environment, cancellationToken, standardInput);
+
+    public IStreamingProcess Start(string fileName, IReadOnlyList<string> arguments, IReadOnlyDictionary<string, string>? environment,
+        StreamDirection direction, CancellationToken cancellationToken) =>
+        _inner.Start(fileName, arguments, environment, direction, cancellationToken);
+
+    private string Gate(string argument) => !argument.StartsWith("echo $$ > ", StringComparison.Ordinal) ? argument : argument.Replace(
+        "shift && ", $"shift && touch '{gate}.ready' && n=0 && while [ ! -e '{gate}' ] && [ $n -lt 600 ]; do sleep 0.2; n=$((n+1)); done && ",
+        StringComparison.Ordinal);
 }
 
 sealed class PausedPublicationRunner(string ready) : IProcessRunner

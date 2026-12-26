@@ -154,10 +154,15 @@ internal sealed class BranchEngine : IAsyncDisposable
     /// database without one (a system database, an image build, a database a user made) is not a branch and is never touched.
     /// The record is null when the file is there but cannot be read.
     /// </summary>
-    public async Task<(bool Exists, BranchRecord? Record)> ReadRecordAsync(string name, CancellationToken cancellationToken)
+    public Task<(bool Exists, BranchRecord? Record)> ReadRecordAsync(string name, CancellationToken cancellationToken) =>
+        ReadRecordAsync(_runtime, _engineName, name, cancellationToken);
+
+    /// <summary>Like <see cref="ReadRecordAsync(string, CancellationToken)"/>, for a command that has a session of its own.</summary>
+    internal static async Task<(bool Exists, BranchRecord? Record)> ReadRecordAsync(
+        IContainerRuntime runtime, string engineName, string name, CancellationToken cancellationToken)
     {
         var json = Quoting.Shell(BranchPaths.Json(name));
-        var output = await ShellAsync($"if [ -f {json} ]; then echo {RecordTag}$(base64 -w0 {json}); else echo {RecordTag}none; fi", "reading branch.json", cancellationToken).ConfigureAwait(false);
+        var output = await EngineShell.RunAsync(runtime, engineName, $"if [ -f {json} ]; then echo {RecordTag}$(base64 -w0 {json}); else echo {RecordTag}none; fi", "reading branch.json", cancellationToken).ConfigureAwait(false);
         var value = output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .FirstOrDefault(l => l.StartsWith(RecordTag, StringComparison.Ordinal))?[RecordTag.Length..];
         if (value is null or "none")

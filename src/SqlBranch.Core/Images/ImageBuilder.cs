@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Text.RegularExpressions;
+using SqlBranch.Core.Branches;
 using SqlBranch.Core.Configuration;
 using SqlBranch.Core.Containers;
 using SqlBranch.Core.Engine;
@@ -19,6 +20,9 @@ public enum ImageSource
 
     /// <summary>A backup the engine reads from an <c>https://</c> or <c>s3://</c> URL (design D2).</summary>
     Url,
+
+    /// <summary>The current state of a branch, for <c>branch snapshot</c>.</summary>
+    Branch,
 }
 
 /// <summary>What <c>image build</c> is asked to do. The client has already checked the file.</summary>
@@ -46,6 +50,13 @@ public sealed record ImageBuildRequest(
 
     /// <summary>The storage secret of a URL build; it goes into one engine credential and nowhere else.</summary>
     public StorageSecrets? Secrets { get; init; }
+
+    /// <summary>The branch a snapshot is made of; null for a build. Then there is no backup, no script and no replacement.</summary>
+    public string? Branch { get; init; }
+
+    /// <summary>The request of <c>branch snapshot</c>: the image keeps the recovery model the branch has.</summary>
+    public static ImageBuildRequest Snapshot(string branch, string image) =>
+        new(image, string.Empty, 0, KeepRecoveryModel: true) { Branch = branch };
 }
 
 /// <summary>A finished build.</summary>
@@ -64,7 +75,12 @@ public sealed record ImageBuildResult(ImageManifest Manifest, CloneMode Mode)
 public sealed class BuildCancelledException : OperationCanceledException
 {
     public BuildCancelledException(IReadOnlyList<string> leftovers, CancellationToken token)
-        : base($"The build was cancelled, but its cleanup could not remove {string.Join(" and ", leftovers)}. 'sqlbranch status' lists what is left.", token)
+        : this($"The build was cancelled, but its cleanup could not remove {string.Join(" and ", leftovers)}. 'sqlbranch status' lists what is left.", leftovers, token)
+    {
+    }
+
+    internal BuildCancelledException(string message, IReadOnlyList<string> leftovers, CancellationToken token)
+        : base(message, token)
     {
         Leftovers = leftovers;
     }
@@ -88,6 +104,7 @@ public sealed partial class ImageBuilder
         ImageSource.Backup => ["check-name", "check-backup-space", "stage", "inspect", "check-restore-space", "restore", .. SealSteps],
         ImageSource.Scripts => ["check-name", "check-scripts", "create-database", "run-scripts", .. SealSteps],
         ImageSource.Url => ["check-name", "check-source", "build-folder", "credential", "inspect", "check-restore-space", "restore", "drop-credential", .. SealSteps],
+        ImageSource.Branch => ["check-name", "check-branch", "check-space", "build-folder", "clone", "attach", .. SealSteps],
         _ => throw new ArgumentOutOfRangeException(nameof(source)),
     };
 
@@ -198,6 +215,18 @@ public sealed partial class ImageBuilder
         /// <summary>The seal of this build; it knows whether this build made <c>/pool/images/&lt;name&gt;</c>, so only this build removes it on failure.</summary>
         public ImageSealer? Sealer { get; set; }
 
+        /// <summary>The copy of a snapshot's files; cleanup sees that it has ended before the build folder goes.</summary>
+        public SnapshotCopy? Copy { get; set; }
+
+        public CloneMode? SnapshotMode { get; set; }
+
+        public ImageParent? Parent { get; set; }
+
+        public string? SnapshotCleanupNote { get; set; }
+
+        /// <summary>The file name of the log of the branch a snapshot is made of; the image's log keeps it.</summary>
+        public string? SourceLogFile { get; set; }
+
         /// <summary>Restored file name in the build folder, by logical name.</summary>
         public Dictionary<string, string> RestoredNames { get; } = new(StringComparer.Ordinal);
 
@@ -248,6 +277,10 @@ public sealed partial class ImageBuilder
         ArgumentNullException.ThrowIfNull(pool);
         ArgumentNullException.ThrowIfNull(request);
         NameRules.ValidateImage(request.Name);
+        if (request.Branch is not null)
+        {
+            NameRules.ValidateBranch(request.Branch);
+        }
 
         var engine = pool.Engine ?? throw new SqlBranchException(ErrorCodes.NotInitialized,
             $"The pool {pool.Location} exists but the engine container does not. Run 'sqlbranch init' to create the engine again.");
@@ -284,6 +317,13 @@ public sealed partial class ImageBuilder
         {
             throw new SqlBranchException(ErrorCodes.ImageExists,
                 $"Another build of the image '{request.Name}' is running. Wait for it to finish, or choose another name.");
+        }
+
+        // A reset, a removal or another snapshot of the source meets this lock and fails at once (design D5).
+        if (request.Branch is { } source && !await EngineLocks.TryTakeAsync(session, EngineLocks.Branch(source), cancellationToken).ConfigureAwait(false))
+        {
+            throw new SqlBranchException(ErrorCodes.OperationFailed,
+                $"Another command is creating, resetting, removing or snapshotting the branch '{source}'. Wait for it to finish, then run the command again.");
         }
 
         // The format may have changed since the first read (design D8); act on what it is now.
@@ -326,7 +366,18 @@ public sealed partial class ImageBuilder
             cancelled = cancellationToken.IsCancellationRequested;
         }
 
-        var leftovers = await CleanupAsync(session, state).ConfigureAwait(false);
+        if (request.Branch is not null && !cancelled && !cancellationToken.IsCancellationRequested && failure is not null &&
+            await SnapshotSpaceFailureAsync(failure).ConfigureAwait(false) is { } spaceFailure && !cancellationToken.IsCancellationRequested)
+        {
+            failure = new SqlBranchException(ErrorCodes.PoolFull,
+                $"{spaceFailure} during the snapshot of branch {request.Branch}: {failure.Message}", failure);
+        }
+
+        var (cleanupSession, cleanupProblem) = request.Branch is not null && failure is not null && state.DatabaseMayExist
+            ? await ReconnectIfLostAsync(session, state).ConfigureAwait(false)
+            : (null, null);
+        await using var reconnected = cleanupSession;
+        var leftovers = await CleanupAsync(reconnected ?? session, state, cleanupProblem).ConfigureAwait(false);
         if (failure is not null && state.Publication is { Published: true, Id: { } published } && !failure.Message.Contains(published, StringComparison.Ordinal))
         {
             // Past the catalog rename the version is published and stays current; the failure is reported as such, never as a plain cancel.
@@ -338,20 +389,35 @@ public sealed partial class ImageBuilder
         {
             // Ctrl+C also reaches the engine and the docker client, so a step can fail in other ways than a cancel (design D9).
             // A Ctrl+C during the cleanup does not hide why the build failed.
-            failure = new OperationCanceledException(cancellationToken);
+            failure = request.Branch is null ? new OperationCanceledException(cancellationToken)
+                // The message of a cancelled pause says whether writes go on; it is kept.
+                : failure is OperationCanceledException && failure.Message.StartsWith(SnapshotCancelled, StringComparison.Ordinal) ? failure
+                : new OperationCanceledException($"{SnapshotCancelled}, so no image was created. Writes to branch {request.Branch} go on.", failure, cancellationToken);
         }
 
         if (failure is not null)
         {
+            var message = failure.Message + state.SnapshotCleanupNote;
             if (failure is OperationCanceledException && leftovers.Count > 0)
             {
-                throw new BuildCancelledException(leftovers, cancellationToken);
+                throw request.Branch is null
+                    ? new BuildCancelledException(leftovers, cancellationToken)
+                    : new BuildCancelledException(
+                        $"{message} The cleanup could not remove {string.Join(" and ", leftovers)}. 'sqlbranch status' lists what is left.",
+                        leftovers, cancellationToken);
             }
 
-            if (leftovers.Count > 0)
+            if (leftovers.Count > 0 || state.SnapshotCleanupNote is not null)
             {
                 // The build's own failure stays the headline; what the cleanup could not remove is added to it.
-                var detail = $"{failure.Message} The cleanup could not remove {string.Join(" and ", leftovers)}. 'sqlbranch status' lists what is left.";
+                var detail = leftovers.Count == 0
+                    ? message
+                    : $"{message} The cleanup could not remove {string.Join(" and ", leftovers)}. 'sqlbranch status' lists what is left.";
+                if (failure is OperationCanceledException cancel)
+                {
+                    throw new OperationCanceledException(detail, cancel, cancel.CancellationToken);
+                }
+
                 throw new SqlBranchException(failure is SqlBranchException known ? known.Code : ErrorCodes.OperationFailed, detail);
             }
 
@@ -365,7 +431,7 @@ public sealed partial class ImageBuilder
         }
 
         // The image exists from here on, so a cancel must not end the command as if nothing had been built.
-        var mode = await CloneProbe.ProbeInEngineAsync(_runtime, CancellationToken.None, _engineName).ConfigureAwait(false);
+        var mode = state.SnapshotMode ?? await CloneProbe.ProbeInEngineAsync(_runtime, CancellationToken.None, _engineName).ConfigureAwait(false);
         return new ImageBuildResult(state.Manifest!, mode) { ScriptTimes = state.ScriptTimes, Warnings = state.Warnings, Version = state.Version };
     }
 
@@ -399,10 +465,19 @@ public sealed partial class ImageBuilder
             await CheckGuestAsync(session, cancellationToken).ConfigureAwait(false);
         }
 
-        await CleanLeftoverLoginsAsync(session, state, cancellationToken).ConfigureAwait(false);
-        await SweepCredentialsAsync(session, state, null, takeLock: true, cancellationToken).ConfigureAwait(false);
-        await RemoveDeadStagedCopiesAsync(session, state, cancellationToken).ConfigureAwait(false);
-        if (request.Url is not null)
+        // What dead builds left behind is removed by builds; a snapshot touches nothing but what it makes.
+        if (request.Branch is null)
+        {
+            await CleanLeftoverLoginsAsync(session, state, cancellationToken).ConfigureAwait(false);
+            await SweepCredentialsAsync(session, state, null, takeLock: true, cancellationToken).ConfigureAwait(false);
+            await RemoveDeadStagedCopiesAsync(session, state, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (request.Branch is not null)
+        {
+            await BuildSnapshotSourceAsync(session, state, cancellationToken).ConfigureAwait(false);
+        }
+        else if (request.Url is not null)
         {
             await BuildUrlSourceAsync(session, state, cancellationToken).ConfigureAwait(false);
         }
@@ -493,6 +568,11 @@ public sealed partial class ImageBuilder
         if (request.RunsScripts)
         {
             restored = await FreezeAndCheckAsync(session, state, cancellationToken).ConfigureAwait(false);
+        }
+        else if (request.Branch is not null)
+        {
+            // An attach turns Service Broker off, and the image is sealed that way.
+            state.Broker = "disabled";
         }
         else
         {
@@ -609,10 +689,16 @@ public sealed partial class ImageBuilder
         }
 
         var name = baseName;
-        if (!used.Add(name))
+        if (used.Add(name))
         {
-            name = $"{index.ToString(CultureInfo.InvariantCulture)}_{baseName}";
-            used.Add(name);
+            return name;
+        }
+
+        var prefix = index.ToString(CultureInfo.InvariantCulture);
+        name = $"{prefix}_{baseName}";
+        for (var attempt = 2; !used.Add(name); attempt++)
+        {
+            name = string.Create(CultureInfo.InvariantCulture, $"{prefix}_{attempt}_{baseName}");
         }
 
         return name;
@@ -725,7 +811,7 @@ public sealed partial class ImageBuilder
 
         var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var final = new List<(string Logical, string FileName, string Type, long Bytes, string Source)>();
-        var firstLogName = state.Inspection?.Files.FirstOrDefault(f => f.Type == "L") is { } log ? state.RestoredNames[log.LogicalName] : null;
+        var firstLogName = state.Inspection?.Files.FirstOrDefault(f => f.Type == "L") is { } log ? state.RestoredNames[log.LogicalName] : state.SourceLogFile;
         var index = 0;
         foreach (var file in state.Sealed)
         {
@@ -752,7 +838,7 @@ public sealed partial class ImageBuilder
         var manifest = new ImageManifest(
             ImageManifest.CurrentFormat,
             name,
-            state.Inspection?.Set.DatabaseName ?? name,
+            state.Inspection?.Set.DatabaseName ?? state.Request.Branch ?? name,
             state.EngineVersion,
             [.. final.Select(f => new ImageFile(f.Logical, f.FileName, f.Type, f.Bytes))],
             state.OriginalRecoveryModel,
@@ -766,13 +852,14 @@ public sealed partial class ImageBuilder
             state.EngineImage) {
                 DdlTriggers = state.Triggers.Select(t => t.Name).ToArray(),
                 ServiceBroker = state.Broker,
-                SourceType = state.Bacpac is not null ? "bacpac" : state.Inspection is null ? "scripts" : "backup",
+                SourceType = state.Request.Branch is not null ? "branch" : state.Bacpac is not null ? "bacpac" : state.Inspection is null ? "scripts" : "backup",
                 BacpacFile = state.Bacpac?.File,
                 BacpacSha256 = state.Bacpac?.Sha256,
                 BacpacUrl = state.Bacpac?.Url,
                 BackupUrl = state.Inspection is null ? null : state.Request.Url?.Url,
                 Scripts = state.Request.SourceScripts.Select(s => s.File).ToArray(),
                 PostScripts = state.Request.PostScripts.Select(s => s.File).ToArray(),
+                Parent = state.Parent,
             };
         state.Manifest = manifest;
     }
@@ -786,12 +873,12 @@ public sealed partial class ImageBuilder
     /// Removes what the build created: the staged backup, the temporary database, the build folder,
     /// and on failure the image folder this build made. Returns what it could not remove, each with the reason.
     /// </summary>
-    private async Task<IReadOnlyList<string>> CleanupAsync(IEngineSession session, State state)
+    private async Task<IReadOnlyList<string>> CleanupAsync(IEngineSession session, State state, string? cleanupProblem)
     {
         var problems = new List<string>();
 
         // A failed build may have filled the pool: free the reserve before any SQL, so master's log has room to grow.
-        if (state.BuildDirectoryCreated && !state.Succeeded)
+        if (cleanupProblem is null && state.BuildDirectoryCreated && !state.Succeeded)
         {
             await FreeReserveAsync(state).ConfigureAwait(false);
         }
@@ -827,7 +914,11 @@ public sealed partial class ImageBuilder
             }
         }
 
-        if (state.DatabaseMayExist)
+        if (cleanupProblem is not null)
+        {
+            problems.Add($"the temporary database {state.Database} and its build folder {state.BuildDirectory} ({cleanupProblem})");
+        }
+        else if (state.DatabaseMayExist)
         {
             try
             {
@@ -839,9 +930,15 @@ public sealed partial class ImageBuilder
                     await KillSessionsAsync(session, state, CancellationToken.None).ConfigureAwait(false);
                 }
                 await session.ExecuteAsync($"IF DB_ID({literal}) IS NOT NULL AND DATABASEPROPERTYEX({literal}, 'Status') = 'ONLINE' ALTER DATABASE {name} SET SINGLE_USER WITH ROLLBACK IMMEDIATE;", CancellationToken.None).ConfigureAwait(false);
-                var outside = state.Request.RunsScripts
-                    ? (await FilesAsync(session, state, CancellationToken.None).ConfigureAwait(false)).Where(f => !InsideBuildDirectory(state, f.Physical)).Select(f => f.Physical).ToArray()
-                    : [];
+                var files = state.Request.RunsScripts || state.Request.Branch is not null
+                    ? await FilesAsync(session, state, CancellationToken.None).ConfigureAwait(false) : [];
+                if (state.Request.Branch is not null && files.Count == 0 &&
+                    await session.ScalarAsync("SELECT DB_ID(@n)", new Dictionary<string, object?> { ["n"] = state.Database }, CancellationToken.None).ConfigureAwait(false) is not (null or DBNull))
+                {
+                    throw new SqlBranchException("The database exists but its file list is empty, so its files could not be verified.");
+                }
+
+                var outside = files.Where(f => !InsideBuildDirectory(state, f.Physical)).Select(f => f.Physical).ToArray();
                 if (outside.Length == 0)
                 {
                     await session.ExecuteAsync($"IF DB_ID({literal}) IS NOT NULL DROP DATABASE {name};", CancellationToken.None).ConfigureAwait(false);
@@ -850,7 +947,14 @@ public sealed partial class ImageBuilder
                 else
                 {
                     await DetachAsync(session, state, CancellationToken.None).ConfigureAwait(false);
-                    problems.Add($"outside files left in place: {string.Join(", ", outside)}");
+                    if (state.Request.Branch is { } branch)
+                    {
+                        state.SnapshotCleanupNote = $" These files belong to branch {branch}, were not touched and must not be deleted: {string.Join(", ", outside)}.";
+                    }
+                    else
+                    {
+                        problems.Add($"outside files left in place: {string.Join(", ", outside)}");
+                    }
                 }
             }
 #pragma warning disable CA1031 // A failed cleanup is reported with the build's result; it must not hide the build's own failure.
@@ -890,7 +994,12 @@ public sealed partial class ImageBuilder
             problems.AddRange(await sealer.RemoveCreatedAsync().ConfigureAwait(false));
         }
 
-        if (state.BuildDirectoryCreated && !state.DatabaseMayExist)
+        if (state.BuildDirectoryCreated && !state.DatabaseMayExist && !state.Succeeded && state.Copy is { Started: true } copy &&
+            !await copy.EnsureGoneAsync().ConfigureAwait(false))
+        {
+            problems.Add($"{state.BuildDirectory} (the copy into it could not be seen to have ended, so the folder was kept)");
+        }
+        else if (state.BuildDirectoryCreated && !state.DatabaseMayExist)
         {
             // A marker whose credential still exists stays, so that status lists it and the next build drops it.
             problems.AddRange(state.MarkerMustStay

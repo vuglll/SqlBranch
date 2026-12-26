@@ -82,10 +82,23 @@ public sealed class ImageArchiveTests
         return entries;
     }
 
-    [Fact]
-    public async Task A_zstd_archive_round_trips_its_manifest_and_files()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_zstd_archive_round_trips_its_manifest_and_files(bool snapshot)
     {
         var manifest = Small(out var data, out var log);
+        if (snapshot)
+        {
+            manifest = manifest with
+            {
+                SourceType = "branch", SourceDatabase = "dev1", BackupFile = null, BackupSha256 = null,
+                Parent = new ImageParent("dev1", "original", "original@20261201T020000000Z")
+                {
+                    UnknownFields = new() { ["later"] = System.Text.Json.JsonSerializer.SerializeToElement("kept") },
+                },
+            };
+        }
 
         var archive = await WriteAsync(manifest, data, log);
         await using var reader = await ImageArchiveReader.OpenAsync(new MemoryStream(archive), CancellationToken.None);
@@ -93,6 +106,7 @@ public sealed class ImageArchiveTests
 
         Assert.Equal(ImageArchive.CurrentFormat, reader.Head.ArchiveFormat);
         Assert.Equal(manifest.ToJson(), reader.Head.Manifest.ToJson());
+        Assert.Equal(snapshot ? "kept" : null, reader.Head.Manifest.Parent?.UnknownFields?["later"].GetString());
         Assert.Equal(["data/shop.mdf", "data/shop_log.ldf", "sqlbranch-checksums.json"], entries.Select(e => e.Name));
         Assert.Equal(data, entries[0].Data);
         Assert.Equal(log, entries[1].Data);

@@ -72,7 +72,44 @@ public static class ArchiveManifestChecks
             throw ArchiveHeadJson.Invalid($"its manifest has the engine version '{Printable(manifest.EngineVersion)}', which is not a version number.");
         }
 
+        if (manifest.SourceType == "branch" && NameRules.Problem(manifest.SourceDatabase, forBranch: true) is { } sourceProblem)
+        {
+            throw ArchiveHeadJson.Invalid($"its manifest has the source branch '{Printable(manifest.SourceDatabase)}', which cannot be used. {sourceProblem}");
+        }
+
+        if (manifest.Parent is { } parent)
+        {
+            if (manifest.SourceType != "branch")
+            {
+                throw ArchiveHeadJson.Invalid("its manifest has a parent, but the image was not made from a branch.");
+            }
+
+            CheckParent(parent);
+            if (parent.Branch != manifest.SourceDatabase)
+            {
+                throw ArchiveHeadJson.Invalid($"its manifest has the parent branch '{parent.Branch}', but the source branch '{manifest.SourceDatabase}'.");
+            }
+        }
+
         return target;
+    }
+
+    private static void CheckParent(ImageParent parent)
+    {
+        if (NameRules.Problem(parent.Branch, forBranch: true) is { } branchProblem)
+        {
+            throw ArchiveHeadJson.Invalid($"its manifest has the parent branch '{Printable(parent.Branch)}', which cannot be used. {branchProblem}");
+        }
+
+        if (NameRules.Problem(parent.Image, forBranch: false) is { } imageProblem)
+        {
+            throw ArchiveHeadJson.Invalid($"its manifest has the parent image '{Printable(parent.Image)}', which cannot be used. {imageProblem}");
+        }
+
+        if (parent.ImageVersion is { } version && ImageVersions.TimeOf(parent.Image, version) is null)
+        {
+            throw ArchiveHeadJson.Invalid($"its manifest has the parent image version '{Printable(version)}', which is not a version ID for '{parent.Image}'.");
+        }
     }
 
     /// <summary>Why a file name is not a plain name (a name, not a path), or null when it is.</summary>
@@ -106,7 +143,7 @@ public static class ArchiveManifestChecks
         return null;
     }
 
-    /// <summary>A text for a message: control characters become a visible mark, and a very long text is cut.</summary>
+    /// <summary>A text for a message: control and invisible formatting characters become a visible mark, and a very long text is cut.</summary>
     internal static string Printable(string? text)
     {
         var value = text ?? string.Empty;
@@ -115,7 +152,7 @@ public static class ArchiveManifestChecks
             value = value[..80] + "...";
         }
 
-        return string.Concat(value.Select(c => char.IsControl(c) ? '?' : c));
+        return string.Concat(value.Select(c => char.IsControl(c) || char.GetUnicodeCategory(c) == UnicodeCategory.Format ? '?' : c));
     }
 
     internal static string Count(long number) => number.ToString(CultureInfo.InvariantCulture);

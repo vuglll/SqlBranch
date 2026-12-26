@@ -59,6 +59,11 @@ See [docs/engine.md](docs/engine.md#sqlbranch-pool-upgrade---yes) and
 
 ### Added
 
+- `sqlbranch branch snapshot <branch> --as <image>` seals the current data of a
+  branch as a new image. It needs SQL Server 2022 or later. The branch stays
+  online; its writes wait while the files are cloned, which in copy mode is the
+  whole copy. A snapshot is not masked: see
+  [docs/branches.md](docs/branches.md#branch-snapshot).
 - A GitHub Action, used as `uses: vuglll/SqlBranch@v0.3.0`. On a GitHub-hosted
   x64 Linux runner it installs the tool, builds or imports one image from SQL
   scripts, a backup or an exported image, creates a branch and returns its
