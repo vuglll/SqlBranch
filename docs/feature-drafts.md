@@ -565,3 +565,31 @@ source of an image.
 
 **Verify before proposing.** Whether a restore on a full pool can fail this way;
 none has been seen.
+
+## Follow-up from add-branch-snapshots: a cancel can delay the end of the pause
+
+**Why.** On a cancel, BranchPause can release the pause lock on the main
+connection while the second source check is still reading on it. The overlap
+can delay the resumption of writes by about 10 seconds.
+
+**Behavior sketch.** Let the release run without waiting behind the second
+read or sharing the connection with it.
+
+**Needs first.** `add-branch-snapshots` archived.
+
+**Verify before proposing.** Cancel during the second check and measure the
+time until a waiting write resumes.
+
+## Follow-up from add-branch-snapshots: sync image data before publication
+
+**Why.** Image data files written in copy mode or by image import are not
+synced to disk before publication. Host power loss just after success could
+leave a published image with incomplete files.
+
+**Behavior sketch.** Sync the data files before publishing the image. Treat a
+failed sync as a build or import failure.
+
+**Needs first.** `add-branch-snapshots` archived.
+
+**Verify before proposing.** Check the required sync ordering for data files
+and publication on each pool backend.

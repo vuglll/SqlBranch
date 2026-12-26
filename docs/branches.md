@@ -212,7 +212,7 @@ The snapshot holds every transaction whose commit was durable before the pause,
 and nothing of a transaction that was open. It can miss commits made with
 delayed durability shortly before the pause.
 
-On a thin pool the clone takes a moment, and the pause is ended at 30 seconds.
+On a thin pool the clone takes a moment and the copy limit is 30 seconds.
 **In copy mode the files are copied in full and writes wait for all of it.**
 The command says so on standard error before the pause:
 
@@ -220,11 +220,12 @@ The command says so on standard error before the pause:
 Copying 10 GiB. Writes to branch dev1 wait until the copy ends. The copy limit is 1024 s. Clients with a shorter command timeout (often 30 s) can fail.
 ```
 
-The copy limit is the size of the files at 10 MiB/s, at least 60 seconds. It is
-not the longest possible pause (see
+In copy mode the copy limit is the size of the files at 10 MiB/s, at least
+60 seconds. In either mode the pause can outlast the copy limit (see
 [engine.md](engine.md#the-pause-of-a-snapshot)). At the limit the copy is
-discarded and writes go on; a thin pool is the way out. A copy also needs the
-size of the files free in the pool, and every snapshot needs 128 MiB.
+discarded and writes go on. If a full copy hits the limit, use a thin pool.
+A full copy also needs the size of the files free in the pool, and every
+snapshot needs 128 MiB.
 `requireThin` does not apply to a snapshot.
 
 ### Output
@@ -275,6 +276,10 @@ A pause of the branch that another session holds, or a backup of it that is
 running, exits 1 `operation_failed` too, and is left alone. So does a branch
 whose files change while the snapshot starts; run the command again.
 
+Do not snapshot a branch while a file move (`ALTER DATABASE ... MODIFY FILE`
+with a new `FILENAME`) is pending, because the paths SQL Server lists then
+differ from the files still in use.
+
 Change data capture and full-text indexes in a snapshot are not tested.
 
 ### When a snapshot is cut off
@@ -284,15 +289,29 @@ it made. A killed client, `engine stop` and a killed engine need no repair of
 the branch either (after `engine start` in the last two cases). What the command
 had made stays: `sqlbranch status` lists a folder `/pool/build/<id>` as
 `build_folder`, and sometimes a database `sqlbranch_build_<id>` as
-`build_database`. Delete them only once `status` lists them as mismatches, not
-while it shows them as in progress:
+`build_database`. Wait until `status` lists them as mismatches. A killed
+client's copy can still be running at that point. It ends on its own at the
+copy limit. Check in the engine container that no `timeout` or `cp` process
+still names `/pool/build/<id>/` as its destination:
+
+```
+docker exec sqlbranch-engine ps -ww -eo pid,args
+```
+
+If the temporary database exists, detach it through the engine connection.
+`DROP DATABASE` deletes every file the database names, which could include
+live files of the source branch.
+
+```sql
+EXEC sys.sp_detach_db @dbname = N'sqlbranch_build_<id>', @skipchecks = 'true';
+```
+
+Once the copy has ended and the temporary database is detached or absent,
+delete the build folder:
 
 ```
 docker exec sqlbranch-engine rm -rf /pool/build/<id>
 ```
-
-A database is dropped with `DROP DATABASE [sqlbranch_build_<id>]` through the
-engine connection, **before** its folder is deleted.
 
 While the client of a snapshot is stopped (not killed), `branch reset` and
 `branch rm` of the branch exit 1 until it goes on or ends. The engine ends the
