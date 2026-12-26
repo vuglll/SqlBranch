@@ -34,6 +34,7 @@ internal sealed class ImageSealer
     public async Task SealAsync(IReadOnlyList<SealFile> files, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(files);
+        var move = MoveFilesScript(_directory, files);
 
         // The image folder gets its own step, and the flag is set only after it succeeded: a folder that already
         // existed is not this run's, so a failed mkdir must never lead to a cleanup that deletes it.
@@ -43,7 +44,7 @@ internal sealed class ImageSealer
             "creating the image folder", cancellationToken).ConfigureAwait(false);
         ImageDirectoryCreated = true;
 
-        await EngineShell.RunAsync(_runtime, _engineName, MoveFilesScript(_directory, files),
+        await EngineShell.RunAsync(_runtime, _engineName, move,
             "moving the files into the image", cancellationToken).ConfigureAwait(false);
     }
 
@@ -51,8 +52,14 @@ internal sealed class ImageSealer
     {
         var data = directory + "/data";
         var script = new StringBuilder($"set -e; mkdir {Quoting.Shell(data)}; ");
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var file in files)
         {
+            if (!names.Add(file.FileName))
+            {
+                throw new SqlBranchException($"The image has more than one file named '{file.FileName}'.");
+            }
+
             var target = $"{data}/{file.FileName}";
             script.Append(CultureInfo.InvariantCulture, $"mv {Quoting.Shell(file.Source)} {Quoting.Shell(target)}; chmod 444 {Quoting.Shell(target)}; ");
         }

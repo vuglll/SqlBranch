@@ -267,6 +267,7 @@ public sealed class BacpacSealTests
         using var listing = JsonDocument.Parse(fixture.World.Run("image", "list", "--format", "json").Out);
         Assert.All(new[] { output.RootElement.GetProperty("image"), listing.RootElement.GetProperty("images")[0] }, image =>
         {
+            Assert.Equal(JsonValueKind.Null, image.GetProperty("parent").ValueKind);
             foreach (var field in BackupFields)
             {
                 Assert.Equal(JsonValueKind.Null, image.GetProperty(field).ValueKind);

@@ -130,6 +130,12 @@ and a null `backupSha256`. Script images have null `backupFile`, `backupUrl` and
 Older manifests default to source type `backup`, empty script and trigger lists,
 and null for the unrecorded broker state.
 
+Each image in the output of `image build`, `image import`, `image list` and
+`branch snapshot` has `parent`. For an image made by `branch snapshot` it is an
+object with `branch`, `image` and `imageVersion` (null when the version is not
+known, and for a snapshot made on a format-1 pool); for every other image it is null. See
+[images.md](images.md#images-from-a-branch).
+
 For `image build --from-bacpac`, `detachedUsers` lists the names of database users
 converted to users without a login. `removedLogins` and `removedServerObjects`
 count the server logins and other server objects removed from the package.
@@ -481,7 +487,7 @@ Without an explicit path, Docker failure reports `docker_unavailable`.
 | `guest_database` | 1 | A database allows guest access or its guest permissions could not be read. |
 | `script_failed` | 1 | A script failed, timed out, or left the database unusable. |
 | `ddl_trigger` | 1 | An enabled ownership-change trigger prevents post-build scripts from running. The message names the trigger. |
-| `unsupported_feature` | 1 | The database uses FILESTREAM or a memory-optimized filegroup. |
+| `unsupported_feature` | 1 | The database uses FILESTREAM or a memory-optimized filegroup. From `branch snapshot` also: an engine older than SQL Server 2022, TDE, a database file outside the branch's data folder, or a server trigger or event notification on `ALTER DATABASE`. The message names the reason. |
 | `version_mismatch` | 1 | The backup, or the image in an `image import` archive, was made by a newer SQL Server version than the engine. |
 | `backup_unreachable` | 1 | The engine could not reach, authenticate to, verify the certificate of, or find the backup at its URL. The message has the URL (never a secret) and the engine's reason. |
 | `credential_conflict` | 1 | The engine already has a credential with the name a URL build needs and SqlBranch did not create it. Nothing was changed. |

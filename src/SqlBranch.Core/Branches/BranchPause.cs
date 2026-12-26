@@ -181,7 +181,7 @@ internal sealed class BranchPause(IEngineConnector connector, TimeProvider clock
         {
             var outcome = attempt is null ? "Writes were not paused."
                 : attempt.EndConfirmed ? $"Writes to branch {request.Database} go on."
-                : Recovery(attempt.Identity);
+                : Recovery(attempt);
             throw new OperationCanceledException($"The snapshot was cancelled, so the copy was discarded. {outcome}", cancellationToken);
         }
 
@@ -191,7 +191,7 @@ internal sealed class BranchPause(IEngineConnector connector, TimeProvider clock
             throw Failed(attempt.EndConfirmed
                 ? $"The pause of branch {request.Database} did not end in time, so sqlbranch ended its own pausing session and discarded the copy. " +
                   $"Check that writes to {request.Database} work and run the command again."
-                : $"The pause of branch {request.Database} did not end in time, so the copy was discarded. {Recovery(attempt.Identity)}");
+                : $"The pause of branch {request.Database} did not end in time, so the copy was discarded. {Recovery(attempt)}");
         }
 
         var reply = attempt.Reply;
@@ -199,7 +199,7 @@ internal sealed class BranchPause(IEngineConnector connector, TimeProvider clock
         {
             throw new SqlBranchException(ErrorCodes.OperationFailed,
                 $"A connection to the engine failed while branch {request.Database} was paused, so the copy was discarded. " +
-                (attempt.EndConfirmed ? "Run the command again." : Recovery(attempt.Identity)),
+                (attempt.EndConfirmed ? "Run the command again." : Recovery(attempt)),
                 attempt.ConnectionFailure ?? attempt.Batch.Exception?.InnerException);
         }
 
@@ -244,8 +244,11 @@ internal sealed class BranchPause(IEngineConnector connector, TimeProvider clock
 
     private static SqlBranchException Failed(string message) => new(ErrorCodes.OperationFailed, message);
 
-    private static string Recovery(PauseSessionId identity) => string.Create(CultureInfo.InvariantCulture,
-        $"That its session {identity.SessionId} ended could not be confirmed, so writes may still wait. See sys.dm_server_suspend_status, then run 'sqlbranch engine stop' and 'sqlbranch engine start', or KILL the session after you checked that it is this one.");
+    private static string Recovery(Attempt attempt) =>
+        (attempt.ControlUnavailable
+            ? "The engine cannot be reached. If it stopped, the pause ended with it and 'sqlbranch engine start' is enough. If it still runs: "
+            : string.Empty) + string.Create(CultureInfo.InvariantCulture,
+            $"That its session {attempt.Identity.SessionId} ended could not be confirmed, so writes may still wait. See sys.dm_server_suspend_status, then run 'sqlbranch engine stop' and 'sqlbranch engine start', or KILL the session after you checked that it is this one.");
 
     /// <summary>
     /// Polls until the pause session holds the pause. It stops, and returns false, when the batch ends, the main session
@@ -386,6 +389,8 @@ internal sealed class BranchPause(IEngineConnector connector, TimeProvider clock
         public bool LimitReached => Elapsed >= limit;
 
         public Exception? ConnectionFailure { get; set; }
+
+        public bool ControlUnavailable { get; private set; }
 
         private TimeSpan Elapsed => clock.GetElapsedTime(_started);
 
@@ -534,11 +539,13 @@ internal sealed class BranchPause(IEngineConnector connector, TimeProvider clock
                 }
             }
 
+            var controlOpened = false;
             try
             {
                 return Result(await BoundedAsync(async token =>
                 {
                     var control = await connectControl(token).ConfigureAwait(false);
+                    controlOpened = true;
                     await using (control.ConfigureAwait(false))
                     {
                         return await KillOnAsync(control, token).ConfigureAwait(false);
@@ -548,6 +555,7 @@ internal sealed class BranchPause(IEngineConnector connector, TimeProvider clock
             catch (Exception ex)
             {
                 // An engine that cannot be reached cannot end the session either.
+                ControlUnavailable = !controlOpened;
                 ConnectionFailure ??= ex;
                 return Kill.Unknown;
             }

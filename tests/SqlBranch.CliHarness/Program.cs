@@ -41,6 +41,13 @@ if (Environment.GetEnvironmentVariable("SQLBRANCH_HARNESS_PUBLISH_READY") is { L
     services = services with { Runtime = new DockerRuntime(new PausedPublicationRunner(publishReady), redactor) };
 }
 
+// A test of a snapshot names a path in the engine container: the copy then writes "<path>.ready" and waits for "<path>",
+// for at most two minutes, so that the test can act while the branch is paused.
+if (Environment.GetEnvironmentVariable("SQLBRANCH_HARNESS_COPY_GATE") is { Length: > 0 } copyGate)
+{
+    services = services with { Runtime = new DockerRuntime(new GatedCopyRunner(copyGate), redactor) };
+}
+
 // The pause of a snapshot (design D2) with a plain cp, for a client that a test stops or kills: no command takes a
 // snapshot yet. After the copy the program keeps the pause for the given seconds, so the test can act during it.
 if (args is ["pause-probe", var database, var limitSeconds, var holdSeconds])
@@ -152,6 +159,23 @@ sealed class ProbeCopy(IContainerRuntime runtime, string engine, string database
     }
 
     public Task StopAsync() => Task.CompletedTask;
+}
+
+sealed class GatedCopyRunner(string gate) : IProcessRunner
+{
+    private readonly SystemProcessRunner _inner = new();
+
+    public Task<ProcessOutput> RunAsync(string fileName, IReadOnlyList<string> arguments, IReadOnlyDictionary<string, string>? environment,
+        CancellationToken cancellationToken, string? standardInput = null) =>
+        _inner.RunAsync(fileName, [.. arguments.Select(Gate)], environment, cancellationToken, standardInput);
+
+    public IStreamingProcess Start(string fileName, IReadOnlyList<string> arguments, IReadOnlyDictionary<string, string>? environment,
+        StreamDirection direction, CancellationToken cancellationToken) =>
+        _inner.Start(fileName, arguments, environment, direction, cancellationToken);
+
+    private string Gate(string argument) => !argument.StartsWith("echo $$ > ", StringComparison.Ordinal) ? argument : argument.Replace(
+        "shift && ", $"shift && touch '{gate}.ready' && n=0 && while [ ! -e '{gate}' ] && [ $n -lt 600 ]; do sleep 0.2; n=$((n+1)); done && ",
+        StringComparison.Ordinal);
 }
 
 sealed class PausedPublicationRunner(string ready) : IProcessRunner

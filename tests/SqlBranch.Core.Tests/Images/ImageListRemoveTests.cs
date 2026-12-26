@@ -264,6 +264,38 @@ public sealed class ImageListRemoveTests
     }
 
     [Fact]
+    public void The_list_shows_the_snapshot_source_and_only_snapshots_have_a_parent()
+    {
+        AddImage("shop", "Shop");
+        _images["shop"] = _images["shop"] with { BackupFile = "shop.bak" };
+        _images["remote"] = _images["shop"] with { Name = "remote", BackupUrl = "https://example.com/shop.bak" };
+        _images["logical"] = _images["shop"] with { Name = "logical", SourceType = "bacpac", BacpacFile = "shop.bacpac", BackupFile = null };
+        _images["seed"] = _images["shop"] with { Name = "seed", SourceType = "scripts", BackupFile = null };
+        _images["base1"] = _images["shop"] with
+        {
+            Name = "base1", SourceType = "branch", SourceDatabase = "dev1", BackupFile = null,
+            Parent = new ImageParent("dev1", "shop", "shop@20261201T020000000Z"),
+        };
+
+        var text = _world.Run("image", "list");
+        var json = Json("image", "list");
+
+        Assert.Equal(0, text.Exit);
+        var lines = text.Out.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        Assert.Contains("branch dev1", lines.Single(l => l.StartsWith("base1", StringComparison.Ordinal)), StringComparison.Ordinal);
+        Assert.Contains("shop.bak", lines.Single(l => l.StartsWith("shop", StringComparison.Ordinal)), StringComparison.Ordinal);
+        Assert.Equal(0, json.Exit);
+        var images = json.Json.GetProperty("images").EnumerateArray().ToDictionary(i => i.GetProperty("name").GetString()!);
+        var parent = images["base1"].GetProperty("parent");
+        Assert.Equal("dev1", parent.GetProperty("branch").GetString());
+        Assert.Equal("shop", parent.GetProperty("image").GetString());
+        Assert.Equal("shop@20261201T020000000Z", parent.GetProperty("imageVersion").GetString());
+        Assert.Equal(5, images.Count);
+        Assert.All(images.Where(entry => entry.Key != "base1"), entry =>
+            Assert.Equal(JsonValueKind.Null, entry.Value.GetProperty("parent").ValueKind));
+    }
+
+    [Fact]
     public void A_pool_without_images_lists_none_and_exits_0()
     {
         var text = _world.Run("image", "list");

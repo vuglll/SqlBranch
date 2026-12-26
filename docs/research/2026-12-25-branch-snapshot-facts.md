@@ -247,8 +247,7 @@ and its files attached twice, as `b1` and `b2`. The event notification for
 | Fact | Settled by |
 |---|---|
 | Times and behavior on native x86-64 Linux, and with a 50 GB branch | Tasks 4.1, 4.2 |
-| SIGSTOP during a real copy of a large branch; `plain` pool | Tasks 2.6, 4.1 |
-| Full disk during the attach of a clone | Task 2.7 |
+| SIGSTOP during a real copy of a large branch | Task 4.1 |
 | Change data capture, full-text indexes | Not tested, not claimed |
 | Loss of commits with delayed durability in a copy | Not tested; the change does not promise them |
 
@@ -281,3 +280,31 @@ Engines with a pause running at that moment:
   `dbghelp.dll` was loaded before the end of the pause.
 - Not known: why it crashes, and whether the databases come back clean after
   this crash. Two attempts to cause it for that check did not crash.
+
+## The command on a real engine (2026-12-26)
+
+Measured with `branch snapshot` on 2022 (16.0.4325.4) and 2025 (17.0.5065.9)
+under emulation on an Apple Silicon Mac.
+
+**An engine killed during the pause.** `docker kill` of the test engine while
+the copy of a paused branch waited, then `sqlbranch engine start`. The branch
+was online with the row committed before the pause and took another one.
+`DBCC CHECKDB` of that branch and of a second branch reported no errors, on
+both versions, on a thin pool and on a `plain` pool. This is a killed
+container, not the crash under emulation above, and both databases had no
+writes in flight at the moment of the kill.
+
+**A thin pool that is full after the clone.** The pool (XFS with reflink) had
+256 KiB free when the copy was attached. SQL Server did not report "No space
+left". In different runs it reported operating system error 31 on a read or a
+write of the copied data file, or "Could not open new database", at the attach
+or at a later step, and error 31 came with a severity that closes the
+connection. So SqlBranch also looks at the free space of the pool to name the
+failure `pool_full`, and drops the temporary database over a new connection.
+
+**Statistics and reads.** In copy mode the first read of a table that had to
+update its statistics waited until the pause was over, like any write. After
+`UPDATE STATISTICS` the read of an unlocked row returned during the pause.
+
+**CHECKDB on a plain pool** needs `WITH TABLOCK` there (operating system error
+31 without it), as for any branch (`docs/branches.md`).

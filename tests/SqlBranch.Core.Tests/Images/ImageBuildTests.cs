@@ -449,6 +449,7 @@ public sealed partial class ImageBuildTests
         Assert.Equal(0, run.Exit);
         var manifest = WrittenManifest();
         Assert.Equal("shop", manifest.Name);
+        Assert.Null(manifest.Parent);
         Assert.Equal("Shop", manifest.SourceDatabase);
         Assert.Equal("16.0.4325.4", manifest.EngineVersion);
         Assert.Equal(CliWorld.EngineImage, manifest.EngineImage);
@@ -464,6 +465,7 @@ public sealed partial class ImageBuildTests
             [new ImageFile("Shop", "Shop.mdf", "data", 8 * 1024 * 1024), new ImageFile("Shop_log", "Shop_log.ldf", "log", 524_288)],
             manifest.Files);
         var image = run.Json.GetProperty("image");
+        Assert.Equal(JsonValueKind.Null, image.GetProperty("parent").ValueKind);
         Assert.Equal(2, image.GetProperty("files").GetArrayLength());
         Assert.Equal(8 * 1024 * 1024 + 524_288, image.GetProperty("sizeBytes").GetInt64());
     }
@@ -1113,5 +1115,33 @@ public sealed partial class ImageBuildTests
 
         Assert.Equal("data.ndf", first);
         Assert.Equal("2_DATA.ndf", second);
+    }
+
+    [Fact]
+    public void A_file_name_tries_again_if_the_first_fallback_is_taken()
+    {
+        var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        Assert.Equal("x_y.ndf", ImageBuilder.UniqueFileName("/a/x_y.ndf", 1, used));
+        Assert.Equal("4_x_y.ndf", ImageBuilder.UniqueFileName("/a/4_x_y.ndf", 2, used));
+        Assert.Equal("4_2_x_y.ndf", ImageBuilder.UniqueFileName("/a/4_2_x_y.ndf", 3, used));
+
+        var name = ImageBuilder.UniqueFileName("/a/x+y.ndf", 4, used);
+
+        Assert.Equal("4_3_x_y.ndf", name);
+        Assert.Contains(name, used);
+    }
+
+    [Fact]
+    public async Task The_sealer_refuses_duplicate_target_names_before_moving_any_file()
+    {
+        var runtime = new FakeContainerRuntime();
+        var sealer = new ImageSealer(runtime, "engine", "/pool/images/base1");
+
+        var error = await Assert.ThrowsAsync<SqlBranchException>(() => sealer.SealAsync(
+            [new("/pool/build/id/first.ndf", "data.ndf"), new("/pool/build/id/second.ndf", "data.ndf")], CancellationToken.None));
+
+        Assert.Contains("data.ndf", error.Message, StringComparison.Ordinal);
+        Assert.Empty(runtime.Calls);
+        Assert.False(sealer.ImageDirectoryCreated);
     }
 }

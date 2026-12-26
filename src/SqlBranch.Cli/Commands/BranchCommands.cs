@@ -44,6 +44,20 @@ internal static class BranchCommands
             parse.GetValue(ephemeral), parse.GetValue(ttl), parse.GetValue(label) ?? []),
             ["pr-142", "--from", "shop"]);
 
+        var snapshot = new Command("snapshot", "Seal the data of a branch as a new image. Writes to the branch wait while its files are copied.");
+        var source = new Argument<string>("branch") { Description = "The branch to snapshot. It stays online with its data." };
+        var into = new Option<string>("--as") { Description = "The name of the new image.", Required = true };
+        snapshot.Arguments.Add(source);
+        snapshot.Options.Add(into);
+        app.AddCommand(branch, snapshot, new CommandMetadata
+        {
+            Purpose = "Seal the current data of a branch as a new image.",
+            WhenToUse = "Keep a prepared state, such as seeded test data, to create more branches from it.",
+            Example = "sqlbranch branch snapshot agent-run42 --as shop-seeded",
+            Destroys = "nothing",
+        }, parse => Snapshot(app, getServices(), redactor, parse.GetValue(CliApp.ConfigOption)?.FullName, parse.GetValue(source)!, parse.GetValue(into)!),
+            ["pr-142", "--as", "base1"]);
+
         var list = new Command("list", "List the branches with their image, clone mode, creation time, state and the space their own changed data uses.");
         var filter = new Option<string[]>("--label") { Description = "Show branches matching every key=value label.", Arity = ArgumentArity.OneOrMore };
         list.Options.Add(filter);
@@ -99,6 +113,42 @@ internal static class BranchCommands
             Example = "sqlbranch branch rm agent-run42",
             Destroys = "The named branch and its database files.",
         }, parse => Remove(getServices(), redactor, parse.GetValue(CliApp.ConfigOption)?.FullName, parse.GetValue(rmName)!), ["pr-142"]);
+    }
+
+    private static CommandResult Snapshot(CliApp app, CliServices services, SecretRedactor redactor, string? configFile, string branch, string image)
+    {
+        // Both names are checked first, so a bad one exits 2 before any docker command.
+        NameRules.ValidateBranch(branch);
+        NameRules.ValidateImage(image);
+        var context = CommandContext.RequireAsync(services, redactor, configFile, CancellationToken.None).GetAwaiter().GetResult();
+        using var cancel = new CancellationTokenSource();
+        var presses = 0;
+        void OnCancel(object? sender, ConsoleCancelEventArgs e)
+        {
+            // The first Ctrl+C ends the pause and lets the command undo what it made; a second one ends the process.
+            if (Interlocked.Increment(ref presses) == 1)
+            {
+                e.Cancel = true;
+                cancel.Cancel();
+            }
+        }
+
+        Console.CancelKeyPress += OnCancel;
+        try
+        {
+            var builder = new ImageBuilder(services.Runtime, services.Connector, redactor, services.EngineName, time: services.Clock) { Progress = app.WriteProgress };
+            var built = builder.BuildAsync(context.Pool, context.Settings.Port, ImageBuildRequest.Snapshot(branch, image), cancel.Token).GetAwaiter().GetResult();
+            return ImageCommands.Describe(built, branch: branch);
+        }
+        catch (OperationCanceledException cancelled)
+        {
+            // The message says whether writes go on, and what could not be removed.
+            throw new SqlBranchException(ErrorCodes.OperationFailed, cancelled.Message);
+        }
+        finally
+        {
+            Console.CancelKeyPress -= OnCancel;
+        }
     }
 
     private static CommandResult Reset(CliServices services, SecretRedactor redactor, string? configFile, string name, bool latest)

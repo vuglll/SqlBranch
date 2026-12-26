@@ -233,6 +233,11 @@ only.
 | **Image** | A sealed, read-only set of database files, built once from a full backup |
 | **Branch** | A writable database whose files are clones of an image, so changes never reach the image or another branch |
 
+A prepared branch can become an image again: `sqlbranch branch snapshot dev1
+--as dev1-seeded` pauses its writes for the time of the clone and seals its
+data. It needs SQL Server 2022 or later
+([docs/branches.md](docs/branches.md#branch-snapshot)).
+
 ## Thin mode and copy mode
 
 Every command that creates files reports the clone mode of the pool:
@@ -322,8 +327,10 @@ Backups you kept in the pool's `import` folder are deleted too. See
 - **Crash debris is not cleaned up automatically.** `status` lists it. A branch
   made by a client that was killed is repaired with `branch reset` or removed
   with `branch rm`.
-- **Windows without Docker and branch snapshots** are not part of 0.2 yet; see the
+- **Windows without Docker** is not supported yet; see the
   [roadmap](docs/roadmap.md).
+- **A branch snapshot pauses writes** while its files are cloned. In copy mode
+  that is the whole time of a full copy.
 - A container has none of the resource limits of a managed service, so for
   Azure SQL Database trust only relative benchmark results.
 
