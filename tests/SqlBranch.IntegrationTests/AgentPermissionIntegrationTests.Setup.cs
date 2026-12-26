@@ -570,11 +570,11 @@ public abstract partial class AgentPermissionScenarios
 
     /// <summary>
     /// The connection that prepares the database is ended at each step while another login keeps trying to get in and to
-    /// insert, with <c>INSERT</c> granted to <c>public</c>. No branch is handed out. If cleanup names the login that blocked
-    /// it, the database is removed once that login stops. Whoever got in had no more than <c>public</c>.
+    /// insert, with <c>INSERT</c> granted to <c>public</c>. No branch is handed out. Only a loss right after the attach may
+    /// leave the database, when cleanup names the login that blocked it; it is removed once that login stops. Whoever got in had no more than <c>public</c>.
     /// </summary>
     [IntegrationFact]
-    public async Task Losing_the_sa_connection_at_any_step_hands_out_nothing_and_leaves_no_database()
+    public async Task Losing_the_sa_connection_at_any_step_hands_out_nothing()
     {
         await EnsureImageAsync("publicinsert", "CREATE TABLE dbo.Item (Id int NOT NULL)", "GRANT CONNECT TO guest", "GRANT INSERT ON dbo.Item TO public");
         await EnsureImageAsync("guestowner", "CREATE TABLE dbo.Item (Id int NOT NULL)", "ALTER ROLE db_owner ADD MEMBER guest");
@@ -658,6 +658,8 @@ public abstract partial class AgentPermissionScenarios
                     databaseLeft = await DatabasesAsync(Target) != 0;
                     if (databaseLeft)
                     {
+                        // Later the database is single-user, and the removal must end whoever holds it.
+                        Assert.Equal("attach", lost);
                         AssertCleanupNamedLogin(failure, other.Login);
                     }
 

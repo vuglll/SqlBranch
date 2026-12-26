@@ -442,7 +442,10 @@ SQL Server 2022 (16.0.4325.4) on the managed pool unless said otherwise.
 
 ### Measured for task 1.2
 
-- The setup took 536 to 1,106 ms in five runs (image with one small table).
+- The setup took 536 to 1,106 ms in five runs (image with one small table). In
+  the runs at `2641244` it took 3.3 to 9.8 s on 2022, 3.4 to 13.0 s on 2025 and
+  565 to 643 ms on the Docker volume, with the same product code. The machine
+  was probably busy with other containers in the first two; this was not checked.
 - Killing the process after each step of the setup, with an engine restart after
   attach, take and writable, left nothing after the cleanup.
 - An image without a log is refused before the attach.

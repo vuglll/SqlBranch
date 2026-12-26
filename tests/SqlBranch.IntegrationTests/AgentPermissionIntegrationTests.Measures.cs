@@ -203,7 +203,7 @@ public abstract partial class AgentPermissionScenarios
 [Trait("Category", "Integration")]
 public sealed class AgentRefusedEngineIntegrationTests(ITestOutputHelper output)
 {
-    [IntegrationFact]
+    [IntegrationThinFact]
     public async Task A_folder_shared_from_macOS_fails_the_mode_probe()
     {
         if (!OperatingSystem.IsMacOS())
