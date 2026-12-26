@@ -241,7 +241,9 @@ public abstract class BranchSnapshotIntegrationTests(SnapshotFixture fixture, IT
         {
             await UntilFileAsync(kit, gate + ".ready", client);
             write = BranchKit.ExecuteAsync(writer, "UPDATE dbo.t SET v = 1 WHERE id = 5");
-            var locks = $"SELECT COUNT(*) FROM sys.dm_tran_locks WHERE resource_database_id = DB_ID(N'{dev}') AND resource_type IN ('KEY', 'RID') AND request_mode = 'X'";
+            // Only the writer's lock counts: SQL Server's ghost cleanup can wait for the pause too and holds row locks of its own.
+            var locks = $"SELECT COUNT(*) FROM sys.dm_tran_locks WHERE resource_database_id = DB_ID(N'{dev}') AND request_session_id = {writer.ServerProcessId} " +
+                "AND resource_type IN ('KEY', 'RID') AND request_mode = 'X'";
             await UntilAsync(async () => await kit.CountAsync("master", locks) == 1);
 
             Assert.Equal(0, await BranchKit.CountAsync(other, "SELECT v FROM dbo.t WHERE id = 6").WaitAsync(TimeSpan.FromSeconds(10)));

@@ -246,7 +246,6 @@ and its files attached twice, as `b1` and `b2`. The event notification for
 
 | Fact | Settled by |
 |---|---|
-| Times and behavior on native x86-64 Linux, and with a 50 GB branch | Tasks 4.1, 4.2 |
 | SIGSTOP during a real copy of a large branch | Task 4.1 |
 | Change data capture, full-text indexes | Not tested, not claimed |
 | Loss of commits with delayed durability in a copy | Not tested; the change does not promise them |
@@ -308,3 +307,74 @@ update its statistics waited until the pause was over, like any write. After
 
 **CHECKDB on a plain pool** needs `WITH TABLOCK` there (operating system error
 31 without it), as for any branch (`docs/branches.md`).
+
+## A 50 GB branch under load, and the released 0.2.3 tool (2026-12-26)
+
+Native x86-64 Linux (GitHub runner `ubuntu-latest`), SQL Server 2022, thin pool
+of format 1. The image holds 50.2 GiB of generated rows, built with
+`image build --from-scripts`. Four connections write to the branch for about
+70 s, each in a loop of one transaction that updates a random row and inserts a
+numbered one, while three snapshots are taken.
+
+| | 50.2 GiB | 1.07 GiB |
+|---|---|---|
+| Total time of `branch snapshot`, three runs | 2.5, 2.5, 2.3 s | 2.5, 2.4, 2.3 s |
+| Longest time between two commits of a writer, over all runs | 159 ms | 398 ms |
+| The same without a snapshot, over 8 s | 82 ms | 81 ms |
+| Writers that ended with an error | 0 of 4 | 0 of 4 |
+
+The time between two commits is what a client sees, so it is an upper limit for
+the pause. It does not grow with the size of the branch. A branch made from the
+snapshot had, for each writer, every row up to its last one, with none missing.
+
+The released 0.2.3 tool on the same pool: `image list`, `branch create` from a
+snapshot and `branch list` ended with exit code 0, and the new branch took a
+write. `image list` shows `-` as the source of a snapshot.
+
+An earlier try on the Mac with a 50.8 GiB copy of StackOverflow2013 did not get
+to the snapshot: the disk of the Mac was full, and the image build failed.
+
+## The full suite (2026-12-26)
+
+`SQLBRANCH_IT=1`, all integration tests, SQL Server 2022 and 2025.
+
+| Host | Pool | Format | Passed | Failed | Skipped |
+|---|---|---|---|---|---|
+| Native x86-64 Linux (GitHub runner, run 51907554812) | loop-xfs | 1 | 302 | 0 | 16 |
+| The same | plain | 1 | 274 | 0 | 44 |
+| Native x86-64 Linux (run 51921821044) | loop-xfs | 2 | 304 | 0 | 14 |
+| The same | plain | 2 | 275 | 1 | 42 |
+| Docker Desktop, Apple Silicon Mac, emulated | loop-xfs | 1 | 301 | 2 | 15 |
+
+**The failure on format 2** was a fault of the test
+`Reads_go_on_during_the_pause_except_of_a_row_a_waiting_write_has_locked`. It
+waited until the database had exactly one row lock, but SQL Server's ghost
+cleanup can wait for the pause too and then holds row locks of its own. A probe
+on SQL Server 2025 met this in 33 of 480 rounds, on both formats; each time the
+test's write held its one lock. The test now counts only the locks of its own
+write and passed 480 of 480 rounds.
+
+**The two failures on the Mac:**
+
+- `The_engine_survives_xp_msver_during_a_normal_pause` on 2022: the connection
+  was lost about 9 minutes into the pause, and the exit code of that engine was
+  not captured. Run three more times it passed once and failed twice, both times
+  with exit code 139. This is the crash under emulation described above.
+- `A_managed_pool_reports_thin_and_leaves_no_helper_container` saw the engine of
+  another test run on the same machine. Alone it passed.
+
+**Skipped tests**, by reason:
+
+- In every run: four that need real Azure Blob Storage or S3, and one that
+  checks that a skipped test is not counted as passed.
+- On Linux: two that need Docker Desktop (the 100 GB pool size and a folder
+  shared into Docker Desktop).
+- On `loop-xfs`: the two copy-mode tests of `branch snapshot`, on each version
+  (reads during the pause, Ctrl+C during a running copy). They ran on `plain`.
+- On `plain`: the tests of thin branches, of the managed pool and of a full pool.
+- Tests that need one pool format are skipped on the other. On format 1 these are
+  the three spikes of image refresh and the two nightly round trips.
+
+**Final checks** at 990c1cc with the corrected test: `dotnet build -c Release`
+with warnings as errors, 0 warnings; Core 2298 passed, 1 skipped; Testing 15
+passed; `openspec validate add-branch-snapshots --strict` passes.
