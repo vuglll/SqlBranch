@@ -360,7 +360,16 @@ public sealed partial class ImageBuilder
             cancelled = cancellationToken.IsCancellationRequested;
         }
 
-        var leftovers = await CleanupAsync(session, state).ConfigureAwait(false);
+        if (request.Branch is not null && failure is EngineSqlException engineError && await IsOutOfSpaceAsync(engineError).ConfigureAwait(false))
+        {
+            failure = new SqlBranchException(ErrorCodes.PoolFull,
+                $"The pool ran out of space during the snapshot of branch {request.Branch}: {engineError.Message}");
+        }
+
+        await using var reconnected = request.Branch is not null && failure is not null && state.DatabaseMayExist
+            ? await ReconnectIfLostAsync(session, state).ConfigureAwait(false)
+            : null;
+        var leftovers = await CleanupAsync(reconnected ?? session, state).ConfigureAwait(false);
         if (failure is not null && state.Publication is { Published: true, Id: { } published } && !failure.Message.Contains(published, StringComparison.Ordinal))
         {
             // Past the catalog rename the version is published and stays current; the failure is reported as such, never as a plain cancel.

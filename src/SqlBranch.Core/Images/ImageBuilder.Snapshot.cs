@@ -100,16 +100,9 @@ public sealed partial class ImageBuilder
         var copied = state.Copy!.Copied;
         var files = string.Join(", ", copied.Select(f => $"(FILENAME = {Quoting.Literal($"{state.BuildDirectory}/{FileNameOf(f.Path)}")})"));
         state.DatabaseMayExist = true;
-        try
-        {
-            // No time limit: recovery takes as long as the log that was open is long.
-            await session.ExecuteAsync($"CREATE DATABASE {Quoting.Identifier(state.Database)} ON {files} FOR ATTACH;",
-                new Dictionary<string, object?>(), cancellationToken).ConfigureAwait(false);
-        }
-        catch (EngineSqlException ex) when (OutOfSpace(ex))
-        {
-            throw new SqlBranchException(ErrorCodes.PoolFull, $"The pool ran out of space while the copy of branch {state.Request.Branch} was attached: {ex.Message}");
-        }
+        // No time limit: recovery takes as long as the log that was open is long.
+        await session.ExecuteAsync($"CREATE DATABASE {Quoting.Identifier(state.Database)} ON {files} FOR ATTACH;",
+            new Dictionary<string, object?>(), cancellationToken).ConfigureAwait(false);
 
         var attached = await FilesAsync(session, state, cancellationToken).ConfigureAwait(false);
         var outside = attached.Where(f => !SnapshotSource.DirectlyIn(state.BuildDirectory + "/", f.Physical)).Select(f => f.Physical).ToArray();
@@ -132,6 +125,56 @@ public sealed partial class ImageBuilder
 
     private static string FileNameOf(string path) => path[(path.LastIndexOf('/') + 1)..];
 
-    private static bool OutOfSpace(EngineSqlException error) =>
-        error.Message.Contains("No space left", StringComparison.OrdinalIgnoreCase) || error.Has(1101) || error.Has(1105);
+    /// <summary>
+    /// Whether an engine error of a snapshot came from a lack of space, at the attach or at any later step on the copy. A full
+    /// thin pool does not always say so: SQL Server can report a failed read of the file instead (operating system error 31),
+    /// so the free space is looked at too, while the build still holds its reserve.
+    /// </summary>
+    private async Task<bool> IsOutOfSpaceAsync(EngineSqlException error)
+    {
+        if (error.Message.Contains("No space left", StringComparison.OrdinalIgnoreCase) || error.Has(1101) || error.Has(1105))
+        {
+            return true;
+        }
+
+        try
+        {
+            return await PoolFreeSpace.FreeBytesAsync(_runtime, _engineName, CancellationToken.None).ConfigureAwait(false) < SnapshotCopy.BaseSpace / 8;
+        }
+#pragma warning disable CA1031 // The attach failure is what gets reported then.
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// An attach that fails badly, as on a full pool, closes the connection that ran it. The temporary database still has to
+    /// be dropped, so the cleanup then gets a connection of its own; null when the old one still answers or none can be made.
+    /// </summary>
+    private async Task<IEngineSession?> ReconnectIfLostAsync(IEngineSession session, State state)
+    {
+        try
+        {
+            await session.ScalarAsync("SELECT 1", CancellationToken.None).ConfigureAwait(false);
+            return null;
+        }
+#pragma warning disable CA1031 // Any failure to answer means the connection cannot be used.
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+        }
+
+        try
+        {
+            return await _connector.ConnectAsync(state.Endpoint, state.SaPassword, CancellationToken.None).ConfigureAwait(false);
+        }
+#pragma warning disable CA1031 // The cleanup then reports what it could not remove.
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+            return null;
+        }
+    }
 }

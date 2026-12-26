@@ -374,6 +374,43 @@ public class ImageBuildSnapshotTests
         Assert.True(_world.Ran($"rm -rf '{BuildFolder}'"));
     }
 
+    [Fact]
+    public async Task An_attach_that_breaks_the_connection_on_a_full_pool_is_cleaned_up_on_a_new_one()
+    {
+        var lost = false;
+        var sessions = 0;
+        _world.OnStatement = sql =>
+        {
+            if (sql.EndsWith(" FOR ATTACH;", StringComparison.Ordinal))
+            {
+                // Severity 20 and above closes the connection; the database is left behind.
+                _world.Connector.Databases[Temporary] = [$"{BuildFolder}/Shop.mdf"];
+                _world.World.FreeBytes = 256 << 10;
+                _world.Connector.ScalarHandler = probe =>
+                {
+                    if (probe != "SELECT 1" || lost)
+                    {
+                        return null;
+                    }
+
+                    lost = true;
+                    throw new InvalidOperationException("The connection is closed.");
+                };
+                sessions = _world.Connector.SessionsOpened;
+                throw new EngineSqlException("The operating system returned error 31 to SQL Server during a read.", [823], 24);
+            }
+        };
+
+        var error = await FailsAsync();
+
+        Assert.Equal(ErrorCodes.PoolFull, error.Code);
+        Assert.Contains("error 31", error.Message, StringComparison.Ordinal);
+        Assert.Equal(sessions + 1, _world.Connector.SessionsOpened);
+        Assert.Equal(_world.Connector.SessionsOpened, _world.Connector.SessionsDisposed);
+        Assert.DoesNotContain(Temporary, _world.Connector.Databases.Keys);
+        Assert.True(_world.Ran($"rm -rf '{BuildFolder}'"));
+    }
+
     [Theory]
     [InlineData(0)]
     [InlineData(1)]
