@@ -120,11 +120,19 @@ public sealed class SystemProcessRunner(bool inheritEnvironment = true) : IProce
         var stderr = process.StandardError.ReadToEndAsync();
         try
         {
-            if (standardInput is not null)
+            try
             {
-                await process.StandardInput.WriteAsync(standardInput.AsMemory(), cancellationToken).ConfigureAwait(false);
+                if (standardInput is not null)
+                {
+                    await process.StandardInput.WriteAsync(standardInput.AsMemory(), cancellationToken).ConfigureAwait(false);
+                }
+                process.StandardInput.Close();
             }
-            process.StandardInput.Close();
+            catch (IOException)
+            {
+                // A process that fails early ends before it reads its input. Its exit code and error text say why; "Broken pipe" does not.
+            }
+
             await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException)

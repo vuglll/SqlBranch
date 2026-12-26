@@ -160,6 +160,8 @@ See [docs/engine.md](docs/engine.md#sqlbranch-pool-upgrade---yes) and
   it drops them. Before, a teardown that had to start the engine could warn
   "Could not drop the database" and leave the database out of its list. The
   files were deleted either way.
+- A Docker command that fails before it reads its input is reported with
+  Docker's own error. Before, the message could be "Broken pipe".
 
 ## 0.2.3 (2026-12-24)
 
